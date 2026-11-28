@@ -202,26 +202,16 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
     }
   }
 
-  // ── Thought signatures for the current turn (Gemini 3+) ───────
+  // ── Thought signatures (Gemini 3+) ─────────────────────────────
   // Gemini 3+ rejects a request with 400 "missing thought_signature" when the first
-  // functionCall of any model step in the current turn (everything after the last user
-  // message that is not only tool results) carries no signature. Real signatures were
-  // re-attached above from the cache. A step still without one was produced by another
-  // model or outlived the cache, so it gets Gemini's documented skip value instead.
-  // Earlier turns are not validated and are left untouched.
+  // functionCall of a model step in the current turn carries no signature. Real
+  // signatures were re-attached above from the cache. A step still without one was
+  // produced by another model or outlived the cache, so it gets Gemini's documented
+  // skip value. This is applied to every model step, not only the current turn: Gemini
+  // does not validate earlier turns, and computing the turn boundary from Claude
+  // messages is unreliable (Claude Code puts tool_result and text in one user message).
   if (requiresThoughtSignatures(model)) {
-    let currentTurnStart = -1;
-    result.contents.forEach((content, index) => {
-      const parts = Array.isArray(content.parts) ? content.parts : [];
-      if (
-        content.role === "user" &&
-        parts.some((part) => !(part as Record<string, unknown>).functionResponse)
-      ) {
-        currentTurnStart = index;
-      }
-    });
-    for (let i = currentTurnStart + 1; i < result.contents.length; i++) {
-      const content = result.contents[i];
+    for (const content of result.contents) {
       if (content.role !== "model" || !Array.isArray(content.parts)) continue;
       const firstCall = (content.parts as Array<Record<string, unknown>>).find(
         (part) => part.functionCall

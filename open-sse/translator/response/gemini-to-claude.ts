@@ -63,7 +63,14 @@ export function geminiToClaudeResponse(chunk, state) {
       // rejects the next request with 400 "missing thought_signature" unless it is sent
       // back. Claude clients cannot carry it, so keep it pending here and cache it under
       // the tool_use id below; claude-to-gemini re-attaches it on the follow-up turn.
-      if (typeof hasThoughtSig === "string" && hasThoughtSig.length > 0) {
+      // Only a standalone signature part (no text, no call) or a thought part carries a
+      // signature over to the next functionCall; a signature on a text part is that text's.
+      if (
+        typeof hasThoughtSig === "string" &&
+        hasThoughtSig.length > 0 &&
+        !part.functionCall &&
+        (isThought || part.text === undefined || part.text === "")
+      ) {
         state.pendingThoughtSignature = hasThoughtSig;
       }
 

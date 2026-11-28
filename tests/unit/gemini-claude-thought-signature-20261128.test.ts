@@ -124,7 +124,7 @@ test("request: a current-turn call with no signature gets the skip value on Gemi
   assert.equal(functionCallParts(out.contents)[0].thoughtSignature, GEMINI_SIGNATURE_SKIP_SENTINEL);
 });
 
-test("request: only the first call of a parallel step is filled; earlier turns untouched", () => {
+test("request: only the first call of each unsigned step is filled, in every turn", () => {
   const messages = [
     { role: "user", content: "earlier question" },
     {
@@ -152,9 +152,51 @@ test("request: only the first call of a parallel step is filled; earlier turns u
   const out = claudeToGeminiRequest("gemini-3-flash-preview", { messages }, true, null);
   const calls = functionCallParts(out.contents);
   const byId = Object.fromEntries(calls.map((c) => [c.functionCall.id, c.thoughtSignature]));
-  assert.equal(byId.old_1, undefined, "previous turn is not validated, leave it alone");
+  assert.equal(byId.old_1, GEMINI_SIGNATURE_SKIP_SENTINEL);
   assert.equal(byId.new_1, GEMINI_SIGNATURE_SKIP_SENTINEL);
   assert.equal(byId.new_2, undefined, "only the first call of a step needs one");
+});
+
+test("request: Claude Code shape (tool_result + text in one user message) is covered", () => {
+  const messages = [
+    { role: "user", content: "fix the bug" },
+    { role: "assistant", content: [{ type: "tool_use", id: "s1", name: "Read", input: {} }] },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "s1", content: "file body" },
+        { type: "text", text: "<system-reminder>note</system-reminder>" },
+      ],
+    },
+    { role: "assistant", content: [{ type: "tool_use", id: "s2", name: "Edit", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "s2", content: "ok" }] },
+  ];
+  const out = claudeToGeminiRequest("gemini-3.5-flash", { messages }, true, null);
+  for (const call of functionCallParts(out.contents)) {
+    assert.equal(call.thoughtSignature, GEMINI_SIGNATURE_SKIP_SENTINEL, call.functionCall.id);
+  }
+});
+
+test("response: a signature on a text part is not carried to a later call", () => {
+  const state: Record<string, unknown> = { signatureNamespace: NS };
+  geminiToClaudeResponse(
+    {
+      candidates: [
+        { content: { parts: [{ text: "thinking out loud", thoughtSignature: "Etext" }] } },
+      ],
+    },
+    state
+  );
+  const events = geminiToClaudeResponse(
+    {
+      candidates: [
+        { content: { parts: [{ functionCall: { id: "fc_t", name: "Read", args: {} } }] } },
+      ],
+    },
+    state
+  );
+  assert.ok(events.some((e) => e.content_block?.type === "tool_use"));
+  assert.equal(getGeminiThoughtSignature(buildGeminiThoughtSignatureKey(NS, "fc_t")), null);
 });
 
 test("request: a real cached signature wins over the skip value", () => {
