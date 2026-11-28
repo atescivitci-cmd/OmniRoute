@@ -2,6 +2,10 @@ import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { isAbortFinishReason } from "../../utils/finishReason.ts";
 import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
+import {
+  buildGeminiThoughtSignatureKey,
+  storeGeminiThoughtSignature,
+} from "../../services/geminiThoughtSignatureStore.ts";
 
 function normalizeToolName(name: string): string {
   return REVERSE_MAP[name] ?? name;
@@ -55,6 +59,20 @@ export function geminiToClaudeResponse(chunk, state) {
     for (const part of content.parts) {
       const hasThoughtSig = part.thoughtSignature || part.thought_signature;
       const isThought = part.thought === true;
+      // Gemini 3+ returns a thoughtSignature on (or just before) each functionCall and
+      // rejects the next request with 400 "missing thought_signature" unless it is sent
+      // back. Claude clients cannot carry it, so keep it pending here and cache it under
+      // the tool_use id below; claude-to-gemini re-attaches it on the follow-up turn.
+      // Only a standalone signature part (no text, no call) or a thought part carries a
+      // signature over to the next functionCall; a signature on a text part is that text's.
+      if (
+        typeof hasThoughtSig === "string" &&
+        hasThoughtSig.length > 0 &&
+        !part.functionCall &&
+        (isThought || part.text === undefined || part.text === "")
+      ) {
+        state.pendingThoughtSignature = hasThoughtSig;
+      }
 
       // Thinking content → thinking block (always open+close per chunk)
       if (isThought && part.text) {
@@ -87,9 +105,20 @@ export function geminiToClaudeResponse(chunk, state) {
         }
         const fc = part.functionCall;
         const rawToolName = fc.name;
-        const restoredToolName = normalizeToolName(state.toolNameMap?.get(rawToolName) || rawToolName);
+        const restoredToolName = normalizeToolName(
+          state.toolNameMap?.get(rawToolName) || rawToolName
+        );
         const idx = state.contentBlockIndex++;
         const toolId = fc.id || `toolu_${Date.now()}_${idx}`;
+        const toolSignature =
+          (typeof hasThoughtSig === "string" && hasThoughtSig) || state.pendingThoughtSignature;
+        if (toolSignature) {
+          storeGeminiThoughtSignature(
+            buildGeminiThoughtSignatureKey(state.signatureNamespace, toolId),
+            toolSignature
+          );
+          state.pendingThoughtSignature = null;
+        }
 
         results.push({
           type: "content_block_start",

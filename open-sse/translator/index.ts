@@ -278,11 +278,15 @@ export function translateRequest(
     if (directTranslator && sourceFormat !== FORMATS.OPENAI && targetFormat !== FORMATS.OPENAI) {
       // Thread the routed provider id so target translators can apply provider-specific
       // quirks (e.g. Vertex rejects function_call.id — #3440).
+      // Also thread the Gemini thought-signature namespace: the direct Claude -> Gemini
+      // translator must find signatures cached under `<connectionId>:<toolUseId>`.
+      const hasDirectNs = options?.signatureNamespace != null;
       const directCredentials =
-        provider != null
+        provider != null || hasDirectNs
           ? {
               ...(credentials && typeof credentials === "object" ? credentials : {}),
-              _provider: provider,
+              ...(provider != null ? { _provider: provider } : {}),
+              ...(hasDirectNs ? { _signatureNamespace: options.signatureNamespace } : {}),
             }
           : credentials;
       result = directTranslator(model, result, stream, directCredentials);
