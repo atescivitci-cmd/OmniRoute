@@ -9,6 +9,30 @@ import { DEFAULT_THINKING_GEMINI_SIGNATURE } from "../../config/defaultThinkingS
 import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiToolsSanitizer.ts";
 import { capMaxOutputTokens, capThinkingBudget } from "../../../src/lib/modelCapabilities.ts";
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
+import {
+  buildGeminiThoughtSignatureKey,
+  resolveGeminiThoughtSignature,
+} from "../../services/geminiThoughtSignatureStore.ts";
+
+// Gemini's documented validator-skip value for function calls it did not produce
+// (history from another model, or a signature the cache no longer holds).
+export const GEMINI_SIGNATURE_SKIP_SENTINEL = "skip_thought_signature_validator";
+
+// Gemini 3+ validates thought signatures on function calls in the current turn.
+function requiresThoughtSignatures(model: unknown): boolean {
+  return typeof model === "string" && /(^|\/)gemini-(?:[3-9]|\d{2,})/.test(model);
+}
+
+function lookupThoughtSignature(namespace: unknown, toolUseId: unknown): string | null {
+  if (typeof toolUseId !== "string" || toolUseId.length === 0) return null;
+  // Streaming responses cache under `<connectionId>:<id>`; the non-stream path caches
+  // under the bare id. Try the namespaced key first.
+  const namespaced =
+    typeof namespace === "string" && namespace.length > 0
+      ? resolveGeminiThoughtSignature(buildGeminiThoughtSignatureKey(namespace, toolUseId))
+      : null;
+  return namespaced || resolveGeminiThoughtSignature(toolUseId);
+}
 
 /**
  * Direct Claude → Gemini request translator.
@@ -26,6 +50,8 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
   // is scoped to the routed vertex provider only (threaded via credentials._provider).
   const provider = credentials && typeof credentials === "object" ? credentials._provider : null;
   const stripFunctionCallId = provider === "vertex" || provider === "vertex-partner";
+  const signatureNamespace =
+    credentials && typeof credentials === "object" ? credentials._signatureNamespace : null;
   const result: {
     model: string;
     contents: Array<Record<string, unknown>>;
@@ -114,8 +140,10 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
               }
               break;
 
-            case "tool_use":
+            case "tool_use": {
+              const thoughtSignature = lookupThoughtSignature(signatureNamespace, block.id);
               parts.push({
+                ...(thoughtSignature ? { thoughtSignature } : {}),
                 functionCall: {
                   ...(stripFunctionCallId ? {} : { id: block.id }),
                   name: sanitizeToolName(block.name),
@@ -123,6 +151,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                 },
               });
               break;
+            }
 
             case "tool_result": {
               let content = block.content;
@@ -168,14 +197,37 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
         // Map Claude roles to Gemini roles
         const geminiRole = msg.role === "assistant" ? "model" : "user";
 
-        // Gemini 3+ expects the signature on all functionCall parts in a tool-call
-        // batch. If there is no real signature, we don't inject a fake one because
-        // Gemini API strictly validates it and returns 400.
-        if (geminiRole === "model") {
-          // No operation needed since we no longer inject fake signatures.
-        }
-
         result.contents.push({ role: geminiRole, parts });
+      }
+    }
+  }
+
+  // ── Thought signatures for the current turn (Gemini 3+) ───────
+  // Gemini 3+ rejects a request with 400 "missing thought_signature" when the first
+  // functionCall of any model step in the current turn (everything after the last user
+  // message that is not only tool results) carries no signature. Real signatures were
+  // re-attached above from the cache. A step still without one was produced by another
+  // model or outlived the cache, so it gets Gemini's documented skip value instead.
+  // Earlier turns are not validated and are left untouched.
+  if (requiresThoughtSignatures(model)) {
+    let currentTurnStart = -1;
+    result.contents.forEach((content, index) => {
+      const parts = Array.isArray(content.parts) ? content.parts : [];
+      if (
+        content.role === "user" &&
+        parts.some((part) => !(part as Record<string, unknown>).functionResponse)
+      ) {
+        currentTurnStart = index;
+      }
+    });
+    for (let i = currentTurnStart + 1; i < result.contents.length; i++) {
+      const content = result.contents[i];
+      if (content.role !== "model" || !Array.isArray(content.parts)) continue;
+      const firstCall = (content.parts as Array<Record<string, unknown>>).find(
+        (part) => part.functionCall
+      );
+      if (firstCall && !firstCall.thoughtSignature) {
+        firstCall.thoughtSignature = GEMINI_SIGNATURE_SKIP_SENTINEL;
       }
     }
   }
