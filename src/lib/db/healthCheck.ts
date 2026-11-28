@@ -1,14 +1,12 @@
 import { normalizeComboStep } from "@/lib/combos/steps";
+import { GLOBAL_BUDGET_ID } from "@/lib/usage/cashCost";
 
 import type { SqliteAdapter } from "./adapters/types";
 type SqliteDatabase = SqliteAdapter;
 type JsonRecord = Record<string, unknown>;
 
 export type DbHealthIssueType =
-  | "integrity_check_failed"
-  | "broken_reference"
-  | "stale_snapshot"
-  | "invalid_state";
+  "integrity_check_failed" | "broken_reference" | "stale_snapshot" | "invalid_state";
 
 export interface DbHealthIssue {
   type: DbHealthIssueType;
@@ -285,6 +283,20 @@ function repairQuotaSnapshots(db: SqliteDatabase): number {
   return repaired;
 }
 
+/**
+ * A domain row is an orphan when its api_key_id names no API key. The gateway-wide budget
+ * (GLOBAL_BUDGET_ID, the monthly cash cap) is deliberately not an API key and is never an orphan:
+ * treating it as one deleted the cap on every startup repair.
+ */
+function orphanDomainRowCondition(table: "domain_budgets" | "domain_cost_history"): string {
+  const base = "api_key_id NOT IN (SELECT id FROM api_keys)";
+  return table === "domain_budgets" ? `${base} AND api_key_id <> ?` : base;
+}
+
+function orphanDomainRowParams(table: "domain_budgets" | "domain_cost_history"): string[] {
+  return table === "domain_budgets" ? [GLOBAL_BUDGET_ID] : [];
+}
+
 function countOrphanDomainRows(
   db: SqliteDatabase,
   table: "domain_budgets" | "domain_cost_history"
@@ -294,9 +306,9 @@ function countOrphanDomainRows(
     .prepare(
       `SELECT COUNT(*) AS count
        FROM ${table}
-       WHERE api_key_id NOT IN (SELECT id FROM api_keys)`
+       WHERE ${orphanDomainRowCondition(table)}`
     )
-    .get() as { count?: number } | undefined;
+    .get(...orphanDomainRowParams(table)) as { count?: number } | undefined;
   return row?.count || 0;
 }
 
@@ -305,8 +317,9 @@ function repairOrphanDomainRows(
   table: "domain_budgets" | "domain_cost_history"
 ): number {
   if (!hasRows(db, table)) return 0;
-  return db.prepare(`DELETE FROM ${table} WHERE api_key_id NOT IN (SELECT id FROM api_keys)`).run()
-    .changes;
+  return db
+    .prepare(`DELETE FROM ${table} WHERE ${orphanDomainRowCondition(table)}`)
+    .run(...orphanDomainRowParams(table)).changes;
 }
 
 function countInvalidJsonRows(
@@ -383,8 +396,7 @@ function repairInvalidJsonRows(
 function getSchemaVersionIssueCount(db: SqliteDatabase, expectedSchemaVersion: string): number {
   if (!hasRows(db, "db_meta")) return 0;
   const row = db.prepare("SELECT value FROM db_meta WHERE key = 'schema_version'").get() as
-    | { value?: string | null }
-    | undefined;
+    { value?: string | null } | undefined;
   const current = typeof row?.value === "string" ? row.value : null;
   return current === expectedSchemaVersion ? 0 : 1;
 }
