@@ -54,6 +54,7 @@ import {
   routingGuardFor,
   isRoutingTerminal,
   isKnownNonDispatch,
+  inspectReplayInput,
   routingFailure,
   cancelRoutingResponse,
 } from "./routingAttemptSafety.ts";
@@ -436,7 +437,17 @@ export async function tryPinnedModelDispatch(args: {
       body,
       resolveRequestCompatibilityTarget(body, pinParsed.provider, pinParsed.model)
     );
-    if (compatibility.ok === false) {
+    // Provider-held state (previous_response_id, conversation, container, provider-run tools)
+    // lives at the pinned provider; no other target can continue it. Keep the pin, so the
+    // pre-dispatch refusal stays terminal exactly as before, instead of rerouting.
+    const hardBound = inspectReplayInput(body).hardBound;
+    if (compatibility.ok === false && hardBound) {
+      receipt(`request_compatibility_${compatibility.code}`, {
+        pinEligible: true,
+        fallback: "none_provider_held_state",
+      });
+    }
+    if (compatibility.ok === false && !hardBound) {
       receipt(`request_compatibility_${compatibility.code}`, {
         pinEligible: false,
         fallback: "normal_strategy",

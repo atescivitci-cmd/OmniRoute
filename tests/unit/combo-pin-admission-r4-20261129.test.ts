@@ -27,7 +27,8 @@ const { resolveComboSetupConfig } = await import("../../open-sse/services/comboC
 const { createRoutingAttemptGuard, markKnownNonDispatch, isRoutingTerminal } =
   await import("../../open-sse/services/combo/routingAttemptSafety.ts");
 const { getDbInstance, resetDbInstance } = await import("../../src/lib/db/core.ts");
-const { getLastSessionModel } = await import("../../src/lib/db/contextHandoffs.ts");
+const { getLastSessionModel, recordSessionModelUsage } =
+  await import("../../src/lib/db/contextHandoffs.ts");
 // Tolerant import so the same file can be run against the pre-fix tree for the TDD record.
 const contextPinKey = (await import("../../open-sse/services/combo/contextPinKey.ts").catch(
   () => null
@@ -280,4 +281,68 @@ test("contextPinSessionKey: family is read from tool declarations only", () => {
   assert.equal(contextPinSessionKey("", toolTurn()), null);
   assert.notEqual(contextPinSessionKey("s", toolTurn()), contextPinSessionKey("s", sideRequest()));
   assert.ok(contextPinSessionKey("input:sha256:abc", toolTurn())!.startsWith("input:sha256:abc"));
+});
+
+// ── Review findings on #63 ───────────────────────────────────────────────────────────────
+test("P1 review: an incompatible pin with provider-held state is refused, not rerouted", async () => {
+  // previous_response_id: the stored response lives at the pinned provider; no other target can
+  // continue it. The pin is not dropped; the pre-dispatch refusal stays terminal.
+  const body = { ...thinkingToolTurn(), previous_response_id: "resp_fixture" };
+  const { res, dispatched } = await direct(body, PIN_INCOMPATIBLE, notDispatched422);
+  assert.ok(res, "must not fall through to the strategy");
+  assert.equal(isRoutingTerminal(res), true);
+  assert.equal(res.status, 422);
+  assert.deepEqual(dispatched, [PIN_INCOMPATIBLE]);
+
+  seedConnections();
+  const combo = {
+    name: `pin-r4-hardbound-${seq++}`,
+    strategy: "priority",
+    models: [{ model: PIN_INCOMPATIBLE }, { model: COMPATIBLE }],
+    context_cache_protection: true,
+    config: { maxRetries: 0, retryDelayMs: 0 },
+  };
+  const sessionId = `pin-r4-hardbound-session-${seq++}`;
+  const first = await turn(combo, sessionId, toolTurn());
+  assert.deepEqual(first.calls, [PIN_INCOMPATIBLE], "pin the tool family on the github target");
+  const calls: string[] = [];
+  const e2e = await handleComboChat({
+    body,
+    combo,
+    allCombos: [combo],
+    handleSingleModel: async (_b: Record<string, unknown>, m: string) => {
+      calls.push(m);
+      return m === PIN_INCOMPATIBLE ? notDispatched422() : ok(`served by ${m}`);
+    },
+    isModelAvailable: async () => true,
+    log,
+    settings: { modelLockout: { enabled: false } },
+    relayOptions: { sessionId },
+  });
+  assert.equal(e2e.status, 422, `calls=${calls}`);
+  assert.deepEqual(calls, [PIN_INCOMPATIBLE], "never rerouted to another provider");
+});
+
+test("P3 review: early target-resolution failures clear the FAMILY pin after the threshold", async () => {
+  seedConnections();
+  const combo = {
+    name: `pin-r4-early-fail-${seq++}`,
+    strategy: "priority",
+    // The catalog marks this model toolCalling:false, so the capability filter empties the pool
+    // for a tool turn and target resolution fails early every time.
+    models: [{ model: "nvidia/openai/gpt-oss-120b" }],
+    context_cache_protection: true,
+    config: { maxRetries: 0, retryDelayMs: 0 },
+  };
+  const sessionId = `pin-r4-early-fail-session-${seq++}`;
+  const familyKey = contextPinKey.contextPinSessionKey(sessionId, toolTurn())!;
+  // A stale family pin (model no longer in the combo), so the request reaches target resolution.
+  recordSessionModelUsage(familyKey, combo.name, "gone/model", "gone");
+  assert.equal(getLastSessionModel(familyKey, combo.name), "gone/model");
+  for (let i = 0; i < 3; i++) {
+    const failed = await turn(combo, sessionId, toolTurn());
+    assert.notEqual(failed.status, 200, `early failure ${i}`);
+    assert.deepEqual(failed.calls, [], "nothing dispatched");
+  }
+  assert.equal(getLastSessionModel(familyKey, combo.name), null, "family pin cleared");
 });
