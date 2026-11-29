@@ -1071,7 +1071,8 @@ export async function deleteApiKey(id: string) {
   if (result.changes === 0) return false;
 
   db.prepare("DELETE FROM domain_budgets WHERE api_key_id = ?").run(id);
-  db.prepare("DELETE FROM domain_cost_history WHERE api_key_id = ?").run(id);
+  // Spend already happened: keep the key's domain_cost_history rows. The gateway-wide cash cap
+  // (budget "__global__") sums every row, so deleting them would hide real spend from it.
   setNoLog(id, false);
 
   // Invalidate caches since a key was removed

@@ -71,7 +71,7 @@ test("runDbHealthCheck reports issues without mutating when autoRepair is disabl
 
   assert.equal(result.isHealthy, false);
   assert.equal(result.repairedCount, 0);
-  assert.equal(result.issues.length, 6);
+  assert.equal(result.issues.length, 5);
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM quota_snapshots").get() as any).count, 2);
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM domain_budgets").get() as any).count, 1);
   assert.equal(
@@ -104,12 +104,13 @@ test("runDbHealthCheck auto-repairs orphan rows and invalid JSON payloads", asyn
 
   assert.equal(result.isHealthy, false);
   assert.equal(result.backupCreated, true);
-  assert.equal(result.repairedCount, 7);
+  assert.equal(result.repairedCount, 6);
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM quota_snapshots").get() as any).count, 0);
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM domain_budgets").get() as any).count, 0);
+  // Cost history of deleted keys is kept (spend that happened; the global cash cap sums it).
   assert.equal(
     (db.prepare("SELECT COUNT(*) AS count FROM domain_cost_history").get() as any).count,
-    0
+    1
   );
   assert.equal(
     (db.prepare("SELECT COUNT(*) AS count FROM domain_fallback_chains").get() as any).count,
@@ -290,9 +291,10 @@ test("getDbInstance can auto-repair persisted broken rows when startup repair is
 
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM quota_snapshots").get() as any).count, 0);
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM domain_budgets").get() as any).count, 0);
+  // Cost history of deleted keys is kept (spend that happened; the global cash cap sums it).
   assert.equal(
     (db.prepare("SELECT COUNT(*) AS count FROM domain_cost_history").get() as any).count,
-    0
+    1
   );
   assert.equal(
     (db.prepare("SELECT COUNT(*) AS count FROM domain_fallback_chains").get() as any).count,
@@ -354,7 +356,7 @@ test("runDbHealthCheck repairs a drifted db_meta schema version", async () => {
   );
 });
 
-test("deleteApiKey removes domain budget and cost history rows for that key", async () => {
+test("deleteApiKey removes the key budget but keeps its cost history", async () => {
   const created = await apiKeysDb.createApiKey("Cleanup Key", "machine-health");
   const db = core.getDbInstance();
 
@@ -382,7 +384,7 @@ test("deleteApiKey removes domain budget and cost history rows for that key", as
         .prepare("SELECT COUNT(*) AS count FROM domain_cost_history WHERE api_key_id = ?")
         .get((created as any).id) as any
     ).count,
-    0
+    1
   );
 });
 
