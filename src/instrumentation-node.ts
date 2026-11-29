@@ -510,6 +510,18 @@ export async function registerNodejs(): Promise<void> {
     console.warn("[COMPLIANCE] Could not initialize audit log:", msg);
   }
 
+  // COST_HISTORY_RETENTION_BOOT_V1: keep only the configured days of per-request spend rows
+  // (owner: 3), rolling older spend into domain_cost_rollup so budgets stay whole. Must start
+  // here, not in the unused src/server-init.ts, or it never runs in production.
+  try {
+    const { startCostHistoryRetention } = await import("@/lib/db/costHistoryRetention");
+    startCostHistoryRetention();
+    console.log("[STARTUP] Cost-history retention scheduled (startup + every 6 h)");
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not schedule cost-history retention:", msg);
+  }
+
   // Storage-configured scheduled VACUUM (#4437): registers the timer from
   // Settings > System & Storage and persists lastVacuumAt for the UI.
   try {
