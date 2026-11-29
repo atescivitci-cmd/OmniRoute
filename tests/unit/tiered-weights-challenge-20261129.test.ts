@@ -163,6 +163,9 @@ const winner = (d: Decision) => order(d)[0];
 /** The tier the builder attached, wherever it put it (names unknown when written). */
 function tierOf(d: Decision): string | undefined {
   const r = d as unknown as Record<string, unknown>;
+  const t = (d.ranked[0]?.factors as Record<string, unknown> | undefined)?.tiered as
+    Record<string, unknown> | undefined;
+  if (typeof t?.tier === "string") return t.tier;
   const f = (d.ranked[0]?.factors ?? {}) as Record<string, unknown>;
   for (const v of [
     r.tier,
@@ -386,6 +389,29 @@ test("C5 an UNPROVEN model (no quality row) never wins the non-exploration SIMPL
   assert.ok(unprovenWins / N <= 0.1, `unproven won ${unprovenWins}/${N}`);
 });
 
+test("C4b adding a dominated SLOW candidate does not flip the winner (speed log min-max)", async () => {
+  setFlags(ON);
+  clearRows();
+  const FLASH: Pair = ["gemini", "gemini-3-flash-preview"];
+  seed(FABLE, 20, 2_000);
+  seed(FLASH, 20, 1_500);
+  seed(GEMMA, 20, 60_000); // worse AND slower than both
+  const bodies = [
+    GREETING,
+    COMPLEX,
+    chat("Write two short paragraphs about the history of tea.".repeat(40)),
+  ];
+  for (const body of bodies) {
+    const two = await assembleAndRank([FABLE, FLASH], body);
+    const three = await assembleAndRank([FABLE, FLASH, GEMMA], body);
+    assert.equal(
+      winner(three),
+      winner(two),
+      `dominated slow GEMMA flipped ${classifyTask(body).level}`
+    );
+  }
+});
+
 // ───────────────────────── D. floor ─────────────────────────
 
 test("D1 SIMPLE floor: the weakest rated model does not win on speed alone", async () => {
@@ -417,58 +443,80 @@ test("D3 tool-using SIMPLE ask keeps the hard tools gate and the floor", async (
 
 // ───────────────────────── E. exploration ─────────────────────────
 
-test("E1 exploration rate on SIMPLE is about 5% and 0% on MEDIUM/COMPLEX", async () => {
+// HAIKU: proven quality (0.864, clears a 0.8 floor), NO usage rows: the exploration target.
+const HAIKU: Pair = ["claude", "claude-haiku-5-5"];
+// SOLMAX: proven quality, chat-unmeasured, but 13 s on terminal tool turns (live shape).
+const SOLMAX: Pair = ["codex", "gpt-5.6-sol-max"];
+const reqKey = (i: number) => ({ explorationKey: `routing-req-${i}` });
+
+test("E1 exploration rate on SIMPLE is about 5% and 0% on MEDIUM/COMPLEX (production key: request id)", async () => {
   setFlags(ON);
   seedStandardPool();
-  const pool = [FABLE, SONNET, LITE, UNPROVEN];
+  const pool = [FABLE, SONNET, LITE, HAIKU];
   let simpleExplore = 0;
   let complexExplore = 0;
   const N = 400;
   for (let i = 0; i < N; i++) {
-    const s = await assembleAndRank(pool, chat(`hey #${i}`));
-    if (winner(s) === id(UNPROVEN)) simpleExplore++;
-    const c = await assembleAndRank(pool, { ...COMPLEX, metadata: { n: i } });
-    if (winner(c) === id(UNPROVEN)) complexExplore++;
+    const s = await assembleAndRank(pool, chat(`hey #${i}`), reqKey(i));
+    if (winner(s) === id(HAIKU)) simpleExplore++;
+    const c = await assembleAndRank(pool, { ...COMPLEX, metadata: { n: i } }, reqKey(i));
+    if (winner(c) === id(HAIKU)) complexExplore++;
   }
   const rate = simpleExplore / N;
-  assert.ok(rate <= 0.09, `SIMPLE exploration rate ${rate}`);
+  assert.ok(rate >= 0.02 && rate <= 0.09, `SIMPLE exploration rate ${rate}`);
   assert.equal(complexExplore, 0, "COMPLEX must never explore");
 });
 
-test("E2 exploration never picks a failure-demoted, below-floor or gate-failing model", async () => {
+test("E2 exploration never picks a failure-demoted or below-floor model", async () => {
   setFlags(ON);
   seedStandardPool();
-  // UNPROVEN just stalled: demoted (tier 2). It must not be explored to.
-  insertRow(UNPROVEN, { ok: false, minutesAgo: 2, code: "upstream_stalled" });
+  insertRow(HAIKU, { ok: false, minutesAgo: 2, code: "upstream_stalled" });
   for (let i = 0; i < 300; i++) {
-    const d = await assembleAndRank([FABLE, SONNET, LITE, UNPROVEN], chat(`yo #${i}`));
-    assert.notEqual(winner(d), id(UNPROVEN), `explored to a model that stalled 2 min ago (i=${i})`);
+    const d = await assembleAndRank(
+      [FABLE, SONNET, LITE, HAIKU, UNPROVEN, GEMMA],
+      chat(`yo #${i}`),
+      reqKey(i)
+    );
+    assert.ok(![id(HAIKU), id(UNPROVEN), id(GEMMA)].includes(winner(d)), `i=${i} -> ${winner(d)}`);
   }
 });
 
-test("E3 exploration is reproducible for the same request (no Math.random in selection)", async () => {
+test("E3 exploration is reproducible for the same request key", async () => {
   setFlags(ON);
   seedStandardPool();
   for (let i = 0; i < 60; i++) {
     const body = chat(`hello again #${i}`);
-    const a = await assembleAndRank([FABLE, SONNET, LITE, UNPROVEN], body);
-    const b = await assembleAndRank([FABLE, SONNET, LITE, UNPROVEN], body);
+    const a = await assembleAndRank([FABLE, SONNET, LITE, HAIKU], body, reqKey(i));
+    const b = await assembleAndRank([FABLE, SONNET, LITE, HAIKU], body, reqKey(i));
     assert.equal(winner(a), winner(b));
   }
 });
 
-test("E4 conversation continuity: the prior model is kept on SIMPLE turns, not hopped by exploration", async () => {
+test("E4 conversation continuity: exploration does not hop a conversation off its prior model", async () => {
   setFlags(ON);
   seedStandardPool();
   let hops = 0;
-  for (let i = 0; i < 100; i++) {
-    const d = await assembleAndRank([FABLE, SONNET, LITE, UNPROVEN], chat(`thanks #${i}`), {
+  for (let i = 0; i < 200; i++) {
+    const d = await assembleAndRank([FABLE, SONNET, LITE, HAIKU], chat(`thanks #${i}`), {
       priorModel: id(SONNET),
       conversationKey: "conv-1",
+      ...reqKey(i),
     });
-    if (winner(d) !== id(SONNET)) hops++;
+    if (winner(d) === id(HAIKU)) hops++;
   }
-  assert.ok(hops <= 10, `hopped off the prior model on ${hops}/100 SIMPLE turns`);
+  assert.equal(hops, 0, `explored away from the prior model on ${hops}/200 SIMPLE turns`);
+});
+
+test("E5 exploration targets FAST unmeasured models (spec), not ones known slow in another class", async () => {
+  setFlags(ON);
+  seedStandardPool();
+  seed(SOLMAX, 40, 13_000, { cls: "t2s", tokensOutput: 600 });
+  let slowExplored = 0;
+  for (let i = 0; i < 400; i++) {
+    const d = await assembleAndRank([SONNET, LITE, SOLMAX], chat(`hi #${i}`), reqKey(i));
+    if (winner(d) === id(SOLMAX)) slowExplored++;
+  }
+  assert.equal(slowExplored, 0, `a 13 s model was explored for ${slowExplored}/400 greetings`);
 });
 
 // ───────────────────────── I. failure demotion ─────────────────────────
