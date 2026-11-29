@@ -1891,6 +1891,18 @@ async function handleComboChatRemote({
                 provider,
                 target.connectionId ?? undefined
               );
+              // Keep the plain-session record exactly as before P3. The pin no longer reads it,
+              // but universal handoff and same-terminal continuity do: without this write their
+              // previous-model reads would change (e.g. handoff summaries on every family switch).
+              if (effectiveSessionId) {
+                recordSessionModelUsage(
+                  effectiveSessionId,
+                  combo.name,
+                  modelStr,
+                  provider,
+                  target.connectionId ?? undefined
+                );
+              }
             }
 
             // Universal handoff: record model usage for session

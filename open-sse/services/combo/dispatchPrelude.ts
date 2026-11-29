@@ -440,7 +440,8 @@ export async function tryPinnedModelDispatch(args: {
     // Provider-held state (previous_response_id, conversation, container, provider-run tools)
     // lives at the pinned provider; no other target can continue it. Keep the pin, so the
     // pre-dispatch refusal stays terminal exactly as before, instead of rerouting.
-    const hardBound = inspectReplayInput(body).hardBound;
+    // Walk the body only when the probe refused (bodies can be ~170k tokens).
+    const hardBound = compatibility.ok === false && inspectReplayInput(body).hardBound;
     if (compatibility.ok === false && hardBound) {
       receipt(`request_compatibility_${compatibility.code}`, {
         pinEligible: true,
