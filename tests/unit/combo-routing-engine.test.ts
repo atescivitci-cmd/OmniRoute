@@ -550,12 +550,16 @@ test("handleComboChat preserves the weighted primary before prompt-cache affinit
   const resolvedTargets = resolveComboTargets(combo, null);
   assert.equal(resolvedTargets.length, 2);
 
-  const cacheKey = Array.from({ length: 100 }, (_, index) => `weighted-cache-${index}`).find(
-    (key) =>
-      applyPromptCacheAffinity(resolvedTargets, { prompt_cache_key: key }).targets[0] !==
-      resolvedTargets[0]
+  // Since 2026-11-29 cache affinity only reorders account-bound targets (a prompt cache lives in an
+  // account); these two are unbound, so affinity keeps their order and the weighted primary stays
+  // first by construction. The protection itself is covered for bound targets in
+  // 8370-priority-affinity-reorder.test.ts.
+  const cacheKey = "weighted-cache-0";
+  assert.deepEqual(
+    applyPromptCacheAffinity(resolvedTargets, { prompt_cache_key: cacheKey }).targets,
+    resolvedTargets,
+    "unbound targets keep their slots under cache affinity"
   );
-  assert.ok(cacheKey, "test fixture must exercise a different affinity winner");
 
   const calls: string[] = [];
   _setSecureRandomFloatSource(() => 0);

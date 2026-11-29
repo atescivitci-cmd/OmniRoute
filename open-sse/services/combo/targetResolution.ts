@@ -634,6 +634,25 @@ function isPromptCacheAffinityEnabled(
 }
 
 /**
+ * Keep the order of `original` and reorder only targets of the same model (provider + model
+ * string) among their own slots, in the order `affinity` gives them.
+ */
+export function withinSameModel(
+  original: ResolvedComboTarget[],
+  affinity: ResolvedComboTarget[]
+): ResolvedComboTarget[] {
+  const groupOf = (target: ResolvedComboTarget) => `${target.provider ?? ""}\0${target.modelStr}`;
+  const queues = new Map<string, ResolvedComboTarget[]>();
+  for (const target of affinity) {
+    const key = groupOf(target);
+    const queue = queues.get(key) ?? [];
+    queue.push(target);
+    queues.set(key, queue);
+  }
+  return original.map((target) => queues.get(groupOf(target))?.shift() ?? target);
+}
+
+/**
  * Keep the stronger continuity decision (session pin / explicit auto-router pin) at
  * the head of the cache-affinity ordering rather than letting affinity override it.
  */
@@ -663,7 +682,8 @@ async function applyPromptCacheStage(
   deps: ResolveComboTargetPipelineDeps,
   orderedTargets: ResolvedComboTarget[],
   stickyStuck: boolean,
-  autoUsedExplicitRouter: boolean
+  autoUsedExplicitRouter: boolean,
+  tieredOrder = false
 ): Promise<ResolvedComboTarget[]> {
   const { strategy, body, combo, config, settings, log } = deps;
   const promptCacheAffinityEnabled = isPromptCacheAffinityEnabled(
@@ -684,7 +704,13 @@ async function applyPromptCacheStage(
   if (!promptCacheAffinity.applied) return orderedTargets;
   const protectedOriginal =
     shouldProtectOriginalFirst(stickyStuck, autoUsedExplicitRouter, strategy) && orderedTargets[0];
-  const nextTargets = protectFirstTarget(promptCacheAffinity.targets, protectedOriginal);
+  // ROUTING_TIERED_WEIGHTS: the ranked order (escalation tail, floor-last, demoted-last) is kept;
+  // cache affinity may only choose which ACCOUNT of the same model goes first within that model's
+  // own slots.
+  const affinityTargets = tieredOrder
+    ? withinSameModel(promptCacheAffinityTargets, promptCacheAffinity.targets)
+    : promptCacheAffinity.targets;
+  const nextTargets = protectFirstTarget(affinityTargets, protectedOriginal);
   log.debug?.("COMBO", "Prompt-cache affinity applied", {
     source: promptCacheAffinity.source,
     fingerprint: promptCacheAffinity.fingerprint,
@@ -782,7 +808,8 @@ export async function resolveComboTargetPipeline(
       deps,
       orderedTargets,
       continuity.sticky.stuck,
-      autoUsedExplicitRouter
+      autoUsedExplicitRouter,
+      !!tieredRouting
     );
   }
 
