@@ -18,7 +18,9 @@ import {
   asRecord,
   buildLatencyStatsEntry,
   createLatencyBucket,
+  EMPTY_ANSWER_CODE,
   isClientAbandon,
+  isEmptyAnswerRow,
   normalizeServiceTier,
   resolvePositiveOption,
   toNumber,
@@ -887,6 +889,11 @@ export async function getModelLatencyStats(
      * itself and the dashboard keep reading every row; only the ranking evidence asks for it.
      */
     excludeRoutingCanary?: boolean;
+    /**
+     * Count a 200 row that delivered no answer (isEmptyAnswerRow) as a failure. Off by default, so
+     * the dashboard keeps showing what was recorded; the ranking evidence asks for it.
+     */
+    emptyAnswerAsFailure?: boolean;
   } = {}
 ): Promise<Record<string, ModelLatencyStatsEntry>> {
   const windowHours = resolvePositiveOption(options.windowHours, 24);
@@ -903,6 +910,8 @@ export async function getModelLatencyStats(
     latency_ms: number | null;
     ttft_ms: number | null;
     tokens_output: number | null;
+    tokens_input: number | null;
+    tokens_reasoning: number | null;
     error_code: string | null;
   };
 
@@ -923,7 +932,8 @@ export async function getModelLatencyStats(
   const rows = db
     .prepare(
       `
-      SELECT provider, model, success, latency_ms, ttft_ms, tokens_output, error_code
+      SELECT provider, model, success, latency_ms, ttft_ms, tokens_output, tokens_input,
+             tokens_reasoning, error_code
       FROM usage_history
       WHERE ${conditions.join(" AND ")}
       ORDER BY timestamp DESC
@@ -950,7 +960,17 @@ export async function getModelLatencyStats(
     if (!bucket) continue;
 
     bucket.totalRequests += 1;
-    const isSuccess = toNumber(row.success) !== 0;
+    const isSuccess =
+      toNumber(row.success) !== 0 &&
+      !(
+        options.emptyAnswerAsFailure === true &&
+        isEmptyAnswerRow({
+          success: row.success,
+          tokensOutput: row.tokens_output,
+          tokensInput: row.tokens_input,
+          tokensReasoning: row.tokens_reasoning,
+        })
+      );
     if (isSuccess) bucket.successfulRequests += 1;
 
     accumulateLatencySample(
@@ -977,6 +997,16 @@ export async function getModelLatencyStats(
  * Legacy compatibility shim.
  * Request summary lines are no longer written to data/log.txt.
  */
+/** isEmptyAnswerRow over a raw usage_history row (snake_case columns). */
+function isEmptyAnswerFromDbRow(row: Record<string, unknown>): boolean {
+  return isEmptyAnswerRow({
+    success: row.success,
+    tokensOutput: row.tokens_output,
+    tokensInput: row.tokens_input,
+    tokensReasoning: row.tokens_reasoning,
+  });
+}
+
 /**
  * Raw outcome rows of a bounded window, for the class-specific ranking evidence
  * (open-sse/services/autoCombo/classEvidence.ts). Read-only. It THROWS when the table or the
@@ -985,7 +1015,14 @@ export async function getModelLatencyStats(
  * caller records the failure (see buildAutoCandidates).
  */
 export async function getModelOutcomeRows(
-  options: { windowHours?: number; maxRows?: number; sinceIso?: string; untilIso?: string } = {}
+  options: {
+    windowHours?: number;
+    maxRows?: number;
+    sinceIso?: string;
+    untilIso?: string;
+    /** Return a 200 row that delivered no answer as a failure with code `empty_answer`. */
+    emptyAnswerAsFailure?: boolean;
+  } = {}
 ): Promise<
   Array<{
     provider: string;
@@ -1011,23 +1048,27 @@ export async function getModelOutcomeRows(
   }
   const rows = db
     .prepare(
-      `SELECT provider, model, success, error_code, latency_ms, tokens_output, source, request_class
+      `SELECT provider, model, success, error_code, latency_ms, tokens_output, tokens_input,
+              tokens_reasoning, source, request_class
        FROM usage_history
        WHERE ${conditions.join(" AND ")}
        ORDER BY timestamp DESC
        LIMIT ${Math.floor(maxRows)}`
     )
     .all(params) as Array<Record<string, unknown>>;
-  return rows.map((row) => ({
-    provider: String(row.provider),
-    model: String(row.model),
-    success: Number(row.success) !== 0,
-    errorCode: toStringOrNull(row.error_code),
-    latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
-    tokensOutput: row.tokens_output == null ? null : Number(row.tokens_output),
-    source: toStringOrNull(row.source),
-    requestClass: toStringOrNull(row.request_class),
-  }));
+  return rows.map((row) => {
+    const empty = options.emptyAnswerAsFailure === true && isEmptyAnswerFromDbRow(row);
+    return {
+      provider: String(row.provider),
+      model: String(row.model),
+      success: Number(row.success) !== 0 && !empty,
+      errorCode: empty ? EMPTY_ANSWER_CODE : toStringOrNull(row.error_code),
+      latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
+      tokensOutput: row.tokens_output == null ? null : Number(row.tokens_output),
+      source: toStringOrNull(row.source),
+      requestClass: toStringOrNull(row.request_class),
+    };
+  });
 }
 
 /**
@@ -1038,7 +1079,12 @@ export async function getModelOutcomeRows(
  * the failure and keep the 24 h evidence instead of ranking on an empty list.
  */
 export async function getModelEvidenceRows(
-  options: { windowHours?: number; maxRows?: number } = {}
+  options: {
+    windowHours?: number;
+    maxRows?: number;
+    /** Return a 200 row that delivered no answer as a failure with code `empty_answer`. */
+    emptyAnswerAsFailure?: boolean;
+  } = {}
 ): Promise<
   Array<{
     provider: string;
@@ -1061,28 +1107,31 @@ export async function getModelEvidenceRows(
   const classColumn = hasRequestClassColumn(db) ? "request_class" : "NULL AS request_class";
   const rows = db
     .prepare(
-      `SELECT provider, model, success, status, latency_ms, ttft_ms, tokens_output, error_code, source,
-              ${classColumn}, timestamp
+      `SELECT provider, model, success, status, latency_ms, ttft_ms, tokens_output, tokens_input,
+              tokens_reasoning, error_code, source, ${classColumn}, timestamp
        FROM usage_history
        WHERE timestamp >= @sinceIso AND provider IS NOT NULL AND model IS NOT NULL
        ORDER BY timestamp DESC
        LIMIT ${Math.floor(maxRows)}`
     )
     .all({ sinceIso }) as Array<Record<string, unknown>>;
-  return rows.map((row) => ({
-    provider: String(row.provider),
-    model: String(row.model),
-    success: Number(row.success) !== 0,
-    latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
-    ttftMs: row.ttft_ms == null ? null : Number(row.ttft_ms),
-    tokensOutput: row.tokens_output == null ? null : Number(row.tokens_output),
-    errorCode: toStringOrNull(row.error_code),
-    source: toStringOrNull(row.source),
-    requestClass: toStringOrNull(row.request_class),
-    timestamp: String(row.timestamp),
-    // Read by the quality-first broken-now window (a 499 is the client leaving, not a failure).
-    status: toStringOrNull(row.status),
-  }));
+  return rows.map((row) => {
+    const empty = options.emptyAnswerAsFailure === true && isEmptyAnswerFromDbRow(row);
+    return {
+      provider: String(row.provider),
+      model: String(row.model),
+      success: Number(row.success) !== 0 && !empty,
+      latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
+      ttftMs: row.ttft_ms == null ? null : Number(row.ttft_ms),
+      tokensOutput: row.tokens_output == null ? null : Number(row.tokens_output),
+      errorCode: empty ? EMPTY_ANSWER_CODE : toStringOrNull(row.error_code),
+      source: toStringOrNull(row.source),
+      requestClass: toStringOrNull(row.request_class),
+      timestamp: String(row.timestamp),
+      // Read by the quality-first broken-now window (a 499 is the client leaving, not a failure).
+      status: toStringOrNull(row.status),
+    };
+  });
 }
 
 export async function appendRequestLog({

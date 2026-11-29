@@ -242,11 +242,12 @@ import {
   totalExcluded,
 } from "./autoCombo/durableEvidence.ts";
 import type { DurableEvidenceNote } from "./combo/types.ts";
+import { brokenNowFor, countRecentRealFailures } from "./autoCombo/qualityFirst.ts";
 import {
-  BROKEN_NOW_WINDOW_MS,
-  brokenNowFor,
-  countRecentRealFailures,
-} from "./autoCombo/qualityFirst.ts";
+  CLASS_EVIDENCE_WINDOW_MS,
+  computeFailureAvoidance,
+  type FailureAvoidance,
+} from "./autoCombo/failureEvidence.ts";
 import { USAGE_SOURCE_ROUTING_CANARY } from "../../src/shared/constants/usageSource.ts";
 import { getKnownContextOverflow } from "./combo/knownContextOverflow.ts";
 import {
@@ -418,6 +419,7 @@ export async function buildAutoCandidates(
       const durableRows = await getModelEvidenceRows({
         windowHours: DURABLE_EVIDENCE_WINDOW_HOURS,
         maxRows: 20000,
+        emptyAnswerAsFailure: true,
       });
       const durable = aggregateDurableEvidence(
         // ROUTING_CANARY_NOT_EVIDENCE: probe rows are not ranking evidence.
@@ -455,6 +457,8 @@ export async function buildAutoCandidates(
         windowHours: 24,
         minSamples: 3,
         maxRows: 10000,
+        // A 200 that delivered no answer is a failure of the model, not a success.
+        emptyAnswerAsFailure: true,
         // ROUTING_CLIENT_ABANDON_NEUTRAL (default off): a client closing a stream within seconds is
         // not a failure of the model. Absent unless the setting is on, so the default call is unchanged.
         ...(fairSelectionSettings().clientAbandonNeutral ? { excludeClientAbandons: true } : {}),
@@ -474,7 +478,11 @@ export async function buildAutoCandidates(
   if (fairSettings.classEvidence) {
     try {
       const { getModelOutcomeRows } = await import("../../src/lib/usageDb");
-      const outcomeRows = await getModelOutcomeRows({ windowHours: 24, maxRows: 20000 });
+      const outcomeRows = await getModelOutcomeRows({
+        windowHours: 24,
+        maxRows: 20000,
+        emptyAnswerAsFailure: true,
+      });
       classEvidencePool = aggregateOutcomeRows(
         canaryNotEvidence ? outcomeRows.filter(notCanary) : outcomeRows,
         { outcomeQuality: fairSettings.outcomeQuality }
@@ -490,26 +498,35 @@ export async function buildAutoCandidates(
     }
   }
 
-  // ROUTING_QUALITY_FIRST: history may only EXCLUDE a model that is broken right now
-  // (autoCombo/qualityFirst.ts). Read only while the flag is on, so the default path is unchanged.
+  // One bounded read of recent outcome rows (empty answers read as failures) feeds both:
+  //  - ROUTING_QUALITY_FIRST broken-now exclusion (autoCombo/qualityFirst.ts), only while it is on;
+  //  - the failure demotion of every ranking (autoCombo/failureEvidence.ts): a model that just
+  //    stalled or answered empty for this request class, or that fails most requests of this
+  //    class, is ordered after the healthy candidates. Never excluded by it.
+  // A read failure fails open (nothing excluded or demoted for history), but loudly.
   let recentRealFailures: Map<string, number> | null = null;
-  if (fairSettings.qualityFirst) {
-    try {
-      const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
-      recentRealFailures = countRecentRealFailures(
-        await getModelEvidenceRows({
-          windowHours: BROKEN_NOW_WINDOW_MS / 3_600_000,
-          maxRows: 5000,
-        }),
-        { excludeRoutingCanary: canaryNotEvidence }
-      );
-    } catch (err) {
-      // Fail open (nothing excluded for recent failures), but loudly: breaker and lockout still apply.
-      recentRealFailures = new Map();
-      console.error(
-        `[routing] quality-first recent-failure read failed; no model is excluded for recent failures: ${err instanceof Error ? err.message.slice(0, 120) : "error"}`
-      );
+  let failureAvoidance: Map<string, FailureAvoidance> = new Map();
+  try {
+    const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
+    const evidenceRows = await getModelEvidenceRows({
+      windowHours: CLASS_EVIDENCE_WINDOW_MS / 3_600_000,
+      maxRows: 20000,
+      emptyAnswerAsFailure: true,
+    });
+    if (fairSettings.qualityFirst) {
+      recentRealFailures = countRecentRealFailures(evidenceRows, {
+        excludeRoutingCanary: canaryNotEvidence,
+      });
     }
+    failureAvoidance = computeFailureAvoidance(evidenceRows, {
+      requestClass: evidenceOptions.requestClass ?? null,
+      excludeRoutingCanary: canaryNotEvidence,
+    });
+  } catch (err) {
+    if (fairSettings.qualityFirst) recentRealFailures = new Map();
+    console.error(
+      `[routing] recent-outcome read failed; no model is excluded or demoted for recent failures: ${err instanceof Error ? err.message.slice(0, 120) : "error"}`
+    );
   }
 
   const uniqueProviders = Array.from(
@@ -763,6 +780,7 @@ export async function buildAutoCandidates(
         ...(classEvidencePool && { classEvidencePool }),
         ...(classEvidenceStatus && { classEvidenceStatus }),
         ...(durableEvidence && { durableEvidence }),
+        failureAvoidance: failureAvoidance.get(historicalKey) ?? null,
         ...(recentRealFailures && {
           brokenNow: brokenNowFor({
             recentRealFailures: recentRealFailures.get(historicalKey) ?? 0,

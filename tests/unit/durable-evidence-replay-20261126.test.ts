@@ -255,8 +255,9 @@ test("fail-safe: when the evidence read throws, the 24 h path is used and the de
   const expected = await buildAutoCandidates(targets(), "x", null, undefined, null, true);
   // A view that fails on the column the durable reader selects but the 24 h reader does not.
   db.exec("ALTER TABLE usage_history RENAME TO usage_history_real");
+  // tokens_input / tokens_reasoning: the 24 h reader reads them to tell an empty answer (2026-11-29).
   db.exec(`CREATE VIEW usage_history AS SELECT id, provider, model, success, latency_ms, ttft_ms,
-    tokens_output, error_code, timestamp FROM usage_history_real`);
+    tokens_output, tokens_input, tokens_reasoning, error_code, timestamp FROM usage_history_real`);
   process.env.ROUTING_DURABLE_EVIDENCE = "1";
   try {
     const cands = (await buildAutoCandidates(targets(), "x", null, undefined, null, true, {

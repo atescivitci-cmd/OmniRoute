@@ -60,6 +60,10 @@ async function setup(
 ) {
   resetAllCircuitBreakers();
   clearAllModelLockouts();
+  // Each test starts from a clean outcome history too: since 2026-11-29 a recent stall of a model
+  // demotes it for the same request class (failureEvidence.ts), so an earlier test's stall rows
+  // would otherwise reorder this test's targets.
+  getDbInstance().prepare("DELETE FROM usage_history").run();
   const calls: string[] = [];
   const bodies: string[] = [];
   const server = http.createServer((req, res) => {
