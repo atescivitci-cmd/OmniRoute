@@ -6,6 +6,7 @@
 
 import { getDbInstance } from "./core";
 import { getUserDatabaseSettings } from "./databaseSettings";
+import { rollupAndPruneCostHistory } from "./domainState";
 import { rollupUsageHistoryBeforeDate } from "@/lib/usage/aggregateHistory";
 import { purgeCallLogArtifactDirectory } from "@/lib/usage/callLogArtifacts";
 import {
@@ -253,21 +254,21 @@ export async function cleanupMemoryEntries(): Promise<CleanupResult> {
 
 /**
  * Clean up old domain_cost_history based on retention settings. (#6848)
- * Uses unix-epoch `timestamp` column (INTEGER).
+ * The `timestamp` column holds epoch MILLISECONDS (saveCostEntry writes Date.now()). The cutoff
+ * used to be built in seconds, so it was ~1000x too small and nothing was ever pruned.
+ * COST_HISTORY_ROLLUP_V1: pruned spend is first added to domain_cost_rollup in the same
+ * transaction (rollupAndPruneCostHistory), so budgets and the __global__ cap keep counting it.
  */
-export async function cleanupDomainCostHistory(): Promise<CleanupResult> {
-  const db = getDbInstance();
+export async function cleanupDomainCostHistory(now = Date.now()): Promise<CleanupResult> {
   const retention = getRetentionSettings();
 
   const retentionDays = retention.domainCostHistory;
-  const cutoffEpoch = Math.floor(Date.now() / 1000) - retentionDays * 86_400;
+  const cutoffMs = now - retentionDays * 86_400_000;
 
   const result: CleanupResult = { deleted: 0, errors: 0 };
 
   try {
-    const stmt = db.prepare("DELETE FROM domain_cost_history WHERE timestamp < ?");
-    const runResult = stmt.run(cutoffEpoch);
-    result.deleted = runResult.changes;
+    result.deleted = rollupAndPruneCostHistory(cutoffMs);
 
     console.log(
       `[Cleanup] Deleted ${result.deleted} domain_cost_history older than ${retentionDays} days`

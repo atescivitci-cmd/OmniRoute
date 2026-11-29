@@ -75,17 +75,18 @@ function ensureTelemetryTable(): void {
 
 test("#6848 cleanupDomainCostHistory: deletes rows older than retention window", async () => {
   const db = getDbInstance()!;
-  const now = Math.floor(Date.now() / 1000);
+  // domain_cost_history.timestamp is epoch MILLISECONDS (saveCostEntry writes Date.now()).
+  const nowMs = Date.now();
   const insert = db.prepare(
     "INSERT INTO domain_cost_history (api_key_id, cost, timestamp) VALUES (?, ?, ?)"
   );
 
-  // 3 old (40 days ago), 2 recent (5 days ago)
-  insert.run("key1", 1.0, now - 40 * DAY);
-  insert.run("key1", 2.0, now - 40 * DAY);
-  insert.run("key1", 3.0, now - 40 * DAY);
-  insert.run("key1", 4.0, now - 5 * DAY);
-  insert.run("key1", 5.0, now - 5 * DAY);
+  // 3 old (40 days ago), 2 recent (1 day ago, inside the 3-day default retention)
+  insert.run("key1", 1.0, nowMs - 40 * DAY * 1000);
+  insert.run("key1", 2.0, nowMs - 40 * DAY * 1000);
+  insert.run("key1", 3.0, nowMs - 40 * DAY * 1000);
+  insert.run("key1", 4.0, nowMs - 1 * DAY * 1000);
+  insert.run("key1", 5.0, nowMs - 1 * DAY * 1000);
 
   const result = await cleanupDomainCostHistory();
 
@@ -175,7 +176,7 @@ test("#6848 no rows deleted when all data is within retention window (calls all 
   db.prepare("INSERT INTO domain_cost_history (api_key_id, cost, timestamp) VALUES (?, ?, ?)").run(
     "k",
     1,
-    now - DAY
+    Date.now() - DAY * 1000
   );
   db.prepare(
     "INSERT INTO compression_cache_stats (provider, compression_mode, created_at) VALUES (?, ?, ?)"
@@ -207,7 +208,7 @@ test("#6848 DEFAULT_DATABASE_SETTINGS has new retention keys", async () => {
   assert.ok(typeof defaults.xpAuditLog === "number");
   assert.ok(typeof defaults.compressionRunTelemetry === "number");
 
-  assert.strictEqual(defaults.domainCostHistory, 30);
+  assert.strictEqual(defaults.domainCostHistory, 3); // owner retention 2026-11-29
   assert.strictEqual(defaults.compressionCacheStats, 30);
   assert.strictEqual(defaults.xpAuditLog, 30);
   assert.strictEqual(defaults.compressionRunTelemetry, 30);
