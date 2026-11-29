@@ -56,6 +56,24 @@ function systemBlocksRefused(body: Record<string, unknown>): boolean {
  * controls cannot survive this target. Do not silently erase those controls.
  * Only small control fields are probed, never a full history per candidate.
  */
+// Efforts the openai-to-claude translator maps to a `thinking` block (budget or adaptive).
+const THINKING_EFFORTS = new Set(["low", "medium", "high", "max", "xhigh"]);
+/** Source field whose value the claude translator will turn into `thinking`, else null. */
+function translatedThinkingSource(body: Record<string, unknown>): string | null {
+  if (typeof body.reasoning_effort === "string") {
+    return THINKING_EFFORTS.has(body.reasoning_effort.trim().toLowerCase())
+      ? "reasoning_effort"
+      : null;
+  }
+  const reasoning = body.reasoning;
+  if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)) {
+    const effort = (reasoning as Record<string, unknown>).effort;
+    if (typeof effort === "string" && THINKING_EFFORTS.has(effort.trim().toLowerCase()))
+      return "reasoning";
+  }
+  return null;
+}
+
 export function resolveRequestCompatibilityTarget(
   body: Record<string, unknown>,
   provider: string | null | undefined,
@@ -76,8 +94,22 @@ export function resolveRequestCompatibilityTarget(
         probe[field] = structuredClone(body[field]);
       }
     }
+    // COMPAT_REFUSED_CONTROL_V1: an OpenAI-shaped body carries reasoning as `reasoning_effort`
+    // (chat) or `reasoning.effort` (Responses). The claude translator turns low/medium/high/
+    // max/xhigh into `thinking` (openai-to-claude.ts), and the executor then re-checks the
+    // TRANSLATED body, so a target that strips `thinking` was ranked here and refused at
+    // dispatch (live 2026-11-29: every github Claude model for every Codex turn). Probe the
+    // `thinking` the translation will produce and report it against the source field.
+    const predictedThinkingSource = !Object.hasOwn(probe, "thinking")
+      ? translatedThinkingSource(body)
+      : null;
     const present = Object.keys(probe);
+    if (predictedThinkingSource) probe.thinking = { type: "enabled" };
     stripUnsupportedParams(canonical, model, probe);
+    if (predictedThinkingSource) {
+      if (!Object.hasOwn(probe, "thinking")) unsupportedControls.push(predictedThinkingSource);
+      delete probe.thinking; // only the predicted carrier; a client-sent thinking is kept
+    }
     // The generic no-thinking promise already has a separately qualified final
     // mapping. Erasing that carrier here is not evidence that its meaning is lost.
     const genericNone = noThinkingIntent(body).genericRequested;

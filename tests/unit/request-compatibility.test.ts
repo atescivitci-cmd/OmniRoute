@@ -216,6 +216,8 @@ test("requested known-unsupported controls are refused, never silently stripped"
       {
         ok: false,
         code: "request_required_control_unsupported",
+        // COMPAT_REFUSED_CONTROL_V1: the refused field name (never its value) for the log.
+        controls: ["thinking"],
       }
     );
   }
