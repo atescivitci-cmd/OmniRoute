@@ -49,6 +49,10 @@ export const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
   "patternProperties",
   "unevaluatedProperties",
   "unevaluatedItems",
+  // JSON Schema 2020-12 tuple validation. Gemini rejects it with a hard 400
+  // ("Unknown name \"prefixItems\" ... Cannot find field"). convertPrefixItemsToItems
+  // turns it into a single `items` schema first; this entry strips any leftover.
+  "prefixItems",
   "contains",
   "minContains",
   "maxContains",
@@ -489,6 +493,53 @@ function convertEnumValuesToStrings(obj: unknown): void {
   }
 }
 
+// Convert JSON Schema 2020-12 tuple validation to the single-schema `items` Gemini accepts.
+// `prefixItems: [A, B]` becomes `items: { anyOf: [A, B] }` (flattened later to the best
+// member by flattenAnyOfOneOf) unless an object `items` schema already exists, which wins.
+// A boolean `items` (`items: false` closes a tuple, `items: true` allows anything) is not a
+// schema object, and Gemini rejects it, so it is dropped. Property NAMES under
+// `properties` are never treated as keywords.
+function convertPrefixItemsToItems(obj: unknown): void {
+  if (!obj || typeof obj !== "object") return;
+
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      convertPrefixItemsToItems(item);
+    }
+    return;
+  }
+
+  const record = obj as JsonRecord;
+  if (typeof record.items === "boolean") {
+    delete record.items;
+  }
+  if (Array.isArray(record.prefixItems)) {
+    const members = record.prefixItems.filter(
+      (member) => member && typeof member === "object" && !Array.isArray(member)
+    );
+    const hasObjectItems =
+      record.items !== undefined &&
+      record.items !== null &&
+      typeof record.items === "object" &&
+      !Array.isArray(record.items);
+    if (!hasObjectItems && members.length > 0) {
+      record.items = members.length === 1 ? members[0] : { anyOf: members };
+    }
+    delete record.prefixItems;
+  }
+
+  for (const [key, value] of Object.entries(record)) {
+    if (!value || typeof value !== "object") continue;
+    if (key === "properties" && !Array.isArray(value)) {
+      for (const subSchema of Object.values(value as JsonRecord)) {
+        convertPrefixItemsToItems(subSchema);
+      }
+    } else {
+      convertPrefixItemsToItems(value);
+    }
+  }
+}
+
 // Merge allOf schemas
 function mergeAllOf(obj: unknown): void {
   if (!obj || typeof obj !== "object") return;
@@ -617,6 +668,7 @@ export function cleanJSONSchemaForAntigravity(schema: unknown): unknown {
   let cleaned = inlineLocalSchemaRefs(root, root);
 
   // Phase 1: Convert and prepare
+  convertPrefixItemsToItems(cleaned);
   convertConstToEnum(cleaned);
   convertEnumValuesToStrings(cleaned);
 
