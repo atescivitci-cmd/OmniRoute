@@ -33,6 +33,7 @@ import {
   summarizeProviderRanks,
 } from "../autoCombo/failureEvidence.ts";
 import { localFallbackTier } from "../autoCombo/localFallbackPolicy.ts";
+import type { TieredRoutingHint } from "./tieredRoutingHeaders.ts";
 import {
   resolveRequestModePack,
   parseRequestBudgetCap,
@@ -135,7 +136,15 @@ export interface ResolveAutoStrategyDeps {
 
 export type ResolveAutoStrategyResult =
   | { earlyResponse: Response }
-  | { orderedTargets: ResolvedComboTarget[]; autoUsedExplicitRouter: boolean };
+  | {
+      orderedTargets: ResolvedComboTarget[];
+      autoUsedExplicitRouter: boolean;
+      /**
+       * ROUTING_TIERED_WEIGHTS only: the tier and the measured speed of every ranked candidate.
+       * Present means the fit-first order (including the simple-tier escalation tail) must be kept.
+       */
+      tieredRouting?: TieredRoutingHint;
+    };
 
 function targetForCandidate(
   candidate: AutoProviderCandidate,
@@ -194,6 +203,7 @@ export async function resolveAutoStrategyOrder(
   deps.signal?.throwIfAborted();
   let orderedTargets = deps.orderedTargets;
   let autoUsedExplicitRouter = false;
+  let tieredRouting: TieredRoutingHint | undefined;
   let requiresPerTargetCompression = false;
 
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
@@ -607,13 +617,19 @@ export async function resolveAutoStrategyOrder(
         localFallbackPolicy: strictCentralPolicy.localFallbackPolicy,
         conversationKey: getConversationTieKey(body, { sessionId: relayOptions?.sessionId }),
         priorModel: deps.priorModel ?? null,
+        // ROUTING_TIERED_WEIGHTS: the simple-tier exploration draw is keyed on this request.
+        explorationKey:
+          typeof relayOptions?.routingRequestId === "string" ? relayOptions.routingRequestId : null,
       });
       // ROUTING_QUALITY_FIRST: the Pressed responsiveness and deadline-aware reorderings rank on
       // 7-day call history, so neither runs when the request was ranked on quality; the order stays
       // the quality order. A request that fell back to the blended ranking (no measured candidate)
       // keeps them, like any blended ranking.
+      // ROUTING_TIERED_WEIGHTS ranks on quality AND measured speed already, so it keeps the same
+      // rule: no history-based reorder on top of it.
       const qualityFirstRanking =
-        fitFirstDecision.ranked[0]?.factors.rankingPolicy === "quality_first";
+        fitFirstDecision.ranked[0]?.factors.rankingPolicy === "quality_first" ||
+        fitFirstDecision.ranked[0]?.factors.rankingPolicy === "tiered_quality_speed";
       if (!qualityFirstRanking && isPressedTextRequest(combo.name, body)) {
         await applyPressedResponsiveness(
           fitFirstDecision.ranked,
@@ -769,6 +785,18 @@ export async function resolveAutoStrategyOrder(
       selectedModel = winner.candidate.model;
       selectedConnectionId = winner.candidate.connectionId ?? null;
       selectionReason = `fit-first-free score=${winner.factors.score.toFixed(3)} task=${fitFirstDecision.taskType} source=${fitFirstDecision.taskSource} level=${fitFirstDecision.taskLevel}`;
+      if (winner.factors.tiered) {
+        const t = winner.factors.tiered;
+        selectionReason += ` tier=${t.tier} expected_ms=${t.expectedMs ?? "unknown"}${t.exploration ? ` exploration=${t.exploration.bucket}<${t.exploration.share}` : ""}`;
+        tieredRouting = {
+          tier: t.tier,
+          candidates: fitFirstDecision.ranked.map((entry) => ({
+            provider: entry.candidate.provider,
+            model: entry.candidate.model,
+            expectedMs: entry.factors.tiered?.expectedMs ?? null,
+          })),
+        };
+      }
       autoUsedExplicitRouter = true;
     }
 
@@ -1052,5 +1080,5 @@ export async function resolveAutoStrategyOrder(
   }
 
   deps.signal?.throwIfAborted();
-  return { orderedTargets, autoUsedExplicitRouter };
+  return { orderedTargets, autoUsedExplicitRouter, ...(tieredRouting && { tieredRouting }) };
 }
