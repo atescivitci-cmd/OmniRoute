@@ -163,6 +163,14 @@ export type AutoProviderCandidate = ProviderCandidate & {
   brokenNow?: import("../autoCombo/qualityFirst.ts").BrokenNow | null;
   /** Recent stall / empty answer, or unreliable for this request class: ranked after healthy ones. */
   failureAvoidance?: import("../autoCombo/failureEvidence.ts").FailureAvoidance | null;
+  /** ROUTING_TIERED_WEIGHTS only: measured speed for the request's class, or null (too few rows). */
+  speedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
+  /** ROUTING_TIERED_WEIGHTS only: any-class expected time, the exploration prior. */
+  speedPriorMs?: number | null;
+  /** ROUTING_TIERED_WEIGHTS only: this provider's pooled class speed (unmeasured-model prior). */
+  providerSpeedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
+  /** ROUTING_TIERED_WEIGHTS only: this model's own any-class speed (caps an unmeasured estimate). */
+  anyClassSpeedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
   successfulLatencySampleCount?: number;
   stepId: string;
   executionKey: string;

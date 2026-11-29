@@ -72,6 +72,7 @@ import {
 } from "./providerWildcard.ts";
 import { preScreenTargets, type PreScreenResult } from "./quotaStrategies.ts";
 import { resolveAutoStrategyOrder, type ResolveAutoStrategyDeps } from "./resolveAutoStrategy.ts";
+import type { TieredRoutingHint } from "./tieredRoutingHeaders.ts";
 import {
   MAX_RR_COUNTERS,
   clampStickyWeightedTargetLimit,
@@ -136,6 +137,8 @@ export interface ResolvedComboTargetPipeline {
   /** Session-stickiness result — the attempt loop reads `.messageHash` on success/failure. */
   sticky: ApplyStickinessResult;
   preScreenMap: Map<string, PreScreenResult>;
+  /** ROUTING_TIERED_WEIGHTS only: tier and measured speeds for the response headers. */
+  tieredRouting?: TieredRoutingHint;
 }
 
 export type ResolveComboTargetPipelineResult =
@@ -423,7 +426,11 @@ async function orderByStrategy(
   initialOrderedTargets: ResolvedComboTarget[]
 ): Promise<
   | { earlyResponse: Response }
-  | { orderedTargets: ResolvedComboTarget[]; autoUsedExplicitRouter: boolean }
+  | {
+      orderedTargets: ResolvedComboTarget[];
+      autoUsedExplicitRouter: boolean;
+      tieredRouting?: TieredRoutingHint;
+    }
 > {
   const { strategy, body, combo, settings, config, log } = deps;
   if (strategy === "auto") {
@@ -445,6 +452,7 @@ async function orderByStrategy(
     return {
       orderedTargets: autoResult.orderedTargets,
       autoUsedExplicitRouter: autoResult.autoUsedExplicitRouter,
+      ...(autoResult.tieredRouting && { tieredRouting: autoResult.tieredRouting }),
     };
   }
   const orderedTargets = await applyStrategyOrdering(strategy, initialOrderedTargets, {
@@ -626,6 +634,25 @@ function isPromptCacheAffinityEnabled(
 }
 
 /**
+ * Keep the order of `original` and reorder only targets of the same model (provider + model
+ * string) among their own slots, in the order `affinity` gives them.
+ */
+export function withinSameModel(
+  original: ResolvedComboTarget[],
+  affinity: ResolvedComboTarget[]
+): ResolvedComboTarget[] {
+  const groupOf = (target: ResolvedComboTarget) => `${target.provider ?? ""}\0${target.modelStr}`;
+  const queues = new Map<string, ResolvedComboTarget[]>();
+  for (const target of affinity) {
+    const key = groupOf(target);
+    const queue = queues.get(key) ?? [];
+    queue.push(target);
+    queues.set(key, queue);
+  }
+  return original.map((target) => queues.get(groupOf(target))?.shift() ?? target);
+}
+
+/**
  * Keep the stronger continuity decision (session pin / explicit auto-router pin) at
  * the head of the cache-affinity ordering rather than letting affinity override it.
  */
@@ -655,7 +682,8 @@ async function applyPromptCacheStage(
   deps: ResolveComboTargetPipelineDeps,
   orderedTargets: ResolvedComboTarget[],
   stickyStuck: boolean,
-  autoUsedExplicitRouter: boolean
+  autoUsedExplicitRouter: boolean,
+  tieredOrder = false
 ): Promise<ResolvedComboTarget[]> {
   const { strategy, body, combo, config, settings, log } = deps;
   const promptCacheAffinityEnabled = isPromptCacheAffinityEnabled(
@@ -676,7 +704,13 @@ async function applyPromptCacheStage(
   if (!promptCacheAffinity.applied) return orderedTargets;
   const protectedOriginal =
     shouldProtectOriginalFirst(stickyStuck, autoUsedExplicitRouter, strategy) && orderedTargets[0];
-  const nextTargets = protectFirstTarget(promptCacheAffinity.targets, protectedOriginal);
+  // ROUTING_TIERED_WEIGHTS: the ranked order (escalation tail, floor-last, demoted-last) is kept;
+  // cache affinity may only choose which ACCOUNT of the same model goes first within that model's
+  // own slots.
+  const affinityTargets = tieredOrder
+    ? withinSameModel(promptCacheAffinityTargets, promptCacheAffinity.targets)
+    : promptCacheAffinity.targets;
+  const nextTargets = protectFirstTarget(affinityTargets, protectedOriginal);
   log.debug?.("COMBO", "Prompt-cache affinity applied", {
     source: promptCacheAffinity.source,
     fingerprint: promptCacheAffinity.fingerprint,
@@ -757,23 +791,32 @@ export async function resolveComboTargetPipeline(
     centralPolicy.enabled &&
     autoUsedExplicitRouter &&
     resolveDeadlineRoutingPolicy(combo.config, body) !== null;
+  // ROUTING_TIERED_WEIGHTS: the tiered ranking already weighs the task tier, and a simple request's
+  // fallback tail is deliberately the MEDIUM ranking (escalation). The name-based task-weight
+  // reorder below would undo that, so it is skipped; prompt-cache affinity still applies.
+  const tieredRouting = ordering.tieredRouting;
   orderedTargets = continuity.orderedTargets;
   // Fit-first keeps its own order and skips task-aware ordering below, so say which happened.
   shadow(preserveDeadlineOrder ? "fit_first_order_kept" : "task_ordered");
   // Fit-first already uses task fit and deadline evidence. Reordering its tail
   // here can restore a target that was demoted before a definite rejection.
   if (!preserveDeadlineOrder) {
-    orderedTargets = applyTaskAwareOrdering(deps, orderedTargets, autoUsedExplicitRouter);
+    if (!tieredRouting) {
+      orderedTargets = applyTaskAwareOrdering(deps, orderedTargets, autoUsedExplicitRouter);
+    }
     orderedTargets = await applyPromptCacheStage(
       deps,
       orderedTargets,
       continuity.sticky.stuck,
-      autoUsedExplicitRouter
+      autoUsedExplicitRouter,
+      !!tieredRouting
     );
   }
 
   // Preserve the local-last policy after continuity and optional affinity.
-  if (centralPolicy.enabled) {
+  // A tiered order (ROUTING_TIERED_WEIGHTS) ranks local and free providers on the same score as
+  // every other provider (DEL-10, 2026-11-29), so the local-last pass is not applied to it.
+  if (centralPolicy.enabled && !tieredRouting) {
     orderedTargets = enforceLocalLast(orderedTargets, centralPolicy.localFallbackPolicy);
   }
 
@@ -792,5 +835,16 @@ export async function resolveComboTargetPipeline(
     getWeightedStepKeyForTarget,
     sticky: continuity.sticky,
     preScreenMap,
+    ...(tieredRouting && {
+      tieredRouting: {
+        ...tieredRouting,
+        planned: orderedTargets[0]
+          ? {
+              provider: orderedTargets[0].provider,
+              model: parseModel(orderedTargets[0].modelStr).model || orderedTargets[0].modelStr,
+            }
+          : null,
+      },
+    }),
   };
 }

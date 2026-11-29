@@ -21,6 +21,8 @@ import { createHash } from "node:crypto";
 import { getResolvedModelCapabilities } from "./modelCapabilities.ts";
 import { capabilityStrength } from "./capabilityStrength.ts";
 import type { ResolvedComboTarget } from "./combo/types.ts";
+import { tieredSettings, type TaskTier } from "./autoCombo/tieredSelection.ts";
+import { classifyToolContinuation } from "./autoCombo/toolContinuation.ts";
 
 // ── Task level constants ──────────────────────────────────────────────────────
 
@@ -431,8 +433,26 @@ export function classifyTask(body: Record<string, unknown>): TaskClassification 
   // ROUTING_LIGHT_BY_ASK (default off). Light only ever LOWERS a level: an already-light
   // result is returned untouched, and anything the pre-check does not clearly accept falls
   // through to the unchanged logic above.
-  if (base.level === "light" || !isLightByAskEnabled()) return base;
-  return classifyLightByAsk(body ?? {}, s, base) ?? base;
+  const result =
+    base.level === "light" || !isLightByAskEnabled()
+      ? base
+      : (classifyLightByAsk(body ?? {}, s, base) ?? base);
+  // ROUTING_TIERED_WEIGHTS: "light" there means the SIMPLE tier (20 % quality, 80 % speed), so it
+  // is kept only for a short conversational or quick-lookup ask. Any other light request (a short
+  // but hard ask, an attachment, a risk cue) is ranked as standard. Only ever raises a level.
+  if (
+    result.level === "light" &&
+    tieredSettings().enabled &&
+    !isSimpleConversationalAsk(body ?? {}, s)
+  ) {
+    return {
+      ...result,
+      level: "standard",
+      weight: taskWeight("standard"),
+      reasons: [...result.reasons, "tiered-not-simple-ask"],
+    };
+  }
+  return result;
 }
 
 /** The original (pre-2026-11-16) classification, unchanged. Flag-off behaviour is this. */
@@ -907,6 +927,89 @@ function classifyLightByAsk(
       `was:${base.level}`,
     ],
   };
+}
+
+// ── Simple conversational ask (ROUTING_TIERED_WEIGHTS, 2026-11-29) ────────────────────────────
+//
+// The SIMPLE tier ranks 80 % on speed, so only an ask that is clearly cheap to answer well may get
+// it: a greeting, thanks or small talk, or a short factual lookup ("what's the weather in
+// Boston"). Everything else the legacy rules call light (a short ask is not an easy ask: "quick q,
+// write me a lock-free hashmap in rust") is ranked as standard. Ask-only checks, English lexicon
+// (non-ASCII asks are never simple), fixed literals under anchors or \b: ReDoS safe.
+
+export const SIMPLE_ASK_MAX_CHARS = 160;
+
+const SMALL_TALK_RE =
+  /^\s*(?:hi|hey|hello|hiya|yo|howdy|greetings|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|thx|ty|cheers|bye|goodbye|good\s*bye|see\s+you|later|how\s+are\s+you|how's\s+it\s+going|how\s+is\s+it\s+going|what's\s+up|whats\s+up|sup|nice|cool|great|awesome|perfect|lol|haha|got\s+it|no\s+worries|you\s+there|are\s+you\s+there|good\s+job|well\s+done)\b/i;
+
+const QUICK_LOOKUP_RE =
+  /^\s*(?:what's|whats|what\s+is|what\s+are|what|when|where|who|whose|which|how\s+much|how\s+many|how\s+long|how\s+far|how\s+old|how\s+hot|how\s+cold|is|are|was|were|does|do|did|will|can\s+you\s+tell\s+me|tell\s+me)\b/i;
+
+/** Intent words of work that is not a quick answer: code, math, proofs, porting, documents. */
+const NOT_SIMPLE_INTENT_RE =
+  /\b(?:write|rewrite|prove|proof|derive|derivation|solve|calculate|compute|port|build|implement|code|coding|program|programs|script|function|module|class|refactor|debug|terraform|docker|kubernetes|k8s|sql|regex|algorithm|app|api|tests?|equation|integral|derivative|theorem|lemma|step[- ]by[- ]step|essay|report|plan|draft|summari[sz]e|summary|translate|analy[sz]e|analysis|compare|explain|tl;?dr|review|design|architecture|hashmap|rust|python|javascript|typescript|java|golang|database|postgres|server|deploy|document|attachment|pdf|spreadsheet|contract|multi[- ]region|complete|full|whole)\b/i;
+
+export function isSimpleConversationalAsk(body: Record<string, unknown>, s: TaskSignals): boolean {
+  if (body.previous_response_id || body.conversation || body.container) return false;
+  if (hasCompactedHistory(body)) return false;
+  const { ask, userTurns, askHasNonText } = extractCurrentAsk(body);
+  if (ask.length === 0 || ask.length > SIMPLE_ASK_MAX_CHARS || askHasNonText) return false;
+  if (/[\u0080-\uFFFF]/.test(ask)) return false;
+  if (userTurns > 1 && CONFIRMATION_ASK_RE.test(ask)) return false;
+  if (s.outputTokens >= LIGHT_BY_ASK_MAX_OUTPUT_TOKENS) return false;
+  if (/^(high|xhigh|max|maximum|hard|deep)$/.test(s.effort)) return false;
+  if ((s.executionPreferences?.thinkingBudgetTokens ?? 0) >= LIGHT_BY_ASK_MAX_THINKING_BUDGET) {
+    return false;
+  }
+  if (HEAVY_TASK_RE.test(ask) || CRITICAL_TASK_RE.test(ask)) return false;
+  if (COMPLEX_OPERATION_CUE_RE.test(ask) || LIGHT_BY_ASK_RISK_RE.test(ask)) return false;
+  if (NOT_SIMPLE_INTENT_RE.test(ask)) return false;
+  if (scanPriorToolCalls(body).writeOrExecute > 0) return false;
+  if (conversationChars(body) >= LIGHT_BY_ASK_MAX_CONVERSATION_CHARS) return false;
+  return SMALL_TALK_RE.test(ask) || QUICK_LOOKUP_RE.test(ask);
+}
+
+/** An ask this long is substantial work by itself, whatever its words. */
+export const COMPLEX_ASK_MIN_CHARS = 4000;
+
+export interface TieredTaskTier {
+  tier: TaskTier;
+  /** The newest message is a tool result: this turn is inside a tool loop. */
+  continuation: boolean;
+  /** Why: "simple_ask", "complex_ask", "medium_ask", plus "tool_loop_floor" when it applied. */
+  reasons: string[];
+}
+
+/**
+ * ROUTING_TIERED_WEIGHTS tier, read from the ASK, never from the request's size or tool inventory
+ * (live 2026-11-29: 111 of 159 terminal turns were "critical" only because a coding client sends
+ * 8+ tools and a large context on every turn, including "ok" and "thanks").
+ *  - complex: the ask itself names hard work (heavy or critical keywords, a leading complex
+ *    operation such as "implement" or "debug") or is long (COMPLEX_ASK_MIN_CHARS or more).
+ *  - simple: a short conversational or quick-lookup ask (isSimpleConversationalAsk).
+ *  - medium: everything else.
+ * Request shape may only raise a floor: a turn inside a tool loop (the newest message is a tool
+ * result) is at least medium. Its ask is the user message that opened the loop, so the loop keeps
+ * that turn's tier. Declared tools alone do not raise it: a tool-carrying "what's the weather in
+ * Boston" stays simple and the tools capability gate still applies.
+ */
+export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
+  const safe = body ?? {};
+  const s = getTaskSignals(safe);
+  const { ask } = extractCurrentAsk(safe);
+  const continuation = classifyToolContinuation(safe).continuation;
+  const complex =
+    ask.length >= COMPLEX_ASK_MIN_CHARS ||
+    HEAVY_TASK_RE.test(ask) ||
+    CRITICAL_TASK_RE.test(ask) ||
+    COMPLEX_OPERATION_CUE_RE.test(ask);
+  if (complex) return { tier: "complex", continuation, reasons: ["complex_ask"] };
+  if (isSimpleConversationalAsk(safe, s)) {
+    return continuation
+      ? { tier: "medium", continuation, reasons: ["simple_ask", "tool_loop_floor"] }
+      : { tier: "simple", continuation, reasons: ["simple_ask"] };
+  }
+  return { tier: "medium", continuation, reasons: ["medium_ask"] };
 }
 
 // ── Model power scoring ───────────────────────────────────────────────────────
