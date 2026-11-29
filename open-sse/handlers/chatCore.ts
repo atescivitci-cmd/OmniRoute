@@ -30,7 +30,10 @@ import {
   classifyOverloadRefusal,
   isOverloadFailoverEnabled,
 } from "../services/combo/overloadFailover.ts";
-import { getRoutingFallbackDeadlineAt } from "../services/routingTransportContext.ts";
+import {
+  getRoutingFallbackDeadlineAt,
+  getRoutingStreamFallbackDeadlineAt,
+} from "../services/routingTransportContext.ts";
 import { isStallFailoverEnabled } from "../services/combo/stallFailover.ts";
 import {
   accountModelRevision,
@@ -2189,7 +2192,11 @@ async function handleChatCoreRequest({
   // 504 upstream_stalled, and the combo moves on. Not applied to non-streaming upstream calls,
   // which legitimately send nothing until the whole answer is done (see upstreamStall.ts),
   // except a structured text attempt given a trusted fallback reservation by the routing guard.
-  const fallbackDeadlineAt = !upstreamStream ? getRoutingFallbackDeadlineAt() : undefined;
+  // A streaming attempt on a deadline-aware route may get its own reservation
+  // (DEADLINE_AWARE_FIRST_EVENT_V1, see upstreamStall.ts and routingAttemptSafety.ts).
+  const fallbackDeadlineAt = upstreamStream
+    ? getRoutingStreamFallbackDeadlineAt()
+    : getRoutingFallbackDeadlineAt();
   const upstreamStall = createUpstreamStallWatch({
     deadlineMs:
       isCombo && (upstreamStream || fallbackDeadlineAt) ? resolveRoutingStallDeadlineMs() : 0,
@@ -5586,10 +5593,13 @@ async function handleChatCoreRequest({
 
   // With the stall deadline on, the first-event wait is max(readiness's own adaptive timeout,
   // what is left of the stall budget counted from dispatch): the deadline never shortens what
-  // readiness grants, and a timeout is labelled by whichever bound was binding.
+  // readiness grants, and a timeout is labelled by whichever bound was binding. Exception: a
+  // binding fallback reservation on a deadline-aware route caps the wait at half the remaining
+  // route budget, so one stall failover still fits (DEADLINE_AWARE_FIRST_EVENT_V1).
   const firstEventWait = resolveFirstEventWait(
     streamReadinessPolicy.timeoutMs,
-    upstreamStall.remainingMs()
+    upstreamStall.remainingMs(),
+    upstreamStall.reservedCapMs()
   );
   const readinessStartedAt = Date.now();
   let streamReadiness = await ensureStreamReadiness(providerResponse, {

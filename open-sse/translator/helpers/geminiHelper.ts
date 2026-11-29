@@ -99,6 +99,36 @@ export const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
 
 export const UNSUPPORTED_SCHEMA_CONSTRAINTS = [...GEMINI_UNSUPPORTED_SCHEMA_KEYS];
 
+// Gemini function_declarations / responseSchema accept a CLOSED OpenAPI 3.0 subset and
+// reject any other field with a hard 400 ("Unknown name \"<key>\" ... Cannot find field").
+// The denylist above only ever caught keys someone had already seen fail (`strict`,
+// `multipleOf`, `prefixItems`, ...); the next client annotation reached Gemini again
+// (live 2026-11-29: Codex sent a property schema carrying `encrypted`, and
+// gemini-3-flash-preview returned 400). So after the conversions and the denylist pass,
+// every schema level keeps ONLY these keys. The set is the Gemini Schema fields that the
+// denylist already let through; it adds nothing that was stripped before.
+export const GEMINI_SUPPORTED_SCHEMA_KEYS = new Set([
+  "type",
+  "description",
+  "nullable",
+  "enum",
+  "items",
+  "properties",
+  "required",
+  "minimum",
+  "maximum",
+  "pattern",
+  "minProperties",
+  "maxProperties",
+  "propertyOrdering",
+  "example",
+]);
+
+// Keys whose values are (maps of / arrays of) nested schemas. Everything else that survives
+// the allowlist (`enum`, `required`, `example`, `propertyOrdering`, scalars) is DATA and must
+// not be filtered as if it were a schema.
+const GEMINI_NESTED_SCHEMA_KEYS = new Set(["items"]);
+
 // Default safety settings for the standard Gemini API surface.
 //
 // HARM_CATEGORY_CIVIC_INTEGRITY is intentionally NOT included here (#8231): the
@@ -425,6 +455,37 @@ function removeUnsupportedKeywords(obj: unknown, keywords: Set<string>): void {
   }
 }
 
+// Helper: keep only GEMINI_SUPPORTED_SCHEMA_KEYS at every schema level. Walks schema
+// positions only: a `properties` map (keyed by user-defined property NAMES, which are never
+// filtered) and `items` (a schema or an array of schemas).
+function keepOnlySupportedSchemaKeys(schema: unknown): void {
+  if (!schema || typeof schema !== "object") return;
+
+  if (Array.isArray(schema)) {
+    for (const item of schema) {
+      keepOnlySupportedSchemaKeys(item);
+    }
+    return;
+  }
+
+  const record = schema as JsonRecord;
+  for (const key of Object.keys(record)) {
+    if (!GEMINI_SUPPORTED_SCHEMA_KEYS.has(key)) {
+      delete record[key];
+    }
+  }
+
+  const properties = record.properties;
+  if (properties && typeof properties === "object" && !Array.isArray(properties)) {
+    for (const subSchema of Object.values(properties as JsonRecord)) {
+      keepOnlySupportedSchemaKeys(subSchema);
+    }
+  }
+  for (const key of GEMINI_NESTED_SCHEMA_KEYS) {
+    keepOnlySupportedSchemaKeys(record[key]);
+  }
+}
+
 function normalizeAdditionalProperties(obj: unknown): void {
   if (!obj || typeof obj !== "object") return;
 
@@ -687,6 +748,9 @@ export function cleanJSONSchemaForAntigravity(schema: unknown): unknown {
 
   // Phase 4: Remove all unsupported keywords at ALL levels (including inside arrays).
   removeUnsupportedKeywords(cleaned, GEMINI_UNSUPPORTED_SCHEMA_KEYS);
+
+  // Phase 4b: Keep only Gemini-accepted schema keywords at every schema level.
+  keepOnlySupportedSchemaKeys(cleaned);
 
   // Phase 5: Cleanup required fields recursively.
   function cleanupRequired(obj: unknown): void {

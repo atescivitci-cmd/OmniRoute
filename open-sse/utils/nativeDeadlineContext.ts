@@ -12,7 +12,11 @@ export function getNativeDeadlineEvidenceContext(): NativeDeadlineEvidenceContex
 export function getNativeDeadlineAt(): number | undefined {
   return context.getStore()?.deadlineAt;
 }
-/** Request-local observability only; never changes cancellation, reservations or dispatch. */
+/**
+ * Request-local deadline evidence, set only by the combo target runner for a deadline-aware route.
+ * Never cancels or dispatches anything itself; the routing guard reads its presence to grant the
+ * stall-failover fallback reservation (360aaa9, DEADLINE_AWARE_FIRST_EVENT_V1).
+ */
 export function runWithNativeDeadline<T>(
   value: NativeDeadlineEvidenceContext | undefined,
   fn: () => T

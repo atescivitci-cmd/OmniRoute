@@ -6,6 +6,7 @@ import { LOCAL_COST_ERROR_CODES } from "../autoCombo/zeroCostAdmission.ts";
 import { isCredentialRejectionText } from "./credentialRejection.ts";
 import { isCreditExhaustionError } from "./creditExhaustion.ts";
 import { isModelSupportRejectionText } from "./clientVersionCompatibility.ts";
+import { isPayloadFieldRejectionText } from "./payloadFieldRejection.ts";
 import { CONTENT_SHAPE_QUALITY_CODES, type QualityRejection } from "./qualityCodes.ts";
 import {
   createRoutingTransportAttempt,
@@ -302,6 +303,7 @@ async function boundedErrorCode(
   credentialRejection: boolean;
   creditExhaustion: boolean;
   modelSupportRejection: boolean;
+  payloadFieldRejection: boolean;
 } | null> {
   if (!response.headers.get("content-type")?.includes("application/json")) return null;
   const reader = response.clone().body?.getReader();
@@ -337,6 +339,8 @@ async function boundedErrorCode(
           creditExhaustion: isCreditExhaustionError(status, value),
           modelSupportRejection:
             status === 400 && isModelSupportRejectionText(value?.error?.message),
+          payloadFieldRejection:
+            status === 400 && isPayloadFieldRejectionText(value?.error?.message),
         };
       })(),
       new Promise<{
@@ -346,6 +350,7 @@ async function boundedErrorCode(
         credentialRejection: boolean;
         creditExhaustion: boolean;
         modelSupportRejection: boolean;
+        payloadFieldRejection: boolean;
       }>((resolve) => {
         timer = setTimeout(
           () =>
@@ -356,6 +361,7 @@ async function boundedErrorCode(
               credentialRejection: false,
               creditExhaustion: false,
               modelSupportRejection: false,
+              payloadFieldRejection: false,
             }),
           100
         );
@@ -369,6 +375,7 @@ async function boundedErrorCode(
       credentialRejection: false,
       creditExhaustion: false,
       modelSupportRejection: false,
+      payloadFieldRejection: false,
     };
   } finally {
     clearTimeout(timer);
@@ -864,9 +871,37 @@ export function createRoutingAttemptGuard(options: {
           budget.deadlineMs
             ? Math.min(nativeDeadlineAt, budget.deadlineMs)
             : undefined;
+        // DEADLINE_AWARE_FIRST_EVENT_V1 (2026-11-29): the same reservation for a STREAMING
+        // attempt on a deadline-aware route (nativeDeadlineAt is set only there, by the combo's
+        // target runner), but only when the stall failover would be permitted for this request:
+        // the static half of stallFailoverRefusal. A cut that could not fail over would only end
+        // the request earlier. chatCore applies it only when the upstream call streams, to the
+        // headers phase and, capped below readiness, the first-event phase. Whether the stalled
+        // attempt may advance is still decided by stallFailoverAllowed after it returns
+        // (trusted stall mark, clean transport, nothing committed, caller present).
+        const streamFallbackDeadlineAt =
+          stallFailoverEnabled &&
+          (budget.stallFailovers ?? 0) === 0 &&
+          nativeDeadlineAt &&
+          budget.deadlineMs &&
+          stallFailoverRefusal({
+            enabled: true,
+            stallMarked: true,
+            transportClean: true,
+            responseCommitted: false,
+            providerExecutedTools,
+            hardBound: input.hardBound,
+            providerBound: input.providerBound,
+            sanitizedSwitch,
+            failoversUsed: budget.stallFailovers ?? 0,
+            callerAborted: false,
+          }) === null
+            ? Math.min(nativeDeadlineAt, budget.deadlineMs)
+            : undefined;
         const transport = createRoutingTransportAttempt({
           signal: target?.modelAbortSignal ?? options.signal,
           fallbackDeadlineAt,
+          streamFallbackDeadlineAt,
         });
         const transportForCatch = transport;
         try {
@@ -1023,9 +1058,15 @@ export function createRoutingAttemptGuard(options: {
           // auth layer before any processing, so another target is safe for plain and tool
           // requests alike. Provider-bound state never reaches here (stopped above), and
           // every other 400 and 401/403/422/499 keep the stop below.
+          // PAYLOAD_FIELD_REJECTION_V1 (combo/payloadFieldRejection.ts): the same holds for a
+          // 400 that refuses a FIELD NAME in the payload translated for this target (e.g. Gemini
+          // "Invalid JSON payload received. Unknown name ... Cannot find field."): refused while
+          // parsing, before generation or any tool run; another target gets its own translation.
           if (
             result.status === 400 &&
-            (error?.credentialRejection || error?.modelSupportRejection)
+            (error?.credentialRejection ||
+              error?.modelSupportRejection ||
+              error?.payloadFieldRejection)
           ) {
             rejected.add(key);
             priorFailure = result;
