@@ -61,6 +61,23 @@ export function resolveRoutingStallDeadlineMs(
   return Math.min(Math.floor(parsed), 2_147_483_647);
 }
 
+/**
+ * ROUTING_DEADLINE_STREAM_UPGRADE (default off). On a deadline-aware route, a stream:false combo
+ * attempt that would get the streaming fallback reservation is sent to the upstream as a stream,
+ * so the half-budget first-event cap can cut a model that sends nothing. The stream is drained
+ * server-side and returned to the client as ordinary JSON. Live 2026-11-29: Cammy's reasoner
+ * (stream:false) waited the full 40 s cammy-route budget on nvidia/stepfun-ai/step-5-preview and
+ * on gemini-3.5-flash, each sending nothing, and the request ended 504 with no failover.
+ */
+export const ROUTING_DEADLINE_STREAM_UPGRADE_ENV = "ROUTING_DEADLINE_STREAM_UPGRADE";
+
+export function isDeadlineStreamUpgradeEnabled(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const raw = (env[ROUTING_DEADLINE_STREAM_UPGRADE_ENV] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "on" || raw === "yes";
+}
+
 // Only errors created here are trusted as a stall, by identity: an upstream error whose name or
 // message merely reads like one must not be relabelled a model stall.
 const trustedStallErrors = new WeakSet<object>();
