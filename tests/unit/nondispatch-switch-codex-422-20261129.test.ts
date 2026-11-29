@@ -170,3 +170,35 @@ test("combo: fresh Codex request reaches target 2 after a pre-dispatch 422 on ta
   assert.equal(response.status, 200);
   assert.deepEqual(called, ["p1/model-a", "p2/model-b"]);
 });
+
+// DECLARED_TOOL_ADMISSION_V1: live 04:49Z, after the fix above moved a fresh Codex turn off
+// target 1, target 2 (Gemini, quota exhausted) answered 429 and the guard stopped again because
+// the declared web_search still counted as provider-bound.
+test("fresh Codex body: an upstream 429 admission refusal moves on to the next target", async () => {
+  const quota429 = () =>
+    Response.json(
+      { error: { message: "You exceeded your current quota, please check your plan" } },
+      { status: 429 }
+    );
+  const { tried, b } = await twoTargets(codexFresh(), quota429);
+  assert.deepEqual(tried, ["github/claude-opus-4.8-fast", "claude/claude-sonnet-5"]);
+  assert.equal(b.status, 200);
+});
+
+test("fresh Codex body: a dispatched 5xx still stops (the declared tool may have run)", async () => {
+  for (const status of [500, 502, 503]) {
+    const { tried } = await twoTargets(codexFresh(), () =>
+      Response.json({ error: { message: "boom" } }, { status })
+    );
+    assert.deepEqual(tried, ["github/claude-opus-4.8-fast"], String(status));
+  }
+});
+
+test("resumed Codex body (signed history): a dispatched 429 still stops", async () => {
+  const { tried } = await twoTargets(
+    codexResumed(),
+    () => Response.json({ error: { message: "rate limited" } }, { status: 429 }),
+    { sanitizedSwitch: true }
+  );
+  assert.deepEqual(tried, ["github/claude-opus-4.8-fast"]);
+});

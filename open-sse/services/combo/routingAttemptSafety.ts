@@ -956,7 +956,13 @@ export function createRoutingAttemptGuard(options: {
             priorFailure = result;
             return result;
           }
-          if (input.providerBound) {
+          // DECLARED_TOOL_ADMISSION_V1 (2026-11-29): this stop is for real provider-held state or a
+          // signed history. A provider-run tool that is only DECLARED (Codex declares web_search on
+          // every request) falls through to the ordinary tool-request rules below: a 429 or a
+          // credit refusal (admission, nothing ran) may advance; 5xx, uncertain and other
+          // post-dispatch failures still stop with tool_replay_unqualified. Live: fresh Codex turns
+          // stopped here on a Gemini quota 429 after the NONDISPATCH fix moved them off target 1.
+          if (input.stateBound || input.signatureBound) {
             // NONDISPATCH_SWITCH_V1: a refusal made locally BEFORE any dispatch (request
             // compatibility, key limit, ...) sent nothing upstream, so moving on is the same as
             // the ranking having picked the next target first. Still stopped: provider-held
