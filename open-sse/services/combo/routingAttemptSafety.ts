@@ -69,6 +69,13 @@ export function markKnownNonDispatch<T extends Response>(response: T): T {
   nonDispatch.add(response);
   return response;
 }
+/**
+ * True only for a response a local refusal marked before any provider dispatch
+ * (markKnownNonDispatch). Wire status or body text never sets it.
+ */
+export function isKnownNonDispatch(response: Response): boolean {
+  return nonDispatch.has(response);
+}
 export function markRoutingTerminal<T extends Response>(response: T): T {
   terminal.add(response);
   return response;

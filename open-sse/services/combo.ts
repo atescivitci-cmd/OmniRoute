@@ -345,16 +345,19 @@ function getBootstrapLatencyMs(modelId: string): number {
   return DEFAULT_MODEL_P95_MS[normalized] ?? 1500;
 }
 
-/** The conversation's previous model, read only when quality-first with a band is active. */
+/**
+ * The conversation's previous model, read only when quality-first with a band is active.
+ * Reads the same family-scoped pin key as the context-cache pin (R4 P3).
+ */
 function qualityBandPriorModel(
   combo: { name: string; context_cache_protection?: unknown },
-  effectiveSessionId: string | null | undefined
+  pinSessionKey: string | null | undefined
 ): string | null {
   const fair = fairSelectionSettings();
   if (!fair.qualityFirst || !(fair.qualityBand > 0)) return null;
-  if (!combo.context_cache_protection || !effectiveSessionId) return null;
+  if (!combo.context_cache_protection || !pinSessionKey) return null;
   try {
-    return getLastSessionModel(effectiveSessionId, combo.name);
+    return getLastSessionModel(pinSessionKey, combo.name);
   } catch {
     return null;
   }
@@ -907,6 +910,7 @@ async function handleComboChatRemote({
     resilienceSettings,
     universalHandoffConfig,
     effectiveSessionId,
+    pinSessionKey,
     pinnedModel,
     clientRequestedStream,
     config,
@@ -1058,7 +1062,8 @@ async function handleComboChatRemote({
     buildAutoCandidates,
     // ROUTING_QUALITY_BAND continuity: the model this conversation used last, from the existing
     // context-cache session history. Read only while a quality band is active.
-    priorModel: qualityBandPriorModel(combo, effectiveSessionId),
+    priorModel: qualityBandPriorModel(combo, pinSessionKey),
+    pinSessionKey,
   });
   if ("earlyResponse" in targetResolution) return targetResolution.earlyResponse;
   const { stickyWeightedLimit, getWeightedStepKeyForTarget, preScreenMap } = targetResolution;
@@ -1141,7 +1146,7 @@ async function handleComboChatRemote({
     // Surface a recovery hint + auto-clear the session pin after enough consecutive
     // no-target failures (silent-stop fix). Threshold of 3 prevents a one-off account
     // wipe from destroying the prompt-cache pin benefit on the next request.
-    recordComboFailure(effectiveSessionId, combo.name);
+    recordComboFailure(pinSessionKey, combo.name);
     return errorResponseWithComboDiagnostics(
       404,
       "Combo has no executable targets",
@@ -1479,7 +1484,7 @@ async function handleComboChatRemote({
             const failureReason = reasoningExhausted
               ? "reasoning_budget_exhausted"
               : "max_attempts_exceeded";
-            recordComboFailure(effectiveSessionId, combo.name);
+            recordComboFailure(pinSessionKey, combo.name);
             return {
               ok: false,
               response: errorResponseWithComboDiagnostics(
@@ -1865,25 +1870,39 @@ async function handleComboChatRemote({
             // Silent-stop fix: reset the consecutive-failure counter for this session-combo pair
             // on every successful dispatch so a transient recovery doesn't get "credited" against
             // the threshold the user already paid through to clear the stale pin.
-            if (effectiveSessionId) {
-              clearComboFailureTracking(effectiveSessionId, combo.name);
+            if (pinSessionKey) {
+              clearComboFailureTracking(pinSessionKey, combo.name);
             }
             // Context cache pinning: record model usage for session-based pinning
             // (independent of universal handoff — always fires when context_cache_protection is on)
-            // #3825: write under the SAME effectiveSessionId used by the read site so a
-            // sessionless conversation re-pins to this model on its next turn.
+            // #3825: write under the SAME key used by the read site so a sessionless
+            // conversation re-pins to this model on its next turn. R4 P3: that key is the
+            // session scoped by request family, so a side request without tools never
+            // re-pins the tool thread.
             if (
               combo.context_cache_protection &&
-              effectiveSessionId &&
+              pinSessionKey &&
               !(body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
             ) {
               recordSessionModelUsage(
-                effectiveSessionId,
+                pinSessionKey,
                 combo.name,
                 modelStr,
                 provider,
                 target.connectionId ?? undefined
               );
+              // Keep the plain-session record exactly as before P3. The pin no longer reads it,
+              // but universal handoff and same-terminal continuity do: without this write their
+              // previous-model reads would change (e.g. handoff summaries on every family switch).
+              if (effectiveSessionId) {
+                recordSessionModelUsage(
+                  effectiveSessionId,
+                  combo.name,
+                  modelStr,
+                  provider,
+                  target.connectionId ?? undefined
+                );
+              }
             }
 
             // Universal handoff: record model usage for session
@@ -2629,7 +2648,7 @@ async function handleComboChatRemote({
         // Silent-stop fix: bump the failure counter so the session pin clears on the 3rd
         // consecutive all-inactive cascade; buildRecoveryHint emits `switch-combo` with a
         // next-step that points the user at /dashboard/providers.
-        recordComboFailure(effectiveSessionId, combo.name);
+        recordComboFailure(pinSessionKey, combo.name);
         return errorResponseWithComboDiagnostics(
           503,
           "Service temporarily unavailable: all upstream accounts are inactive",
@@ -2719,7 +2738,7 @@ async function handleComboChatRemote({
       // model: auto" instead of an opaque 5xx. We pass the upstream retry-after seconds to
       // the hint so the client can render a precise "wait Ns and retry" message.
       log.warn("COMBO", `All models failed | ${msg}`);
-      const { pinClearedNow } = recordComboFailure(effectiveSessionId, combo.name);
+      const { pinClearedNow } = recordComboFailure(pinSessionKey, combo.name);
       if (pinClearedNow) {
         log.info(
           "COMBO",
@@ -2737,7 +2756,7 @@ async function handleComboChatRemote({
     // Final fallback — when the dispatch returned without crystallizing a status (rare).
     // Surface the recovery hint with a generic retry recommendation so the client at least
     // gets a non-opaque message instead of "Combo routing completed without an upstream response".
-    recordComboFailure(effectiveSessionId, combo.name);
+    recordComboFailure(pinSessionKey, combo.name);
     return errorResponseWithComboDiagnostics(
       503,
       "Combo routing completed without an upstream response",

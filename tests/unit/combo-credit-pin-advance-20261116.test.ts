@@ -24,6 +24,7 @@ const { createRoutingAttemptGuard, isRoutingTerminal } =
   await import("../../open-sse/services/combo/routingAttemptSafety.ts");
 const { getDbInstance, resetDbInstance } = await import("../../src/lib/db/core.ts");
 const { recordSessionModelUsage } = await import("../../src/lib/db/contextHandoffs.ts");
+const { contextPinSessionKey } = await import("../../open-sse/services/combo/contextPinKey.ts");
 
 const noop = () => {};
 const log = { info: noop, warn: noop, debug: noop, error: noop };
@@ -76,7 +77,7 @@ function seedConnection() {
     .run();
 }
 
-function pinnedCombo() {
+function pinnedCombo(body: Record<string, unknown>) {
   const n = seq++;
   const combo = {
     name: `credit-pin-${n}`,
@@ -86,7 +87,13 @@ function pinnedCombo() {
     config: { maxRetries: 0, retryDelayMs: 0 },
   };
   const sessionId = `credit-pin-session-${n}`;
-  recordSessionModelUsage(sessionId, combo.name, `${PROVIDER}/last`, PROVIDER);
+  // The pin is keyed by session plus request family (R4 P3).
+  recordSessionModelUsage(
+    contextPinSessionKey(sessionId, body)!,
+    combo.name,
+    `${PROVIDER}/last`,
+    PROVIDER
+  );
   return { combo, sessionId };
 }
 
@@ -95,7 +102,7 @@ async function runPinned(
   pinnedResponse: () => Response
 ): Promise<{ res: Response; calls: string[]; bodies: string[] }> {
   seedConnection();
-  const { combo, sessionId } = pinnedCombo();
+  const { combo, sessionId } = pinnedCombo(body);
   const calls: string[] = [];
   const bodies: string[] = [];
   const res = await handleComboChat({

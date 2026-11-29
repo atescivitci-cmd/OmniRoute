@@ -53,9 +53,13 @@ import {
   routingStageFailure,
   routingGuardFor,
   isRoutingTerminal,
+  isKnownNonDispatch,
+  inspectReplayInput,
   routingFailure,
   cancelRoutingResponse,
 } from "./routingAttemptSafety.ts";
+import { probeRequestCompatibility } from "../requestCompatibility.ts";
+import { resolveRequestCompatibilityTarget } from "../requestCompatibilityTarget.ts";
 import {
   releaseQualityClone,
   releaseRejectedQualityResponse,
@@ -367,7 +371,7 @@ export async function tryPinnedModelDispatch(args: {
         event: "context_pin_decision",
         phase: reason.endsWith("affinity")
           ? "selected"
-          : reason === "pinned_attempt_not_accepted"
+          : reason === "pinned_attempt_not_accepted" || reason === "pinned_attempt_not_dispatched"
             ? "attempt_rejected"
             : "reselect",
         outcome: "unknown",
@@ -418,6 +422,41 @@ export async function tryPinnedModelDispatch(args: {
     }
     if (reason) {
       receipt(reason, { pinEligible: false, requiredCapabilities: required });
+      return null;
+    }
+  }
+  // R4 P1: the pin bypasses ranking, so it must pass the same request-compatibility probe
+  // ranking runs on every candidate (resolveAutoStrategy). A pinned target that cannot carry
+  // a required control of THIS request (e.g. thinking on a target that strips it) would be
+  // refused before dispatch and, on the pin path, returned to the client as a 422. Drop the
+  // pin instead and let the strategy pick a compatible target. The probe reads only the
+  // request shape and the target's catalog data; no provider or model is named here.
+  const pinParsed = parseModel(pinnedModel);
+  if (pinParsed.provider && pinParsed.model) {
+    const compatibility = probeRequestCompatibility(
+      body,
+      resolveRequestCompatibilityTarget(body, pinParsed.provider, pinParsed.model)
+    );
+    // Provider-held state (previous_response_id, conversation, container, provider-run tools)
+    // lives at the pinned provider; no other target can continue it. Keep the pin, so the
+    // pre-dispatch refusal stays terminal exactly as before, instead of rerouting.
+    // Walk the body only when the probe refused (bodies can be ~170k tokens).
+    const hardBound = compatibility.ok === false && inspectReplayInput(body).hardBound;
+    if (compatibility.ok === false && hardBound) {
+      receipt(`request_compatibility_${compatibility.code}`, {
+        pinEligible: true,
+        fallback: "none_provider_held_state",
+      });
+    }
+    if (compatibility.ok === false && !hardBound) {
+      receipt(`request_compatibility_${compatibility.code}`, {
+        pinEligible: false,
+        fallback: "normal_strategy",
+      });
+      log.warn(
+        "COMBO",
+        `Context-cache pin "${pinnedModel}" cannot serve this request (${compatibility.code}) — dropping pin, using strategy`
+      );
       return null;
     }
   }
@@ -477,6 +516,24 @@ export async function tryPinnedModelDispatch(args: {
       );
     }
     if (pinnedResult) {
+      // R4 P2: a refusal marked before any provider dispatch (typed locally, never inferred
+      // from status or body text) cannot have produced output or run a tool, so another
+      // target is safe. Hand over to the strategy instead of returning the refusal. A
+      // terminal outcome (the routing guard stopped the request) is still returned below.
+      if (
+        !pinnedResult.ok &&
+        isKnownNonDispatch(pinnedResult) &&
+        !isRoutingTerminal(pinnedResult)
+      ) {
+        void cancelRoutingResponse(pinnedResult);
+        receipt("pinned_attempt_not_dispatched", {
+          pinEligible: true,
+          fallback: "normal_strategy",
+          execution: "not_dispatched",
+          status: pinnedResult.status,
+        });
+        return null;
+      }
       const accepted = await evaluatePinnedResponse({
         pinnedResult,
         pinnedModel,
