@@ -548,9 +548,11 @@ test("context_cache_protection: pins body.model to last session model when histo
   const sessionId = "sess-cache-pin-active";
   const comboName = "cache-pin-combo";
 
-  // Pre-record a prior model usage for this session/combo
+  // Pre-record a prior model usage for this session/combo. The pin is keyed by session plus
+  // request family (R4 P3); this request declares no tools.
+  const { contextPinSessionKey } = await import("../../open-sse/services/combo/contextPinKey.ts");
   handoffDb.recordSessionModelUsage(
-    sessionId,
+    contextPinSessionKey(sessionId, { messages: [] })!,
     comboName,
     "anthropic/claude-3-5-sonnet",
     "anthropic"

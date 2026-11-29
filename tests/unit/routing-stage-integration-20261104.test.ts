@@ -381,6 +381,7 @@ test("quorum cutoff aborts nested pipeline and forbids its later step after sett
 async function pinnedComposite(strategy: string, dispatch: any) {
   const { getDbInstance } = await import("../../src/lib/db/core.ts");
   const { recordSessionModelUsage } = await import("../../src/lib/db/contextHandoffs.ts");
+  const { contextPinSessionKey } = await import("../../open-sse/services/combo/contextPinKey.ts");
   getDbInstance()
     .prepare(
       "INSERT OR IGNORE INTO provider_connections (id,provider,auth_type,name,is_active,test_status,created_at,updated_at) VALUES ('stage-pin','stagepin','api_key','fixture',1,'active',datetime('now'),datetime('now'))"
@@ -401,7 +402,13 @@ async function pinnedComposite(strategy: string, dispatch: any) {
         : {}),
     },
   };
-  recordSessionModelUsage(`stage-pin-session-${n}`, combo.name, "stagepin/last", "stagepin");
+  // The pin is keyed by session plus request family (R4 P3).
+  recordSessionModelUsage(
+    contextPinSessionKey(`stage-pin-session-${n}`, body())!,
+    combo.name,
+    "stagepin/last",
+    "stagepin"
+  );
   return handleComboChat({
     body: body(),
     combo,

@@ -21,8 +21,12 @@ import { resolveComboSetupConfig, resolveComboTargetTimeoutMsForCombo } from "..
 import { resolveResilienceSettings } from "../../../src/lib/resilience/settings";
 import { FETCH_TIMEOUT_MS } from "../../config/constants.ts";
 import { deriveComboSessionKey } from "./autoStrategy.ts";
+import { contextPinSessionKey } from "./contextPinKey.ts";
 import type { ComboContext } from "./context.ts";
-import { classifyToolContinuation, resolveFitFirstFreeConfig } from "../autoCombo/fitFirstPolicy.ts";
+import {
+  classifyToolContinuation,
+  resolveFitFirstFreeConfig,
+} from "../autoCombo/fitFirstPolicy.ts";
 
 export interface ComboSetup {
   strategy: ReturnType<typeof normalizeRoutingStrategy>;
@@ -30,6 +34,11 @@ export interface ComboSetup {
   resilienceSettings: ReturnType<typeof resolveResilienceSettings>;
   universalHandoffConfig: ReturnType<typeof resolveUniversalHandoffConfig>;
   effectiveSessionId: string | null;
+  /**
+   * session_model_history key of the context-cache pin: effectiveSessionId scoped by request
+   * family (tools / no tools, see contextPinKey.ts). Null when pinning is off.
+   */
+  pinSessionKey: string | null;
   pinnedModel: string | null;
   clientRequestedStream: boolean;
   config: ReturnType<typeof resolveComboSetupConfig>;
@@ -53,29 +62,39 @@ export interface ComboSetup {
  */
 function resolveContextCachePin(ctx: ComboContext): {
   effectiveSessionId: string | null;
+  pinSessionKey: string | null;
   pinnedModel: string | null;
 } {
   const { combo, relayOptions, log } = ctx;
   const effectiveSessionId: string | null = combo.context_cache_protection
     ? (relayOptions?.sessionId ?? deriveComboSessionKey(ctx.body))
     : null;
+  // R4 P3: a side request without tools must not overwrite the tool thread's pin.
+  const pinSessionKey = contextPinSessionKey(effectiveSessionId, ctx.body);
   let pinnedModel: string | null = null;
   if (
     combo.context_cache_protection &&
-    effectiveSessionId &&
+    pinSessionKey &&
     !(ctx.body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
   ) {
-    const pinned = getLastSessionModel(effectiveSessionId, combo.name);
+    const pinned = getLastSessionModel(pinSessionKey, combo.name);
     if (pinned) {
       const fitFirst = resolveFitFirstFreeConfig(combo);
       const boundary = classifyToolContinuation(ctx.body);
       if (fitFirst.enabled && !boundary.continuation) {
-        log.info("COMBO", JSON.stringify({
-          event: "context_pin_decision", phase: "reselect", outcome: "unknown",
-          requestId: relayOptions?.routingRequestId ?? null,
-          reason: boundary.reason, boundary, priorModel: pinned,
-        }));
-        return { effectiveSessionId, pinnedModel: null };
+        log.info(
+          "COMBO",
+          JSON.stringify({
+            event: "context_pin_decision",
+            phase: "reselect",
+            outcome: "unknown",
+            requestId: relayOptions?.routingRequestId ?? null,
+            reason: boundary.reason,
+            boundary,
+            priorModel: pinned,
+          })
+        );
+        return { effectiveSessionId, pinSessionKey, pinnedModel: null };
       }
       // Preserve the original alias for fit-first admission and decision receipts.
       // Actual dispatch receives pinnedModel only after its eligibility checks.
@@ -84,7 +103,7 @@ function resolveContextCachePin(ctx: ComboContext): {
       log.info("COMBO", `[#401] Context cache: prior model candidate=${pinned} (server-side)`);
     }
   }
-  return { effectiveSessionId, pinnedModel };
+  return { effectiveSessionId, pinSessionKey, pinnedModel };
 }
 
 export function phaseComboSetup(ctx: ComboContext): ComboSetup {
@@ -105,7 +124,7 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
   );
 
   // Server-side context cache pinning (rewrites ctx.body when a model is pinned).
-  const { effectiveSessionId, pinnedModel } = resolveContextCachePin(ctx);
+  const { effectiveSessionId, pinSessionKey, pinnedModel } = resolveContextCachePin(ctx);
 
   // ── Combo Agent Middleware (#399 + #401) ────────────────────────────────
   // Apply system_message override, tool_filter_regex.
@@ -136,6 +155,7 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
     resilienceSettings,
     universalHandoffConfig,
     effectiveSessionId,
+    pinSessionKey,
     pinnedModel,
     clientRequestedStream,
     config,
