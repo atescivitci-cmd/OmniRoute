@@ -790,7 +790,18 @@ export async function resolveAutoStrategyOrder(
           candidates: fitFirstDecision.ranked.map((entry) => ({
             provider: entry.candidate.provider,
             model: entry.candidate.model,
-            expectedMs: entry.factors.tiered?.expectedMs ?? null,
+            expectedMs:
+              entry.factors.tiered?.expectedMs ?? entry.factors.tiered?.estimateMs ?? null,
+            basis:
+              entry.factors.tiered?.expectedMs != null
+                ? ("measured" as const)
+                : entry.factors.tiered?.estimateMs != null
+                  ? entry.factors.tiered.speedSource === "provider_class_median"
+                    ? ("provider" as const)
+                    : entry.factors.tiered.speedSource === "own_any_class"
+                      ? ("model_any_class" as const)
+                      : ("pool" as const)
+                  : null,
           })),
         };
       }

@@ -166,7 +166,12 @@ const clearRows = () => getDbInstance().prepare("DELETE FROM usage_history").run
 async function assembleAndRank(
   pairs: Pair[],
   body: Record<string, unknown>,
-  extra: { tiered?: TieredSettings; conversationKey?: string; priorModel?: string } = {}
+  extra: {
+    tiered?: TieredSettings;
+    conversationKey?: string;
+    priorModel?: string;
+    localFallbackPolicy?: "last" | null;
+  } = {}
 ) {
   const { buildAutoCandidates } = await import("../../open-sse/services/combo.ts");
   const candidates = (await buildAutoCandidates(
@@ -504,9 +509,17 @@ test("unknown speed is neutral: an unmeasured model ranks between a fast and a s
   const g = factorsOf(d, GROQ).tiered!;
   assert.equal(g.expectedMs, null);
   assert.equal(g.speedScope, null);
-  assert.equal(g.speedNorm, 0.5, "the anchor midpoint: neither rewarded nor punished");
+  // Unmeasured: the provider's class median when it has one, else the pool's measured median.
+  assert.equal(g.speedSource, "pool_class_median");
   assert.equal(factorsOf(d, OPUS).tiered!.speedNorm, 0.773, "fastest anchor, shrunk 12/22");
   assert.ok(factorsOf(d, FLASH).tiered!.speedNorm < 0.5);
+  assert.equal(g.speedNorm, 0.566, "median of 0.773 and 0.358: between the fast and the slow one");
+  assert.ok(g.estimateMs! > 0);
+  // Nothing measured at all: neutral.
+  clearRows();
+  const none = await assembleAndRank([OPUS, GROQ], MEDIUM, { tiered: NO_EXPLORE });
+  assert.equal(factorsOf(none, GROQ).tiered!.speedSource, "neutral");
+  assert.equal(factorsOf(none, GROQ).tiered!.speedNorm, 0.5);
   setFlags({});
 });
 
@@ -551,6 +564,13 @@ test("exploration: a simple conversation whose draw falls in the share goes to a
     if (hit) explored++;
   }
   assert.ok(explored >= 1 && explored <= 12, `explored ${explored} of 100`);
+  // A fresh medium ask explores too (same unmeasured GROQ).
+  const mediumExplore = await assembleAndRank(pool, MEDIUM, {
+    tiered: { ...NO_EXPLORE, explorationShare: 1 },
+    conversationKey: "conv-m",
+  });
+  assert.equal(mediumExplore.ranked[0].factors.tiered?.tier, "medium");
+  assert.ok(mediumExplore.ranked[0].factors.tiered?.exploration, "a fresh medium ask explores");
   // Known slow in another class (any-class prior above the neutral 11 s): never explored.
   for (let i = 0; i < 5; i++) {
     insertRow(GROQ, { latencyMs: 30_000, cls: "t2s", minutesAgo: 50 + i });
@@ -561,12 +581,31 @@ test("exploration: a simple conversation whose draw falls in the share goes to a
   });
   assert.equal(order(slowPrior)[0], id(HAIKU));
   assert.ok(factorsOf(slowPrior, GROQ).tiered!.priorMs! > 11_000);
-  // Medium and complex never explore.
-  const medium = await assembleAndRank(pool, MEDIUM, {
-    tiered: { ...NO_EXPLORE, explorationShare: 1 },
-    conversationKey: "conv-b",
-  });
-  assert.ok(medium.ranked.every((e) => e.factors.tiered?.exploration === undefined));
+  // Medium fresh asks may explore; complex work and tool-loop turns never do.
+
+  const loopBody = {
+    ...SIMPLE,
+    messages: [
+      { role: "user", content: "what's the weather in Boston" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "get_weather", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "c1", content: "sunny" },
+    ],
+  };
+  for (const body of [COMPLEX, loopBody]) {
+    for (let i = 0; i < 20; i++) {
+      const d = await assembleAndRank(pool, body, {
+        tiered: { ...NO_EXPLORE, explorationShare: 1 },
+        conversationKey: `conv-${i}`,
+      });
+      assert.ok(d.ranked.every((e) => e.factors.tiered?.exploration === undefined));
+    }
+  }
   setFlags({});
 });
 
@@ -771,4 +810,115 @@ test("cache affinity keeps unbound targets in their slots and, for a tiered orde
   );
   assert.equal(kept[0], ranked[2], "the affinity account of model a first in a's slot");
   assert.equal(kept[2], ranked[0]);
+});
+
+// ─────────────────────────── v2: tier from the ask, effort variants, no local-last ───────────────
+
+test("tier comes from the ask: a coding client's big context and tool inventory do not make 'thanks' complex", async () => {
+  const { tieredTaskTier, classifyTask } =
+    await import("../../open-sse/services/taskAwareRouting.ts");
+  const tools = Array.from({ length: 12 }, (_, i) => ({
+    type: "function",
+    function: { name: `tool_${i}`, parameters: { type: "object" } },
+  }));
+  const terminal = (ask: string, more: Array<Record<string, unknown>> = []) => ({
+    stream: true,
+    system: "You are a coding agent. Follow the repository rules. ".repeat(3000),
+    tools,
+    messages: [{ role: "user", content: ask }, ...more],
+  });
+  setFlags({});
+  assert.ok(
+    ["heavy", "critical"].includes(classifyTask(terminal("thanks")).level),
+    "the legacy level is size-driven"
+  );
+  setFlags({ ROUTING_TIERED_WEIGHTS: "1", ROUTING_LIGHT_BY_ASK: "1" });
+  assert.equal(tieredTaskTier(terminal("thanks")).tier, "simple");
+  assert.equal(tieredTaskTier(terminal("fix the failing test in parser.ts")).tier, "medium");
+  assert.equal(
+    tieredTaskTier(terminal("implement a caching layer for the pricing API")).tier,
+    "complex"
+  );
+  assert.equal(tieredTaskTier(terminal("x".repeat(5000))).tier, "complex", "a long ask");
+  // A tool loop keeps the opening turn's tier, and never drops below medium.
+  const loop = (ask: string) =>
+    terminal(ask, [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "read_file", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "c1", content: "file contents" },
+    ]);
+  const greetingLoop = tieredTaskTier(loop("what's in the readme?"));
+  assert.equal(greetingLoop.tier, "medium");
+  assert.ok(greetingLoop.reasons.includes("tool_loop_floor"));
+  assert.equal(tieredTaskTier(loop("refactor the session store to use sqlite")).tier, "complex");
+  setFlags({});
+});
+
+test("effort variants of one model compete as ONE candidate; the tier picks the effort", async () => {
+  clearRows();
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
+  const variants: Pair[] = [
+    ["codex", "gpt-5.6-sol"],
+    ["codex", "gpt-5.6-sol-low"],
+    ["codex", "gpt-5.6-sol-high"],
+    ["codex", "gpt-5.6-sol-xhigh"],
+  ];
+  const pool = [...variants, HAIKU];
+  const pick = async (body: Record<string, unknown>) => {
+    const d = await assembleAndRank(pool, body, { tiered: NO_EXPLORE });
+    const codex = d.ranked.filter((e) => e.candidate.provider === "codex");
+    assert.equal(codex.length, 1, "one codex candidate after the collapse");
+    const collapsed = d.excluded.filter((e) => e.reason === "effort_variant_collapsed");
+    assert.equal(collapsed.length, 3);
+    assert.equal(codex[0].factors.tiered!.effortVariantsCollapsed, 3);
+    assert.equal(codex[0].factors.qualitySource, "lmarena", "quality of the base model");
+    return codex[0].candidate.model;
+  };
+  assert.equal(await pick(SIMPLE), "gpt-5.6-sol-low");
+  assert.equal(await pick(MEDIUM), "gpt-5.6-sol");
+  assert.equal(await pick(COMPLEX), "gpt-5.6-sol-high");
+  // Flag off: every variant still competes (today's behaviour).
+  setFlags({ ROUTING_QUALITY_FIRST: "1" });
+  const today = await assembleAndRank(pool, SIMPLE);
+  assert.equal(today.ranked.filter((e) => e.candidate.provider === "codex").length, 4);
+  setFlags({});
+});
+
+test("no local-last under tiered: a local model competes on the same score; flag off keeps local last", async () => {
+  clearRows();
+  const LOCAL: Pair = ["ollama", "gpt-oss-120b"]; // 0.837 general, clears the 0.83 floor
+  speed(LOCAL, 400, "c0s");
+  speed(HAIKU, 6_000, "c0s");
+  speed(OPUS, 9_000, "c0s");
+  const pool = [OPUS, HAIKU, LOCAL];
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
+  const tiered = await assembleAndRank(pool, SIMPLE, {
+    tiered: NO_EXPLORE,
+    localFallbackPolicy: "last",
+  });
+  assert.equal(order(tiered)[0], id(LOCAL), "fastest, clears the floor: wins on the same score");
+  setFlags({ ROUTING_QUALITY_FIRST: "1" });
+  const today = await assembleAndRank(pool, SIMPLE, { localFallbackPolicy: "last" });
+  assert.equal(order(today).at(-1), id(LOCAL), "today's local-last ordering is unchanged");
+  setFlags({});
+});
+
+test("an unmeasured model known slow in other classes is not given a fast estimate", async () => {
+  clearRows();
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
+  speed(HAIKU, 1_500, "c0s");
+  speed(FLASH, 2_000, "c0s");
+  // OPUS: never seen on chat, 30 s on big tool turns.
+  for (let i = 0; i < 6; i++)
+    insertRow(OPUS, { latencyMs: 30_000, cls: "t2s", minutesAgo: 40 + i });
+  const d = await assembleAndRank([HAIKU, FLASH, OPUS], SIMPLE, { tiered: NO_EXPLORE });
+  const o = factorsOf(d, OPUS).tiered!;
+  assert.equal(o.speedSource, "own_any_class");
+  assert.ok(o.speedNorm < factorsOf(d, FLASH).tiered!.speedNorm);
+  setFlags({});
 });

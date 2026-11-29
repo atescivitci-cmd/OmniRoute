@@ -54,8 +54,11 @@ import { getCatalogToolCallVerdict } from "../../../src/lib/db/catalogToolEviden
 import { ageHours as qualityAgeHours, QUALITY_STALE_AFTER_HOURS } from "./qualityAge.ts";
 import type { ProviderCandidate } from "./scoring.ts";
 import { quotaRankingFactor } from "./scoring.ts";
+import { tieredTaskTier } from "../taskAwareRouting.ts";
 import {
   anchoredSpeed,
+  effortVariant,
+  pickEffortVariant,
   DEFAULT_SPEED_FAST_MS,
   DEFAULT_SPEED_SLOW_MS,
   explorationBucket,
@@ -69,6 +72,7 @@ import {
   tieredSettings,
   TIER_WEIGHTS,
   type SpeedEvidence,
+  type TaskTier,
   type TieredFactors,
   type TieredSettings,
 } from "./tieredSelection.ts";
@@ -114,6 +118,12 @@ export interface FitFirstCandidate extends ProviderCandidate {
   failureAvoidance?: FailureAvoidance | null;
   /** ROUTING_TIERED_WEIGHTS only, set by assembly: any-class expected time (exploration prior). */
   speedPriorMs?: number | null;
+  /** ROUTING_TIERED_WEIGHTS only, set by assembly: this provider's pooled class speed, or null. */
+  providerSpeedEvidence?: SpeedEvidence | null;
+  /** ROUTING_TIERED_WEIGHTS only, set by assembly: this model's own any-class speed, or null. */
+  anyClassSpeedEvidence?: SpeedEvidence | null;
+  /** ROUTING_TIERED_WEIGHTS only, set by the ranker: other effort variants folded into this one. */
+  effortSiblings?: string[];
   /**
    * ROUTING_TIERED_WEIGHTS only, set by assembly: measured speed of this model for the request's
    * class (tieredSelection.computeSpeedEvidence), or null when it has too few samples.
@@ -1037,6 +1047,53 @@ function durableEvidenceFactors(note: DurableEvidenceNote): Partial<FitFirstFact
 }
 
 /**
+ * ROUTING_TIERED_WEIGHTS: one candidate per provider, account and base model (tieredSelection
+ * effortVariant). The tier picks which effort variant stays; the others are recorded as excluded
+ * ("effort_variant_collapsed") so a decision shows them, and their ids are kept on the survivor.
+ */
+function collapseEffortVariants(
+  candidates: FitFirstCandidate[],
+  tier: TaskTier,
+  excluded: FitFirstExclusion[]
+): FitFirstCandidate[] {
+  const groups = new Map<string, FitFirstCandidate[]>();
+  for (const candidate of candidates) {
+    const { base } = effortVariant(candidate.model);
+    const key = `${candidate.provider}\0${candidate.connectionId ?? ""}\0${base.toLowerCase()}`;
+    const group = groups.get(key) ?? [];
+    group.push(candidate);
+    groups.set(key, group);
+  }
+  const keep = new Set<FitFirstCandidate>();
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      group[0].effortSiblings = undefined;
+      keep.add(group[0]);
+      continue;
+    }
+    const chosen =
+      group[
+        pickEffortVariant(
+          tier,
+          group.map((c) => effortVariant(c.model).effort)
+        )
+      ];
+    chosen.effortSiblings = group.filter((c) => c !== chosen).map((c) => c.model);
+    keep.add(chosen);
+    for (const other of group) {
+      if (other === chosen) continue;
+      excluded.push({
+        provider: other.provider,
+        model: other.model,
+        reason: "effort_variant_collapsed",
+        provenance: other.provenance,
+      });
+    }
+  }
+  return candidates.filter((candidate) => keep.has(candidate));
+}
+
+/**
  * ROUTING_TIERED_WEIGHTS, simple tier only, after the band (tieredSelection.ts):
  *  1. exploration: when the CONVERSATION's key falls inside `share`, an eligible candidate of the
  *     head group (top local tier, not failure-demoted, clears the quality floor, proven quality)
@@ -1058,6 +1115,11 @@ function applySimpleTierExplorationAndEscalation(
     localTier: (provider: string) => number;
     belowFloor: (entry: RankedFitFirstCandidate) => number;
     unproven: (entry: RankedFitFirstCandidate) => number;
+    /** Exploration only (simple and medium fresh asks); the escalation tail is simple only. */
+    explore: boolean;
+    escalate: boolean;
+    /** Exploration targets must clear this quality whatever the tier (the simple floor). */
+    exploreQualityFloor: number;
   }
 ): void {
   const { localTier, belowFloor, unproven } = options;
@@ -1066,7 +1128,8 @@ function applySimpleTierExplorationAndEscalation(
     localTier(entry.candidate.provider) === topTier &&
     failureAvoidanceTier(entry.candidate) === 0 &&
     !belowFloor(entry) &&
-    !unproven(entry);
+    !unproven(entry) &&
+    (entry.factors.qualityScore ?? 0) >= options.exploreQualityFloor - 1e-9;
   const prior = options.priorModel?.toLowerCase() ?? null;
   const priorStillEligible =
     !!prior &&
@@ -1074,7 +1137,7 @@ function applySimpleTierExplorationAndEscalation(
       (entry) =>
         headEligible(entry) && candidateModelString(entry.candidate).toLowerCase() === prior
     );
-  if (options.share > 0 && !priorStillEligible) {
+  if (options.explore && options.share > 0 && !priorStillEligible) {
     const bucket = explorationBucket(options.key);
     const pool = ranked.filter(
       (entry) =>
@@ -1102,6 +1165,7 @@ function applySimpleTierExplorationAndEscalation(
       };
     }
   }
+  if (!options.escalate) return;
   const tail = ranked
     .slice(1)
     .sort(
@@ -1163,6 +1227,11 @@ export function rankFitFirstFreeCandidates(args: {
   // ROUTING_QUALITY_FIRST: rank on task quality only; history may only exclude (qualityFirst.ts).
   const qualityFirst = fair.qualityFirst === true;
   const excluded: FitFirstExclusion[] = [];
+  // ROUTING_TIERED_WEIGHTS (only on top of quality-first): the tier comes from the ASK
+  // (taskAwareRouting.tieredTaskTier), not from the request size or tool inventory.
+  const tieredConfig = args.tiered ?? tieredSettings();
+  const tieredWanted = qualityFirst && tieredConfig.enabled === true;
+  const tierInfo = tieredWanted ? tieredTaskTier(args.body) : null;
   // ROUTING_TOOLS_FROM_CATALOG: an UNKNOWN own-provider tool verdict (null) may be settled by the
   // models.dev catalog rows of the same model id; an explicit false anywhere still excludes.
   const toolsVerified = (candidate: FitFirstCandidate): boolean => {
@@ -1171,7 +1240,7 @@ export function rankFitFirstFreeCandidates(args: {
     if (own === false || fair.toolsFromCatalog !== true) return false;
     return getCatalogToolCallVerdict(candidate.model) === true;
   };
-  const eligible = args.candidates.filter((candidate) => {
+  let eligible = args.candidates.filter((candidate) => {
     let reason = "";
     if (allowedProviders.size === 0 || !allowedProviders.has(candidate.provider.toLowerCase())) {
       reason = args.configuredAccounts
@@ -1230,6 +1299,7 @@ export function rankFitFirstFreeCandidates(args: {
     });
     return false;
   });
+  if (tierInfo) eligible = collapseEffortVariants(eligible, tierInfo.tier, excluded);
   const requestClass = fair.classEvidence && !qualityFirst ? deriveRequestClass(args.body) : null;
   const classPool = requestClass
     ? eligible.find((candidate) => candidate.classEvidencePool)?.classEvidencePool
@@ -1329,10 +1399,19 @@ export function rankFitFirstFreeCandidates(args: {
   let qualityFallback: "no_measured_candidates" | undefined;
   if (qualityFirst) {
     for (const candidate of eligible) {
-      qualityByCandidate.set(
-        candidate,
-        getTaskQualityWithSource(candidate.provider, candidate.model, qualityTask, now)
-      );
+      let quality = getTaskQualityWithSource(candidate.provider, candidate.model, qualityTask, now);
+      // A collapsed effort variant with no quality row of its own borrows a sibling's (same base
+      // model): the effort changes how it is run, not which model it is.
+      if (quality.source.startsWith("neutral") && candidate.effortSiblings?.length) {
+        for (const sibling of candidate.effortSiblings) {
+          const borrowed = getTaskQualityWithSource(candidate.provider, sibling, qualityTask, now);
+          if (!borrowed.source.startsWith("neutral")) {
+            quality = borrowed;
+            break;
+          }
+        }
+      }
+      qualityByCandidate.set(candidate, quality);
     }
     const measured = [...qualityByCandidate.values()]
       .filter((quality) => !quality.source.startsWith("neutral"))
@@ -1362,9 +1441,12 @@ export function rankFitFirstFreeCandidates(args: {
     neutralBasis === "pool_min" && entry.factors.qualitySource?.startsWith("neutral") ? 1 : 0;
   // ROUTING_TIERED_WEIGHTS (only on top of a quality-first ranking with measured candidates):
   // score = wq * qualityNorm + ws * speedNorm, weights by the request's tier (tieredSelection.ts).
-  const tieredConfig = args.tiered ?? tieredSettings();
-  const tiered = qualityRanking && tieredConfig.enabled === true;
-  const tier = taskTierForLevel(task.level);
+  const tiered = qualityRanking && tieredWanted;
+  const tier = tierInfo?.tier ?? taskTierForLevel(task.level);
+  // DEL-10 (2026-11-29): every provider, local and free included, competes on the same score. The
+  // tiered order never consults the local-last policy; the other rankings keep it unchanged.
+  const localTierOf = (provider: string) =>
+    tiered ? 0 : localFallbackTier(provider, args.localFallbackPolicy);
   const tieredByCandidate = new Map<FitFirstCandidate, { score: number; factors: TieredFactors }>();
   if (tiered) {
     const measuredBest = Math.max(
@@ -1375,19 +1457,62 @@ export function rankFitFirstFreeCandidates(args: {
     const fastMs = tieredConfig.speedFastMs ?? DEFAULT_SPEED_FAST_MS;
     const slowMs = tieredConfig.speedSlowMs ?? DEFAULT_SPEED_SLOW_MS;
     const minSamples = tieredConfig.speedMinSamples ?? SPEED_MIN_SAMPLES;
+    // Measured speed: fixed anchors (pool-independent), shrunk toward neutral by the samples.
+    const measuredSpeed = (evidence: SpeedEvidence) =>
+      shrinkSpeed(
+        anchoredSpeed(evidence.normalizedMs, fastMs, slowMs),
+        evidence.samples,
+        minSamples
+      );
+    const measuredPool = eligible.filter((candidate) => candidate.speedEvidence);
+    const poolMedian = (values: number[]) => {
+      const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+      if (!sorted.length) return null;
+      const mid = Math.floor(sorted.length / 2);
+      return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    };
+    const poolSpeed = poolMedian(measuredPool.map((c) => measuredSpeed(c.speedEvidence!)));
+    const poolEstimate = poolMedian(measuredPool.map((c) => c.speedEvidence!.expectedMs));
     eligible.forEach((candidate) => {
       const quality = qualityByCandidate.get(candidate)!;
       const qualityNorm = normalizeQuality(quality.score, measuredBest);
       const speed = candidate.speedEvidence ?? null;
-      // Fixed anchors (pool-independent), shrunk toward neutral by the sample count.
-      const speedNorm = speed
-        ? shrinkSpeed(anchoredSpeed(speed.normalizedMs, fastMs, slowMs), speed.samples, minSamples)
-        : 0.5;
+      const providerSpeed = candidate.providerSpeedEvidence ?? null;
+      // Unmeasured: the provider's class median (>= min samples), else the median of the measured
+      // candidates of this pool, else neutral. Never the ~11 s anchor midpoint while the pool has
+      // measured candidates: that made the most-measured incumbent win by default.
+      let speedSource: TieredFactors["speedSource"] = speed
+        ? "measured"
+        : providerSpeed
+          ? "provider_class_median"
+          : poolSpeed !== null
+            ? "pool_class_median"
+            : "neutral";
+      let speedNorm = speed
+        ? measuredSpeed(speed)
+        : providerSpeed
+          ? measuredSpeed(providerSpeed)
+          : (poolSpeed ?? 0.5);
+      // An unmeasured model already known to be slower in other classes never gets a faster
+      // estimate than its own record (a 13 s tool-turn model is not assumed fast for a greeting).
+      const ownAnyClass = speed ? null : (candidate.anyClassSpeedEvidence ?? null);
+      if (ownAnyClass && measuredSpeed(ownAnyClass) < speedNorm) {
+        speedNorm = measuredSpeed(ownAnyClass);
+        speedSource = "own_any_class";
+      }
       const round = (value: number) => Math.round(value * 1000) / 1000;
-      const finiteOrNull = (value: number | undefined) =>
+      const finiteOrNull = (value: number | null | undefined) =>
         typeof value === "number" && Number.isFinite(value) ? value : null;
+      const estimateMs = speed
+        ? null
+        : speedSource === "own_any_class"
+          ? finiteOrNull(ownAnyClass!.expectedMs)
+          : providerSpeed
+            ? finiteOrNull(providerSpeed.expectedMs)
+            : finiteOrNull(poolEstimate);
       const factors: TieredFactors = {
         tier,
+        ...(tierInfo && { tierReasons: tierInfo.reasons }),
         weights: TIER_WEIGHTS[tier],
         qualityNorm: round(qualityNorm),
         speedNorm: round(speedNorm),
@@ -1396,7 +1521,12 @@ export function rankFitFirstFreeCandidates(args: {
         successRate: speed ? speed.successRate : null,
         speedSamples: speed ? speed.samples : 0,
         speedScope: speed ? speed.scope : null,
-        priorMs: finiteOrNull(candidate.speedPriorMs ?? undefined),
+        priorMs: finiteOrNull(candidate.speedPriorMs),
+        speedSource,
+        estimateMs: estimateMs === null ? null : Math.round(estimateMs),
+        ...(candidate.effortSiblings?.length && {
+          effortVariantsCollapsed: candidate.effortSiblings.length,
+        }),
         ...(tier === "simple" && {
           qualityFloor: tieredConfig.simpleQualityFloor,
           // No quality data never clears the floor: unknown is not proven good enough.
@@ -1541,10 +1671,9 @@ export function rankFitFirstFreeCandidates(args: {
     })
     .sort((a, b) =>
       tiered
-        ? // Tiered: local-last tier, failure demotion, the simple quality floor, proven quality
-          // before unproven, then the tiered score and the provider-spread conversation hash.
-          localFallbackTier(a.candidate.provider, args.localFallbackPolicy) -
-            localFallbackTier(b.candidate.provider, args.localFallbackPolicy) ||
+        ? // Tiered: failure demotion, the simple quality floor, proven quality before unproven,
+          // then the tiered score and the provider-spread conversation hash. No local-last or
+          // free-first tier: every provider competes on the same score (DEL-10).
           failureAvoidanceTier(a.candidate) - failureAvoidanceTier(b.candidate) ||
           belowFloor(a) - belowFloor(b) ||
           unproven(a) - unproven(b) ||
@@ -1579,11 +1708,11 @@ export function rankFitFirstFreeCandidates(args: {
   // turn while the pool and the scores are unchanged). Nothing else moves.
   const qualityBand = qualityRanking ? (fair.qualityBand ?? 0) : 0;
   if (qualityBand > 0 && ranked.length > 0) {
-    const topTier = localFallbackTier(ranked[0].candidate.provider, args.localFallbackPolicy);
+    const topTier = localTierOf(ranked[0].candidate.provider);
     const floor = ranked[0].factors.score - qualityBand - 1e-9;
     const members = ranked.filter(
       (entry) =>
-        localFallbackTier(entry.candidate.provider, args.localFallbackPolicy) === topTier &&
+        localTierOf(entry.candidate.provider) === topTier &&
         entry.factors.score >= floor &&
         !unproven(entry) &&
         !belowFloor(entry) &&
@@ -1612,8 +1741,14 @@ export function rankFitFirstFreeCandidates(args: {
     ranked.splice(0, ranked.length, ...reordered);
   }
 
-  if (tiered && tier === "simple" && ranked.length > 1) {
+  // Exploration (evidence gathering for unmeasured models): simple and medium FRESH asks only,
+  // never complex work and never inside a tool loop. Escalation tail: simple only.
+  const freshAsk = !tierInfo?.continuation;
+  if (tiered && tier !== "complex" && ranked.length > 1) {
     applySimpleTierExplorationAndEscalation(ranked, {
+      explore: freshAsk,
+      escalate: tier === "simple",
+      exploreQualityFloor: tieredConfig.simpleQualityFloor,
       share: tieredConfig.explorationShare,
       // The conversation, never the request: one conversation draws the same way every turn.
       key: fingerprint,
@@ -1622,7 +1757,7 @@ export function rankFitFirstFreeCandidates(args: {
         tieredConfig.speedFastMs ?? DEFAULT_SPEED_FAST_MS,
         tieredConfig.speedSlowMs ?? DEFAULT_SPEED_SLOW_MS
       ),
-      localTier: (provider) => localFallbackTier(provider, args.localFallbackPolicy),
+      localTier: localTierOf,
       belowFloor,
       unproven,
     });
@@ -1631,17 +1766,13 @@ export function rankFitFirstFreeCandidates(args: {
   // Band selection only reorders the head of the list, only with its own setting above zero, and
   // only when no local-last tier split the list.
   const oneTier = ranked.every(
-    (entry) =>
-      localFallbackTier(entry.candidate.provider, args.localFallbackPolicy) ===
-      localFallbackTier(ranked[0].candidate.provider, args.localFallbackPolicy)
+    (entry) => localTierOf(entry.candidate.provider) === localTierOf(ranked[0].candidate.provider)
   );
   if (classActive && ranked.length > 1 && oneTier) {
     if (fair.tieBand > 0) applyBand(ranked, fair.tieBand);
   }
   // No band or tie reordering may lift a demoted candidate back above a healthy one.
-  demoteAvoidedCandidates(ranked, (provider) =>
-    localFallbackTier(provider, args.localFallbackPolicy)
-  );
+  demoteAvoidedCandidates(ranked, localTierOf);
 
   return {
     taskIntent,

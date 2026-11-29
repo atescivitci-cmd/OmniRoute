@@ -170,7 +170,7 @@ function evidenceOf(cell: Cell, scope: SpeedScope): SpeedEvidence {
 
 function collect(
   rows: Iterable<SpeedEvidenceRow>,
-  options: { now?: number; excludeRoutingCanary?: boolean },
+  options: { now?: number; excludeRoutingCanary?: boolean; byProvider?: boolean },
   bucket: (row: SpeedEvidenceRow, short: boolean) => SpeedScope[]
 ): Map<string, Partial<Record<SpeedScope, Cell>>> {
   const now = options.now ?? Date.now();
@@ -184,7 +184,7 @@ function collect(
     if (!outcome) continue;
     const scopes = bucket(row, now - at <= SPEED_SHORT_WINDOW_MS);
     if (scopes.length === 0) continue;
-    const key = `${row.provider}/${row.model}`;
+    const key = options.byProvider ? row.provider : `${row.provider}/${row.model}`;
     let byScope = cells.get(key);
     if (!byScope) {
       byScope = {};
@@ -215,6 +215,8 @@ export function computeSpeedEvidence(
     now?: number;
     minSamples?: number;
     excludeRoutingCanary?: boolean;
+    /** Pool every model of one provider together (key = provider). */
+    byProvider?: boolean;
   } = {}
 ): Map<string, SpeedEvidence> {
   const minSamples = Math.max(1, options.minSamples ?? SPEED_MIN_SAMPLES);
@@ -336,6 +338,46 @@ export function explorationPick(key: string, n: number): number {
   return parseInt(hex, 16) % n;
 }
 
+/**
+ * Effort variants (2026-11-29): "gpt-5.6-sol-high" and "gpt-5.6-sol-xhigh" are one model run at
+ * two reasoning efforts. Under tiered selection they are collapsed to ONE candidate per provider,
+ * account and base model, and the tier picks the effort: simple low, medium medium, complex high
+ * (the nearest the provider lists; an id without an effort word counts as medium). The provider's
+ * own suffix handling then applies that effort. Only trailing effort words are read, never a
+ * provider or model family.
+ */
+export const EFFORT_WORDS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const EFFORT_TARGET: Record<TaskTier, number> = { simple: 2, medium: 3, complex: 4 };
+const EFFORT_RE = new RegExp(`^(.*?)-(${EFFORT_WORDS.join("|")})$`, "i");
+
+export function effortVariant(model: string): { base: string; effort: string | null } {
+  const match = EFFORT_RE.exec(String(model ?? ""));
+  return match && match[1]
+    ? { base: match[1], effort: match[2].toLowerCase() }
+    : { base: String(model ?? ""), effort: null };
+}
+
+/** Index of the variant a tier runs (see EFFORT_WORDS); ties go to less effort except complex. */
+export function pickEffortVariant(tier: TaskTier, efforts: Array<string | null>): number {
+  const target = EFFORT_TARGET[tier];
+  let best = 0;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  let bestLevel = 0;
+  efforts.forEach((effort, index) => {
+    const level = effort === null ? 3 : EFFORT_WORDS.indexOf(effort);
+    const distance = Math.abs(level - target);
+    const better =
+      distance < bestDistance ||
+      (distance === bestDistance && (tier === "complex" ? level > bestLevel : level < bestLevel));
+    if (better) {
+      best = index;
+      bestDistance = distance;
+      bestLevel = level;
+    }
+  });
+  return best;
+}
+
 export interface TieredSettings {
   enabled: boolean;
   simpleQualityFloor: number;
@@ -412,6 +454,8 @@ function speedSettings(env: NodeJS.ProcessEnv) {
 /** What the decision record and the response headers carry for one ranked candidate. */
 export interface TieredFactors {
   tier: TaskTier;
+  /** taskAwareRouting.tieredTaskTier reasons ("simple_ask", "complex_ask", "tool_loop_floor"...). */
+  tierReasons?: string[];
   weights: { quality: number; speed: number };
   qualityNorm: number;
   speedNorm: number;
@@ -427,6 +471,20 @@ export interface TieredFactors {
   speedScope: SpeedScope | null;
   /** Any-class expected time (exploration prior only), when known. */
   priorMs?: number | null;
+  /**
+   * Where the speed value came from: the model's own class evidence, its provider's class median,
+   * the median of the measured candidates of this pool, or neutral.
+   */
+  speedSource?:
+    | "measured"
+    | "provider_class_median"
+    | "pool_class_median"
+    | "own_any_class"
+    | "neutral";
+  /** For an unmeasured model: the estimate the source above gives (raw ms to a successful answer). */
+  estimateMs?: number | null;
+  /** Effort variants of this base model that were folded into this candidate. */
+  effortVariantsCollapsed?: number;
   /** Simple tier only. */
   qualityFloor?: number;
   belowFloor?: boolean;

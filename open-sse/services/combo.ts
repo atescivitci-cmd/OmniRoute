@@ -252,6 +252,7 @@ import {
   computeSpeedEvidence,
   computeSpeedPriors,
   SPEED_LONG_WINDOW_MS,
+  SPEED_PRIOR_MIN_SAMPLES,
   tieredSettings,
   type SpeedEvidence,
 } from "./autoCombo/tieredSelection.ts";
@@ -524,6 +525,8 @@ export async function buildAutoCandidates(
   const tieredActive = fairSettings.qualityFirst && tieredSettings().enabled;
   let speedEvidence: Map<string, SpeedEvidence> | null = null;
   let speedPriors: Map<string, number> | null = null;
+  let providerSpeed: Map<string, SpeedEvidence> | null = null;
+  let anyClassSpeed: Map<string, SpeedEvidence> | null = null;
   try {
     const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
     const evidenceRows = await getModelEvidenceRows(
@@ -546,6 +549,17 @@ export async function buildAutoCandidates(
         minSamples: tieredSettings().speedMinSamples,
       });
       speedPriors = computeSpeedPriors(evidenceRows, { excludeRoutingCanary: canaryNotEvidence });
+      providerSpeed = computeSpeedEvidence(evidenceRows, {
+        requestClass: evidenceOptions.requestClass ?? null,
+        excludeRoutingCanary: canaryNotEvidence,
+        minSamples: tieredSettings().speedMinSamples,
+        byProvider: true,
+      });
+      anyClassSpeed = computeSpeedEvidence(evidenceRows, {
+        requestClass: null,
+        excludeRoutingCanary: canaryNotEvidence,
+        minSamples: SPEED_PRIOR_MIN_SAMPLES,
+      });
     }
     if (fairSettings.qualityFirst) {
       recentRealFailures = countRecentRealFailures(evidenceRows, {
@@ -817,6 +831,8 @@ export async function buildAutoCandidates(
         failureAvoidance: failureAvoidance.get(historicalKey) ?? null,
         ...(speedEvidence && { speedEvidence: speedEvidence.get(historicalKey) ?? null }),
         ...(speedPriors && { speedPriorMs: speedPriors.get(historicalKey) ?? null }),
+        ...(providerSpeed && { providerSpeedEvidence: providerSpeed.get(provider) ?? null }),
+        ...(anyClassSpeed && { anyClassSpeedEvidence: anyClassSpeed.get(historicalKey) ?? null }),
         ...(recentRealFailures && {
           brokenNow: brokenNowFor({
             recentRealFailures: recentRealFailures.get(historicalKey) ?? 0,

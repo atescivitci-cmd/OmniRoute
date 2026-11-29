@@ -814,7 +814,9 @@ export async function resolveComboTargetPipeline(
   }
 
   // Preserve the local-last policy after continuity and optional affinity.
-  if (centralPolicy.enabled) {
+  // A tiered order (ROUTING_TIERED_WEIGHTS) ranks local and free providers on the same score as
+  // every other provider (DEL-10, 2026-11-29), so the local-last pass is not applied to it.
+  if (centralPolicy.enabled && !tieredRouting) {
     orderedTargets = enforceLocalLast(orderedTargets, centralPolicy.localFallbackPolicy);
   }
 

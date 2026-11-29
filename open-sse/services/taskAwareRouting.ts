@@ -21,7 +21,8 @@ import { createHash } from "node:crypto";
 import { getResolvedModelCapabilities } from "./modelCapabilities.ts";
 import { capabilityStrength } from "./capabilityStrength.ts";
 import type { ResolvedComboTarget } from "./combo/types.ts";
-import { tieredSettings } from "./autoCombo/tieredSelection.ts";
+import { tieredSettings, type TaskTier } from "./autoCombo/tieredSelection.ts";
+import { classifyToolContinuation } from "./autoCombo/toolContinuation.ts";
 
 // ── Task level constants ──────────────────────────────────────────────────────
 
@@ -966,6 +967,49 @@ export function isSimpleConversationalAsk(body: Record<string, unknown>, s: Task
   if (scanPriorToolCalls(body).writeOrExecute > 0) return false;
   if (conversationChars(body) >= LIGHT_BY_ASK_MAX_CONVERSATION_CHARS) return false;
   return SMALL_TALK_RE.test(ask) || QUICK_LOOKUP_RE.test(ask);
+}
+
+/** An ask this long is substantial work by itself, whatever its words. */
+export const COMPLEX_ASK_MIN_CHARS = 4000;
+
+export interface TieredTaskTier {
+  tier: TaskTier;
+  /** The newest message is a tool result: this turn is inside a tool loop. */
+  continuation: boolean;
+  /** Why: "simple_ask", "complex_ask", "medium_ask", plus "tool_loop_floor" when it applied. */
+  reasons: string[];
+}
+
+/**
+ * ROUTING_TIERED_WEIGHTS tier, read from the ASK, never from the request's size or tool inventory
+ * (live 2026-11-29: 111 of 159 terminal turns were "critical" only because a coding client sends
+ * 8+ tools and a large context on every turn, including "ok" and "thanks").
+ *  - complex: the ask itself names hard work (heavy or critical keywords, a leading complex
+ *    operation such as "implement" or "debug") or is long (COMPLEX_ASK_MIN_CHARS or more).
+ *  - simple: a short conversational or quick-lookup ask (isSimpleConversationalAsk).
+ *  - medium: everything else.
+ * Request shape may only raise a floor: a turn inside a tool loop (the newest message is a tool
+ * result) is at least medium. Its ask is the user message that opened the loop, so the loop keeps
+ * that turn's tier. Declared tools alone do not raise it: a tool-carrying "what's the weather in
+ * Boston" stays simple and the tools capability gate still applies.
+ */
+export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
+  const safe = body ?? {};
+  const s = getTaskSignals(safe);
+  const { ask } = extractCurrentAsk(safe);
+  const continuation = classifyToolContinuation(safe).continuation;
+  const complex =
+    ask.length >= COMPLEX_ASK_MIN_CHARS ||
+    HEAVY_TASK_RE.test(ask) ||
+    CRITICAL_TASK_RE.test(ask) ||
+    COMPLEX_OPERATION_CUE_RE.test(ask);
+  if (complex) return { tier: "complex", continuation, reasons: ["complex_ask"] };
+  if (isSimpleConversationalAsk(safe, s)) {
+    return continuation
+      ? { tier: "medium", continuation, reasons: ["simple_ask", "tool_loop_floor"] }
+      : { tier: "simple", continuation, reasons: ["simple_ask"] };
+  }
+  return { tier: "medium", continuation, reasons: ["medium_ask"] };
 }
 
 // ── Model power scoring ───────────────────────────────────────────────────────
