@@ -1081,11 +1081,6 @@ export function getActiveCostAdmissionAccount(
 }
 
 /**
- * Operator-set cash class of one ACTIVE connection (providerSpecificData.cashClass), or null when
- * the connection is inactive/unknown or carries no valid class. Reads only that one JSON field,
- * never a credential. Used by ROUTING_ZERO_COST_BY_CASH_CLASS (autoCombo/zeroCostAdmission.ts).
- */
-/**
  * R6 F8: providerSpecificData.wireErrorEvidence for routing safety (see
  * src/shared/constants/connectionRoutingEvidence.ts). With a connection id, that exact
  * connection's value. Without one (a target whose connection is chosen later), "unqualified"
@@ -1133,6 +1128,11 @@ export function getActiveConnectionZeroCostEvidence(
   return row?.evidence === "hosted_trial" ? "hosted_trial" : null;
 }
 
+/**
+ * Operator-set cash class of one ACTIVE connection (providerSpecificData.cashClass), or null when
+ * the connection is inactive/unknown or carries no valid class. Reads only that one JSON field,
+ * never a credential. Used by ROUTING_ZERO_COST_BY_CASH_CLASS (autoCombo/zeroCostAdmission.ts).
+ */
 export function getActiveConnectionCashClass(
   connectionId: string,
   provider: string
