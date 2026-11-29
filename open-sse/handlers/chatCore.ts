@@ -5357,6 +5357,16 @@ async function handleChatCoreRequest({
           claudeCacheUsageMeta: cacheUsageLogMeta,
           cacheSource: "upstream",
         });
+        // The provider reported usage, so it billed this call even though the translated answer is
+        // unusable. Charge it to the key's spend ledger like the 200 and guardrail-block paths do:
+        // per-key budgets, the __global__ cash cap and the provider-share limit read only that
+        // ledger, and without this a billed failure on a metered connection was invisible to them.
+        // Only provider-reported usage counts here (estimatedCost is priced from it when present):
+        // with none, the translated body carries a local estimate, and the failure row, call_logs
+        // and this ledger must all agree that nothing was reported.
+        if (apiKeyInfo?.id && usage && typeof usage === "object" && estimatedCost > 0) {
+          recordConnectionCost(recordCost, apiKeyInfo.id, estimatedCost, credentials);
+        }
         // The only usage row of this request: a failure, with the tokens the provider reported.
         persistFailureUsage(
           HTTP_STATUS.BAD_GATEWAY,
