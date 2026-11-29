@@ -20,6 +20,7 @@ import {
 } from "./stallFailover.ts";
 import { isOverloadFailoverEnabled, overloadFailoverRefusal } from "./overloadFailover.ts";
 import { wireErrorsUnqualified } from "./wireErrorEvidence.ts";
+import { emptyOutputFailoverRefusal, isEmptyOutputFailoverEnabled } from "./emptyOutputFailover.ts";
 
 // These capabilities are process-local. Wire headers/body fields cannot grant
 // replay permission or claim that an attempted provider operation did not run.
@@ -66,6 +67,16 @@ export function markOverloadRefusal<T extends Response>(response: T): T {
 export function isOverloadRefusal(response: Response): boolean {
   return overloadRefusals.has(response);
 }
+// Set ONLY by chatCore on the error result it returns instead of a complete upstream reply that
+// carried no usable output (combo/emptyOutputFailover.ts). A candidate, not a grant.
+const emptyOutputCandidates = new WeakSet<Response>();
+export function markEmptyOutputCandidate<T extends Response>(response: T): T {
+  emptyOutputCandidates.add(response);
+  return response;
+}
+export function isEmptyOutputCandidate(response: Response): boolean {
+  return emptyOutputCandidates.has(response);
+}
 export function markKnownNonDispatch<T extends Response>(response: T): T {
   nonDispatch.add(response);
   return response;
@@ -98,6 +109,7 @@ function copyRoutingResponseState<T extends Response>(source: Response, target: 
   if (keyLimitRefusal.has(source)) keyLimitRefusal.add(target);
   if (stallReplayCandidates.has(source)) stallReplayCandidates.add(target);
   if (overloadRefusals.has(source)) overloadRefusals.add(target);
+  if (emptyOutputCandidates.has(source)) emptyOutputCandidates.add(target);
   const reason = stopReasons.get(source);
   if (reason) stopReasons.set(target, reason);
   return target;
@@ -382,6 +394,8 @@ type AttemptBudget = {
   stallFailovers?: number;
   /** Overload failovers spent by this request (combo/overloadFailover.ts), shared likewise. */
   overloadFailovers?: number;
+  /** Empty-output failovers spent by this request (combo/emptyOutputFailover.ts), likewise. */
+  emptyOutputFailovers?: number;
   limit: number;
   deadlineMs?: number;
   signal?: AbortSignal | null;
@@ -443,8 +457,40 @@ export function createRoutingAttemptGuard(options: {
   const stallFailoverEnabled = isStallFailoverEnabled();
   // Overload failover (combo/overloadFailover.ts), fixed at creation like the stall flag.
   const overloadFailoverEnabled = isOverloadFailoverEnabled();
+  // Empty-output failover (combo/emptyOutputFailover.ts), fixed at creation like the stall flag.
+  const emptyOutputFailoverEnabled = isEmptyOutputFailoverEnabled();
   const providerExecutedTools =
-    (stallFailoverEnabled || overloadFailoverEnabled) && hasProviderExecutedTools(options.body);
+    (stallFailoverEnabled || overloadFailoverEnabled || emptyOutputFailoverEnabled) &&
+    hasProviderExecutedTools(options.body);
+  const emptyOutputFailoverAllowed = (
+    result: Response,
+    transport: RoutingTransportAttempt,
+    targetSignal: AbortSignal | null | undefined
+  ): boolean => {
+    if (!emptyOutputFailoverEnabled || !emptyOutputCandidates.has(result)) return false;
+    const outcome = getRoutingTransportOutcome(transport);
+    const refusal = emptyOutputFailoverRefusal({
+      enabled: emptyOutputFailoverEnabled,
+      emptyMarked: true,
+      hasTools: input.hasTools,
+      transportStopped: outcome.uncertain || outcome.cancelled || outcome.blocked,
+      responseCommitted: stopped !== null,
+      providerExecutedTools,
+      hardBound: input.hardBound,
+      providerBound: input.providerBound,
+      sanitizedSwitch,
+      failoversUsed: budget.emptyOutputFailovers ?? 0,
+      callerAborted:
+        options.signal?.aborted === true ||
+        budget.signal?.aborted === true ||
+        targetSignal?.aborted === true,
+    });
+    if (refusal) {
+      emit({ event: "empty_output_failover_refused", reason: refusal });
+      return false;
+    }
+    return true;
+  };
   const overloadFailoverAllowed = (
     result: Response,
     transport: RoutingTransportAttempt,
@@ -878,6 +924,16 @@ export function createRoutingAttemptGuard(options: {
               if (Number.isFinite(at) && at > Date.now()) retryNotBefore.set(key, at);
             }
             emit({ event: "overload_failover", model: safeId(model), status: result.status });
+            priorFailure = result;
+            return result;
+          }
+          // EMPTY_OUTPUT_FAILOVER (combo/emptyOutputFailover.ts): a complete upstream reply with no
+          // usable output, held by chatCore before anything reached the client. Placed before the
+          // provider-bound and tool stops it is the exception to.
+          if (emptyOutputFailoverAllowed(result, transport, target?.modelAbortSignal)) {
+            budget.emptyOutputFailovers = (budget.emptyOutputFailovers ?? 0) + 1;
+            rejectedModels.add(model);
+            emit({ event: "empty_output_failover", model: safeId(model), status: result.status });
             priorFailure = result;
             return result;
           }
