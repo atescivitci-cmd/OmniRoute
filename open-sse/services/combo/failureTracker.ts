@@ -28,6 +28,7 @@
  */
 
 import { deleteSessionModelHistory } from "@/lib/db/contextHandoffs";
+import { plainSessionIdOf } from "./contextPinKey.ts";
 
 /** Default threshold — after this many consecutive failures the pin is cleared. */
 export const COMBO_FAILURE_THRESHOLD = 3 as const;
@@ -114,6 +115,10 @@ export function recordComboFailure(
         // sessions sharing the same combo keep their own pin (see
         // deleteSessionModelHistory's docstring in contextHandoffs.ts).
         deleteSessionModelHistory(sessionId, comboName);
+        // PIN_LEGACY_FALLBACK_V1: a family pin key also clears the plain session record, as the
+        // pre-R4-P3 clear did, so continuity and the legacy pin fallback stop seeing the model.
+        const plainSessionId = plainSessionIdOf(sessionId);
+        if (plainSessionId) deleteSessionModelHistory(plainSessionId, comboName);
       } catch {
         // Best effort — the counter still records the streak, future clears will
         // retry on the next threshold-cross.

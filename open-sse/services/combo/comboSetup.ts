@@ -21,7 +21,7 @@ import { resolveComboSetupConfig, resolveComboTargetTimeoutMsForCombo } from "..
 import { resolveResilienceSettings } from "../../../src/lib/resilience/settings";
 import { FETCH_TIMEOUT_MS } from "../../config/constants.ts";
 import { deriveComboSessionKey } from "./autoStrategy.ts";
-import { contextPinSessionKey } from "./contextPinKey.ts";
+import { contextPinSessionKey, readContextPin } from "./contextPinKey.ts";
 import type { ComboContext } from "./context.ts";
 import {
   classifyToolContinuation,
@@ -77,7 +77,7 @@ function resolveContextCachePin(ctx: ComboContext): {
     pinSessionKey &&
     !(ctx.body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
   ) {
-    const pinned = getLastSessionModel(pinSessionKey, combo.name);
+    const pinned = readContextPin(pinSessionKey, combo.name, getLastSessionModel);
     if (pinned) {
       const fitFirst = resolveFitFirstFreeConfig(combo);
       const boundary = classifyToolContinuation(ctx.body);

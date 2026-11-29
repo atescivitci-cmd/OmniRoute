@@ -37,3 +37,28 @@ export function contextPinSessionKey(
   if (typeof sessionId !== "string" || sessionId.length === 0) return null;
   return `${sessionId}${FAMILY_SEPARATOR}${contextPinFamily(body)}`;
 }
+
+/** The plain session id inside a family pin key, or null when the key has no family suffix. */
+export function plainSessionIdOf(pinKey: string | null | undefined): string | null {
+  if (typeof pinKey !== "string") return null;
+  const at = pinKey.indexOf(FAMILY_SEPARATOR);
+  return at > 0 ? pinKey.slice(0, at) : null;
+}
+
+/**
+ * PIN_LEGACY_FALLBACK_V1: read the family pin; when the family key has no row yet, fall back
+ * to the plain session record (where every pin lived before R4 P3). This keeps sessions that
+ * were live at install time on their pinned model instead of re-ranking their next turn, which
+ * matters for requests bound to provider-held state. The first success writes the family row.
+ */
+export function readContextPin(
+  pinKey: string | null | undefined,
+  comboName: string,
+  read: (sessionId: string, comboName: string) => string | null
+): string | null {
+  if (typeof pinKey !== "string" || pinKey.length === 0) return null;
+  const own = read(pinKey, comboName);
+  if (own) return own;
+  const plain = plainSessionIdOf(pinKey);
+  return plain ? read(plain, comboName) : null;
+}
