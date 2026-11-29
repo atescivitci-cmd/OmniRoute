@@ -113,6 +113,11 @@ export interface ResolveComboTargetPipelineDeps {
   isModelAvailable?: IsModelAvailable;
   /** ROUTING_QUALITY_BAND continuity: this conversation's previous model (provider/model). */
   priorModel?: string | null;
+  /**
+   * Context-cache pin key (session scoped by request family, combo/contextPinKey.ts); null when
+   * pinning is off. Early failures count against, and clear, the same pin the success path writes.
+   */
+  pinSessionKey?: string | null;
   /** handleSingleModel already wrapped by buildTargetTimeoutRunner. */
   handleSingleModelWithTimeout: HandleSingleModel;
   /**
@@ -469,7 +474,7 @@ async function applyContinuityFilters(
   | { orderedTargets: ResolvedComboTarget[]; sticky: ApplyStickinessResult }
   | { earlyResponse: Response }
 > {
-  const { strategy, body, combo, config, settings, log, relayOptions } = deps;
+  const { strategy, body, combo, config, settings, log } = deps;
   // An explicit cache-optimized combo outranks the global cache-affinity default,
   // but only protects its ordering when this request actually produced a reusable
   // cache key. Cache misses retain the normal session/eval routing behavior.
@@ -512,11 +517,8 @@ async function applyContinuityFilters(
   if (orderedTargets.length === 0 && preCompatTargets.length > 0) {
     const exhaustion = describeCapabilityFilterExhaustion(preCompatTargets, body, combo.name);
     if (exhaustion) {
-      // Match handleComboChat: only track failures under context-cache protection pins.
-      const effectiveSessionId: string | null = combo.context_cache_protection
-        ? (relayOptions?.sessionId ?? null)
-        : null;
-      recordComboFailure(effectiveSessionId, combo.name);
+      // Match handleComboChat: track failures on the same family-scoped pin key (R4 P3).
+      recordComboFailure(deps.pinSessionKey ?? null, combo.name);
       return {
         earlyResponse: errorResponseWithComboDiagnostics(
           400,
@@ -539,10 +541,7 @@ async function applyContinuityFilters(
   const preContextTargets = orderedTargets;
   orderedTargets = applyContextRequirements(orderedTargets, config.contextRequirements, log);
   if (orderedTargets.length === 0 && preContextTargets.length > 0) {
-    const effectiveSessionId: string | null = combo.context_cache_protection
-      ? (relayOptions?.sessionId ?? null)
-      : null;
-    recordComboFailure(effectiveSessionId, combo.name);
+    recordComboFailure(deps.pinSessionKey ?? null, combo.name);
     const { message, diagnostics } = buildEmptyComboTargetsPayload(
       preContextTargets,
       config.contextRequirements?.minContextWindow
