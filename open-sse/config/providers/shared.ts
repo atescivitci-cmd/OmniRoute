@@ -52,6 +52,12 @@ export interface RegistryModel {
   supportedThinkingEfforts?: readonly string[];
   /** `omit` requires explicit supportsReasoning:false; never inferred from names. */
   reasoningEffortNoneHandling?: "native" | "omit";
+  /**
+   * The exact endpoint accepts ONLY `supportedThinkingEfforts`: any other explicit effort is
+   * refused before dispatch (never silently remapped), and selection excludes this target for
+   * such a request (requestCompatibilityTarget). Catalog data; R4 P4.
+   */
+  reasoningEffortStrict?: boolean;
   supportsVision?: boolean;
   supportsXHighEffort?: boolean;
   maxOutputTokens?: number;
@@ -129,6 +135,12 @@ export interface RegistryEntry {
   requestDefaults?: ProviderRequestDefaults;
   oauth?: RegistryOAuth;
   models: RegistryModel[];
+  /**
+   * The native endpoint accepts only text system blocks plus hoisted inline tool definitions
+   * (projectClaudeSystemTools); any other system block is refused before dispatch, and
+   * selection excludes this target for such a request. Catalog data; R4 P4.
+   */
+  strictSystemBlocks?: boolean;
   modelsUrl?: string;
   /** Prefix to prepend to model IDs before upstream API calls (e.g. "accounts/fireworks/models/") */
   modelIdPrefix?: string;

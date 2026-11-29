@@ -933,16 +933,13 @@ export class BaseExecutor {
           );
         } catch (error) {
           if (!(error instanceof ClaudeSystemSchemaError)) throw error;
-          return {
-            response: new Response(
-              JSON.stringify({
-                type: "error",
-                error: { type: "invalid_request_error", code: error.code, message: error.message },
-              }),
-              { status: 400, headers: { "Content-Type": "application/json" } }
-            ),
-            url,
-          };
+          // R4 P4: nothing was sent, so this is a typed pre-dispatch refusal (422, known
+          // non-dispatch) that lets the router try another target, not a request rejection.
+          log?.warn?.(
+            "REQUEST_COMPATIBILITY",
+            `native system block refusal ${JSON.stringify({ code: error.code, provider: this.provider, model })}`
+          );
+          throw new RequestCompatibilityError("request_required_control_unsupported");
         }
       }
       if (this.provider === "groq") {

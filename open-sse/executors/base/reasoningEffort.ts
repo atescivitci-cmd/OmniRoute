@@ -8,6 +8,7 @@ import {
   noThinkingHandling,
   omitNoThinkingControls,
   declaredThinkingEfforts,
+  strictThinkingEfforts,
 } from "../../services/reasoningEffortCompatibility.ts";
 import { RequestCompatibilityError } from "../../services/requestCompatibility.ts";
 
@@ -65,33 +66,41 @@ function isNvidiaGlm52(provider: string, model: string | undefined): boolean {
   return provider === "nvidia" && NVIDIA_GLM_52_PATTERN.test(model || "");
 }
 
-function isNvidiaMistralLarge4(provider: string, model: string | undefined): boolean {
-  return provider === "nvidia" && model === "mistralai/mistral-large-4-1t-a52b";
-}
-
 /**
- * An unsupported reasoning VALUE for the exact hosted Mistral Large 4 target. Typed so the
- * chat pipeline reports it as the existing pre-dispatch compatibility refusal (422, known
- * non-dispatch) and the router can try the next target. Malformed input stays a TypeError.
+ * An unsupported reasoning VALUE for a target whose catalog entry declares a strict effort set
+ * (`reasoningEffortStrict`, R4 P4). Typed so the chat pipeline reports it as the existing
+ * pre-dispatch compatibility refusal (422, known non-dispatch) and the router can try the next
+ * target. Malformed input stays a TypeError.
  */
-export class NvidiaMistralLarge4UnsupportedReasoningError extends RequestCompatibilityError {
+export class StrictReasoningEffortUnsupportedError extends RequestCompatibilityError {
   constructor(message: string) {
     super("request_required_control_unsupported");
-    this.name = "NvidiaMistralLarge4UnsupportedReasoningError";
+    this.name = "StrictReasoningEffortUnsupportedError";
     this.message = message;
   }
 }
 
-/** Exact hosted recipe accepts only none/high; enable_thinking is ignored upstream.
- * https://docs.api.nvidia.com/nim/reference/mistralai-mistral-large-4-1t-a52b-infer
- * Do not silently drop reasoning, invent a token budget, or affect other models.
+/** The effort a thinking switch maps to on a strict target: its highest declared non-none
+ * effort when switched on, "none" when switched off. Null when the set cannot express it. */
+function strictSwitchEffort(allowed: readonly string[], on: boolean): string | null {
+  if (!on) return allowed.includes("none") ? "none" : null;
+  const enabled = allowed.filter((effort) => effort !== "none");
+  return enabled.length > 0 ? enabled[enabled.length - 1] : null;
+}
+
+/** A strict catalog effort set (e.g. a hosted recipe that accepts only none/high, where
+ * enable_thinking is ignored upstream). Do not silently drop reasoning, invent a token
+ * budget, or affect models without a strict catalog entry. The catalog, not a model name,
+ * decides which targets this applies to (R4 P4, replaces the former name predicate).
  */
-function mapNvidiaMistralLarge4ReasoningParams(
-  b: Record<string, unknown>
+function mapStrictThinkingEffortParams(
+  b: Record<string, unknown>,
+  allowed: readonly string[]
 ): Record<string, unknown> {
+  const label = "Strict-effort target";
   for (const key of ["reasoning", "output_config", "chat_template_kwargs", "thinking"]) {
     if (hasOwn(b, key) && !isRecord(b[key]))
-      throw new TypeError(`NVIDIA Mistral Large 4: ${key} must be an object`);
+      throw new TypeError(`${label}: ${key} must be an object`);
   }
   const c = readEffortCarriers(b);
   const values: string[] = [];
@@ -101,23 +110,32 @@ function mapNvidiaMistralLarge4ReasoningParams(
     [c.hasOutputConfigEffort, c.outputConfig?.effort],
   ] as const) {
     if (!present) continue;
-    if (value !== "none" && value !== "high")
-      throw new NvidiaMistralLarge4UnsupportedReasoningError(
-        "NVIDIA Mistral Large 4: unsupported reasoning effort; expected none or high"
+    if (typeof value !== "string" || !allowed.includes(value))
+      throw new StrictReasoningEffortUnsupportedError(
+        `${label}: unsupported reasoning effort; expected ${allowed.join(" or ")}`
       );
     values.push(value);
   }
+  const switchEffort = (on: boolean): string => {
+    const effort = strictSwitchEffort(allowed, on);
+    if (effort === null)
+      throw new StrictReasoningEffortUnsupportedError(
+        `${label}: unsupported reasoning effort; expected ${allowed.join(" or ")}`
+      );
+    return effort;
+  };
   const template = isRecord(b.chat_template_kwargs) ? b.chat_template_kwargs : null;
   if (template && hasOwn(template, "enable_thinking")) {
     if (typeof template.enable_thinking !== "boolean")
-      throw new TypeError("NVIDIA Mistral Large 4: enable_thinking must be boolean");
-    values.push(template.enable_thinking ? "high" : "none");
+      throw new TypeError(`${label}: enable_thinking must be boolean`);
+    values.push(switchEffort(template.enable_thinking));
   }
   const thinking = isRecord(b.thinking) ? b.thinking : null;
   if (thinking) {
-    if (thinking.type === "adaptive" || thinking.type === "enabled") values.push("high");
-    else if (thinking.type === "disabled") values.push("none");
-    else throw new TypeError("NVIDIA Mistral Large 4: unsupported thinking type");
+    if (thinking.type === "adaptive" || thinking.type === "enabled")
+      values.push(switchEffort(true));
+    else if (thinking.type === "disabled") values.push(switchEffort(false));
+    else throw new TypeError(`${label}: unsupported thinking type`);
   }
   if (
     [b, template, thinking, c.reasoning].some(
@@ -128,12 +146,10 @@ function mapNvidiaMistralLarge4ReasoningParams(
         )
     )
   ) {
-    throw new TypeError("NVIDIA Mistral Large 4: explicit reasoning token budgets are unsupported");
+    throw new TypeError(`${label}: explicit reasoning token budgets are unsupported`);
   }
   if (new Set(values).size > 1)
-    throw new NvidiaMistralLarge4UnsupportedReasoningError(
-      "NVIDIA Mistral Large 4: conflicting reasoning controls"
-    );
+    throw new StrictReasoningEffortUnsupportedError(`${label}: conflicting reasoning controls`);
   if (values.length === 0) return b;
   const next = stripEffortValue(b, c);
   next.reasoning_effort = values[0];
@@ -370,8 +386,9 @@ export function mapNvidiaGlm52ReasoningParams(
   model: string | undefined,
   log?: ReasoningSanitizeLog | null
 ): unknown {
-  if (isNvidiaMistralLarge4(provider, model)) {
-    return isRecord(body) ? mapNvidiaMistralLarge4ReasoningParams(body) : body;
+  const strictEfforts = strictThinkingEfforts(provider, model || "");
+  if (strictEfforts) {
+    return isRecord(body) ? mapStrictThinkingEffortParams(body, strictEfforts) : body;
   }
   if (isNvidiaNemotronOmni(provider, model)) {
     if (!isRecord(body)) return body;
@@ -530,7 +547,7 @@ export function sanitizeReasoningEffortForProvider(
   if (
     isNvidiaGlm52(provider, model) ||
     isNvidiaNemotronOmni(provider, model) ||
-    isNvidiaMistralLarge4(provider, model)
+    strictThinkingEfforts(provider, model || "") !== null
   ) {
     return mapNvidiaGlm52ReasoningParams(body, provider, model, log);
   }

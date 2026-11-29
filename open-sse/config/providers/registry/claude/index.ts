@@ -21,6 +21,7 @@ export const claudeProvider: RegistryEntry = {
   authType: "oauth",
   authHeader: "x-api-key",
   defaultContextLength: 200000,
+  strictSystemBlocks: true,
   headers: getClaudeCliHeaders(),
   oauth: {
     clientIdEnv: "CLAUDE_OAUTH_CLIENT_ID",

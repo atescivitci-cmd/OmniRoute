@@ -39,6 +39,22 @@ const { clearCooldownState } =
 const { clearAllModelLockouts } = await import("../../../open-sse/services/accountFallback.ts");
 const { upsertUpstreamProxyConfig } = await import("../../../src/lib/db/upstreamProxy.ts");
 const core = await import("../../../src/lib/db/core.ts");
+// R6 F8: NVIDIA wire codes stay non-qualifying through connection DATA (wireErrorEvidence),
+// not the provider name. The priority targets carry no connection id, so an active connection
+// of the provider with the attribute applies.
+core
+  .getDbInstance()
+  .prepare(
+    "INSERT OR REPLACE INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,1,?,?,?)"
+  )
+  .run(
+    "synthetic-selected-account",
+    "nvidia",
+    "apikey",
+    JSON.stringify({ wireErrorEvidence: "unqualified" }),
+    "t",
+    "t"
+  );
 const endpoint = "https://integrate.api.nvidia.com/v1/chat/completions";
 const scope = "synthetic-selected-account";
 const log = { info() {}, warn() {}, error() {}, debug() {} };

@@ -152,8 +152,12 @@ export type OverloadFailoverCheck = {
   hardBound: boolean;
   providerBound: boolean;
   sanitizedSwitch: boolean;
-  /** The NVIDIA no-safe-fallback rule applies to 429 too; an overload gets no more than a 429. */
-  nvidiaUnqualified: boolean;
+  /**
+   * The target's connection data says its wire errors are not evidence of non-generation
+   * (wireErrorEvidence "unqualified", R6 F8). The no-safe-fallback rule applies to 429 too,
+   * so an overload gets no more than a 429.
+   */
+  wireErrorsUnqualified: boolean;
   failoversUsed: number;
   callerAborted: boolean;
 };
@@ -167,7 +171,7 @@ export function overloadFailoverRefusal(check: OverloadFailoverCheck): string | 
   if (check.callerAborted) return "caller_aborted";
   if (check.hardBound || check.providerExecutedTools) return "provider_executed_tools";
   if (check.providerBound && !check.sanitizedSwitch) return "provider_bound_unsanitized";
-  if (check.nvidiaUnqualified) return "nvidia_no_safe_fallback";
+  if (check.wireErrorsUnqualified) return "wire_error_unqualified";
   if (check.failoversUsed >= MAX_OVERLOAD_FAILOVERS_PER_REQUEST) return "overload_failover_budget";
   return null;
 }

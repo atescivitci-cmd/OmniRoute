@@ -3,7 +3,54 @@ import { getTargetFormat } from "./provider.ts";
 import { stripUnsupportedParams } from "../translator/paramSupport.ts";
 import { getEffectiveToolLimit, getKnownToolLimit } from "./toolLimitDetector.ts";
 import type { RequestCompatibilityTarget } from "./requestCompatibility.ts";
-import { noThinkingIntent } from "./reasoningEffortCompatibility.ts";
+import {
+  hasStrictSystemBlocks,
+  noThinkingIntent,
+  strictThinkingEfforts,
+} from "./reasoningEffortCompatibility.ts";
+import {
+  ClaudeSystemSchemaError,
+  projectClaudeSystemTools,
+} from "../executors/base/claudeSystemSchema.ts";
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * R4 P4: explicit effort carriers whose value a strict catalog effort set cannot honor. The
+ * executor would refuse these before dispatch; naming them here lets selection skip the
+ * target instead. Catalog data decides which targets are strict, never a model name.
+ */
+function strictEffortViolations(
+  body: Record<string, unknown>,
+  allowed: readonly string[]
+): string[] {
+  const fields: string[] = [];
+  if (Object.hasOwn(body, "reasoning_effort") && !allowed.includes(body.reasoning_effort as string))
+    fields.push("reasoning_effort");
+  for (const field of ["reasoning", "output_config"] as const) {
+    const carrier = body[field];
+    if (
+      isPlainRecord(carrier) &&
+      Object.hasOwn(carrier, "effort") &&
+      !allowed.includes(carrier.effort as string)
+    )
+      fields.push(field);
+  }
+  return fields;
+}
+
+/** R4 P4: would the strict native system-block validation refuse this body's `system`? */
+function systemBlocksRefused(body: Record<string, unknown>): boolean {
+  if (!Array.isArray(body.system) || Object.hasOwn(body, "safeguards")) return false;
+  try {
+    projectClaudeSystemTools(body);
+    return false;
+  } catch (error) {
+    return error instanceof ClaudeSystemSchemaError;
+  }
+}
 
 /** The existing operator/endpoint parameter policy is evidence of which native
  * controls cannot survive this target. Do not silently erase those controls.
@@ -56,6 +103,17 @@ export function resolveRequestCompatibilityTarget(
         unsupportedControls.push("output_format");
     }
   }
+  // R4 P4: value-level limits from catalog data, so selection skips a target the executor
+  // would refuse before dispatch.
+  const strictEfforts = canonical ? strictThinkingEfforts(canonical, model) : null;
+  if (strictEfforts) unsupportedControls.push(...strictEffortViolations(body, strictEfforts));
+  if (
+    format === "claude" &&
+    canonical &&
+    hasStrictSystemBlocks(canonical) &&
+    systemBlocksRefused(body)
+  )
+    unsupportedControls.push("system");
   // Only a Responses-format target keeps `namespace` tool groups intact.
   const expandsNamespaceTools = format !== "openai-responses";
   return {
