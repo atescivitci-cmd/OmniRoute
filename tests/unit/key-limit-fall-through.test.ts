@@ -159,10 +159,12 @@ test("over-limit request falls through to the next target instead of erroring", 
   assert.deepEqual(tried, ["claude/claude-opus-4-8", "ollama-local/qwen3"]);
 });
 
-test("provider-bound requests still cannot switch providers (guard unchanged)", async () => {
+// NONDISPATCH_SWITCH_V1 (2026-11-29): provider-held STATE still cannot switch. A provider-run
+// tool that is only declared in body.tools is not state; see the declared-tool test below.
+test("provider-held state still cannot switch providers", async () => {
   const body = {
     messages: [{ role: "user", content: "x" }],
-    tools: [{ type: "web_search_preview" }],
+    previous_response_id: "resp_1",
   };
   let sent = 0;
   const run = createRoutingAttemptGuard({ body, limit: 3 }).wrap(
@@ -177,6 +179,25 @@ test("provider-bound requests still cannot switch providers (guard unchanged)", 
   assert.equal(first.status, 400);
   await run(body, "ollama-local/qwen3");
   assert.equal(sent, 1, "a provider-bound request must not be sent to a second provider");
+});
+
+test("a declared provider-run tool is not state: the key-limit refusal moves on", async () => {
+  const body = {
+    messages: [{ role: "user", content: "x" }],
+    tools: [{ type: "web_search_preview" }],
+  };
+  const tried: string[] = [];
+  const run = createRoutingAttemptGuard({ body, limit: 3 }).wrap(
+    async (_b: unknown, target: string) => {
+      tried.push(target);
+      const [provider, model] = target.split("/");
+      const refusal = await fallThrough.keyLimitTargetRefusal(marker, provider, model, costOf);
+      return refusal ? refusal.response : Response.json({ ok: true });
+    }
+  );
+  assert.equal((await run(body, "claude/claude-opus-4-8")).status, 400);
+  assert.equal((await run(body, "ollama-local/qwen3")).status, 200);
+  assert.deepEqual(tried, ["claude/claude-opus-4-8", "ollama-local/qwen3"]);
 });
 
 test("callers that do not opt in (embeddings, music, ...) still get the hard 400", async () => {
@@ -254,10 +275,11 @@ test("hard provider binding never switches, even for a key-limit refusal", async
   for (const hard of [
     { previous_response_id: "resp_1" },
     { conversation: "conv_1" },
-    { tools: [{ type: "web_search_preview" }] },
+    { input: [{ type: "web_search_call", id: "ws_1", status: "completed" }] },
   ]) {
     const body = { ...signedBody(), ...hard };
     assert.equal(guardMod.inspectReplayInput(body).hardBound, true);
+    assert.equal(guardMod.inspectReplayInput(body).stateBound, true);
     let sent = 0;
     const run = createRoutingAttemptGuard({ body, limit: 3, sanitizedSwitch: true }).wrap(
       async (_b: unknown, target: string) => {
@@ -271,12 +293,17 @@ test("hard provider binding never switches, even for a key-limit refusal", async
   }
 });
 
-test("only a key-limit refusal opens the exception, not other failures", async () => {
+// NONDISPATCH_SWITCH_V1 (2026-11-29): any refusal made before dispatch opens the exception
+// (nothing was sent upstream); a dispatched failure never does.
+test("only a pre-dispatch refusal opens the exception, not dispatched failures", async () => {
   const body = signedBody();
-  for (const make of [
-    () => Response.json({ error: { code: "x" } }, { status: 500 }),
-    () => guardMod.markKnownNonDispatch(Response.json({ error: { code: "x" } }, { status: 400 })),
-  ]) {
+  for (const [make, expected] of [
+    [() => Response.json({ error: { code: "x" } }, { status: 500 }), 1],
+    [
+      () => guardMod.markKnownNonDispatch(Response.json({ error: { code: "x" } }, { status: 400 })),
+      2,
+    ],
+  ] as const) {
     let sent = 0;
     const run = createRoutingAttemptGuard({ body, limit: 3, sanitizedSwitch: true }).wrap(
       async () => {
@@ -286,7 +313,7 @@ test("only a key-limit refusal opens the exception, not other failures", async (
     );
     await run(body, "claude/claude-opus-4-8");
     await run(body, "ollama-local/qwen3");
-    assert.equal(sent, 1);
+    assert.equal(sent, expected);
   }
 });
 

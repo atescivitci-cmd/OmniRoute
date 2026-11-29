@@ -149,23 +149,44 @@ export function routingFailure(code: string, status = 502): Response {
 // provider-run tools) that no body rewrite can carry to another provider. providerBound with
 // hardBound false means only signature-class artifacts (signed thinking, encrypted reasoning)
 // are present, which sanitizeForProviderSwitch strips.
-export type ReplayInput = { providerBound: boolean; hasTools: boolean; hardBound: boolean };
+//
+// NONDISPATCH_SWITCH_V1 (2026-11-29) splits two facts hardBound mixes together:
+// - stateBound: state that actually lives at a provider (previous_response_id, conversation,
+//   container, or provider-run tool items such as web_search_call in the history). No target
+//   other than that provider can continue it, dispatched or not.
+// - a provider-run tool merely DECLARED in body.tools / body.tool_choice (Codex CLI declares
+//   {type:"web_search"} on every request). Nothing exists at any provider until a target runs
+//   it, so it keeps hardBound (post-dispatch replay stays forbidden: the tool may have run) but
+//   not stateBound.
+// signatureBound: signed thinking / encrypted reasoning is present (sanitizer-strippable).
+export type ReplayInput = {
+  providerBound: boolean;
+  hasTools: boolean;
+  hardBound: boolean;
+  stateBound: boolean;
+  signatureBound: boolean;
+};
+const HOSTED_TOOL_TYPE = /^(web_search|computer|code_interpreter|file_search|mcp)(?:_|$)/;
 export function inspectReplayInput(body: Record<string, unknown>): ReplayInput {
-  let hardBound = Boolean(body.previous_response_id || body.conversation || body.container);
-  let providerBound = hardBound;
+  let stateBound = Boolean(body.previous_response_id || body.conversation || body.container);
+  let hardBound = stateBound;
+  let providerBound = stateBound;
+  let signatureBound = false;
   let hasTools = Array.isArray(body.tools) && body.tools.length > 0;
   const seen = new WeakSet<object>();
-  const visit = (value: unknown): void => {
+  const visit = (value: unknown, declaration: boolean): void => {
     if (!value || typeof value !== "object" || seen.has(value)) return;
     seen.add(value);
     if (Array.isArray(value)) {
-      value.forEach(visit);
+      value.forEach((item) => visit(item, declaration));
       return;
     }
     const row = value as Record<string, unknown>;
     // Never parse tool-output prose as routing authority.
-    if (row.signature || row.encrypted_content || row.type === "redacted_thinking")
+    if (row.signature || row.encrypted_content || row.type === "redacted_thinking") {
       providerBound = true;
+      signatureBound = true;
+    }
     if (
       row.role === "tool" ||
       row.role === "function" ||
@@ -176,21 +197,19 @@ export function inspectReplayInput(body: Record<string, unknown>): ReplayInput {
       )
     )
       hasTools = true;
-    if (
-      typeof row.type === "string" &&
-      /^(web_search|computer|code_interpreter|file_search|mcp)(?:_|$)/.test(row.type)
-    ) {
+    if (typeof row.type === "string" && HOSTED_TOOL_TYPE.test(row.type)) {
       providerBound = true;
       hardBound = true;
+      if (!declaration) stateBound = true;
     }
     for (const [key, child] of Object.entries(row)) {
       if (["content", "input", "output", "result"].includes(key) && typeof child === "string")
         continue;
-      visit(child);
+      visit(child, declaration || (row === body && (key === "tools" || key === "tool_choice")));
     }
   };
-  visit(body);
-  return { providerBound, hasTools, hardBound };
+  visit(body, false);
+  return { providerBound, hasTools, hardBound, stateBound, signatureBound };
 }
 
 // QUALITY_FAILOVER_V1 replay-safety. Deliberately STRICTER than inspectReplayInput (whose
@@ -938,12 +957,16 @@ export function createRoutingAttemptGuard(options: {
             return result;
           }
           if (input.providerBound) {
-            const keyLimitAdvance =
-              sanitizedSwitch &&
-              !input.hardBound &&
-              keyLimitRefusal.has(result) &&
-              nonDispatch.has(result);
-            if (!keyLimitAdvance) return stop(result, "provider_continuation_unqualified");
+            // NONDISPATCH_SWITCH_V1: a refusal made locally BEFORE any dispatch (request
+            // compatibility, key limit, ...) sent nothing upstream, so moving on is the same as
+            // the ranking having picked the next target first. Still stopped: provider-held
+            // state (stateBound), and a signed history unless the combo strips it before the
+            // next dispatch (sanitizedSwitch). Was: key-limit refusals only (KEY_LIMIT_SWITCH_V1).
+            const nonDispatchAdvance =
+              nonDispatch.has(result) &&
+              !input.stateBound &&
+              (!input.signatureBound || sanitizedSwitch);
+            if (!nonDispatchAdvance) return stop(result, "provider_continuation_unqualified");
             rejected.add(key);
             priorFailure = result;
             return result;

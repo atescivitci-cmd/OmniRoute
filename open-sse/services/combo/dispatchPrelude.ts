@@ -437,11 +437,13 @@ export async function tryPinnedModelDispatch(args: {
       body,
       resolveRequestCompatibilityTarget(body, pinParsed.provider, pinParsed.model)
     );
-    // Provider-held state (previous_response_id, conversation, container, provider-run tools)
-    // lives at the pinned provider; no other target can continue it. Keep the pin, so the
-    // pre-dispatch refusal stays terminal exactly as before, instead of rerouting.
+    // Provider-held state (previous_response_id, conversation, container, provider-run tool
+    // items in the history) lives at the pinned provider; no other target can continue it.
+    // Keep the pin, so the pre-dispatch refusal stays terminal exactly as before, instead of
+    // rerouting. A provider-run tool only DECLARED in body.tools is not state
+    // (NONDISPATCH_SWITCH_V1: Codex declares web_search on every request).
     // Walk the body only when the probe refused (bodies can be ~170k tokens).
-    const hardBound = compatibility.ok === false && inspectReplayInput(body).hardBound;
+    const hardBound = compatibility.ok === false && inspectReplayInput(body).stateBound;
     if (compatibility.ok === false && hardBound) {
       receipt(`request_compatibility_${compatibility.code}`, {
         pinEligible: true,
