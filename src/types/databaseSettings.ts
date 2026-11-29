@@ -118,7 +118,9 @@ export const DEFAULT_DATABASE_SETTINGS: Omit<DatabaseSettings, "location" | "sta
     callLogs: 30,
     usageHistory: 30,
     memoryEntries: 30,
-    domainCostHistory: 30,
+    // Owner retention (2026-11-29): keep per-request spend rows 3 days. Older spend is rolled up
+    // into domain_cost_rollup by the cleanup, so budget windows still count the full period.
+    domainCostHistory: 3,
     compressionCacheStats: 30,
     xpAuditLog: 30,
     compressionRunTelemetry: 30,

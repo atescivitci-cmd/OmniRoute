@@ -133,6 +133,20 @@ function ensureBudgetSchema() {
     CREATE INDEX IF NOT EXISTS idx_dbrl_key_reset
       ON domain_budget_reset_logs(api_key_id, reset_at DESC);
   `);
+  // Migration 143 creates this table; repeated here so a budget read never fails on a database
+  // that has not run that migration yet (same idempotent statement).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS domain_cost_rollup (
+      api_key_id TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT '',
+      bucket_start INTEGER NOT NULL,
+      cost REAL NOT NULL DEFAULT 0,
+      cash_amount REAL NOT NULL DEFAULT 0,
+      entries INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (api_key_id, provider, bucket_start)
+    );
+    CREATE INDEX IF NOT EXISTS idx_dcr_bucket ON domain_cost_rollup(bucket_start);
+  `);
 
   _budgetSchemaChecked = true;
 }
@@ -399,6 +413,14 @@ function costAmountSql(basis: CostBasis): string {
   return basis === "cash" ? "COALESCE(cash_cost, cost)" : "cost";
 }
 
+/** The same amount for rolled-up spend (domain_cost_rollup). */
+function rollupAmountSql(basis: CostBasis): string {
+  return basis === "cash" ? "cash_amount" : "cost";
+}
+
+/** Rolled-up spend is bucketed by the hour it happened in. */
+export const COST_ROLLUP_BUCKET_MS = 3_600_000;
+
 /** Key filter: the global budget id covers every key, any other id covers only itself. */
 function keyScope(apiKeyId: string): { sql: string; params: string[] } {
   return apiKeyId === GLOBAL_BUDGET_ID
@@ -461,13 +483,20 @@ export function loadCostTotal(apiKeyId: string, sinceTimestamp: number, basis: C
   ensureBudgetSchema();
   const db = getDbInstance();
   const scope = keyScope(apiKeyId);
+  const normalized = normalizeCostBasis(basis);
   const row = db
     .prepare(
-      `SELECT COALESCE(SUM(${costAmountSql(normalizeCostBasis(basis))}), 0) AS total
+      `SELECT COALESCE(SUM(${costAmountSql(normalized)}), 0) AS total
        FROM domain_cost_history WHERE ${scope.sql} AND timestamp >= ?`
     )
     .get(...scope.params, sinceTimestamp) as { total?: number } | undefined;
-  return Number(row?.total || 0);
+  const rolled = db
+    .prepare(
+      `SELECT COALESCE(SUM(${rollupAmountSql(normalized)}), 0) AS total
+       FROM domain_cost_rollup WHERE ${scope.sql} AND bucket_start >= ?`
+    )
+    .get(...scope.params, sinceTimestamp) as { total?: number } | undefined;
+  return Number(row?.total || 0) + Number(rolled?.total || 0);
 }
 
 /**
@@ -480,13 +509,20 @@ export function loadCostByProvider(
   basis: CostBasis = "list"
 ): Map<string, number> {
   ensureBudgetSchema();
+  const normalized = normalizeCostBasis(basis);
   const rows = getDbInstance()
     .prepare(
-      `SELECT provider, COALESCE(SUM(${costAmountSql(normalizeCostBasis(basis))}), 0) AS total
-       FROM domain_cost_history WHERE provider IS NOT NULL AND timestamp >= ?
-       GROUP BY provider`
+      `SELECT provider, SUM(total) AS total FROM (
+         SELECT provider, COALESCE(SUM(${costAmountSql(normalized)}), 0) AS total
+         FROM domain_cost_history WHERE provider IS NOT NULL AND timestamp >= ?
+         GROUP BY provider
+         UNION ALL
+         SELECT provider, COALESCE(SUM(${rollupAmountSql(normalized)}), 0) AS total
+         FROM domain_cost_rollup WHERE provider <> '' AND bucket_start >= ?
+         GROUP BY provider
+       ) GROUP BY provider`
     )
-    .all(sinceTimestamp) as Array<{ provider: string; total: number }>;
+    .all(sinceTimestamp, sinceTimestamp) as Array<{ provider: string; total: number }>;
   return new Map(rows.map((r) => [r.provider, Number(r.total || 0)]));
 }
 
@@ -500,11 +536,19 @@ export function loadCostEntries(apiKeyId: string, sinceTimestamp: number) {
   ensureBudgetSchema();
   const db = getDbInstance();
   const scope = keyScope(apiKeyId);
+  // Rolled-up spend comes back as one entry per hour bucket, timestamped at the bucket start,
+  // with cashCost = the bucket's cash amount so list and cash sums both stay exact.
   return db
     .prepare(
-      `SELECT cost, cash_cost AS cashCost, timestamp FROM domain_cost_history WHERE ${scope.sql} AND timestamp >= ? ORDER BY timestamp`
+      `SELECT cost, cashCost, timestamp FROM (
+         SELECT cost, cash_cost AS cashCost, timestamp
+         FROM domain_cost_history WHERE ${scope.sql} AND timestamp >= ?
+         UNION ALL
+         SELECT cost, cash_amount AS cashCost, bucket_start AS timestamp
+         FROM domain_cost_rollup WHERE ${scope.sql} AND bucket_start >= ?
+       ) ORDER BY timestamp`
     )
-    .all(...scope.params, sinceTimestamp);
+    .all(...scope.params, sinceTimestamp, ...scope.params, sinceTimestamp);
 }
 
 /**
@@ -524,12 +568,24 @@ export function loadCostEntriesInRange(
   const scope = keyScope(apiKeyId);
   return db
     .prepare(
-      `SELECT cost, cash_cost AS cashCost, timestamp
-       FROM domain_cost_history
-       WHERE ${scope.sql} AND timestamp >= ? AND timestamp < ?
-       ORDER BY timestamp`
+      `SELECT cost, cashCost, timestamp FROM (
+         SELECT cost, cash_cost AS cashCost, timestamp
+         FROM domain_cost_history
+         WHERE ${scope.sql} AND timestamp >= ? AND timestamp < ?
+         UNION ALL
+         SELECT cost, cash_amount AS cashCost, bucket_start AS timestamp
+         FROM domain_cost_rollup
+         WHERE ${scope.sql} AND bucket_start >= ? AND bucket_start < ?
+       ) ORDER BY timestamp`
     )
-    .all(...scope.params, sinceTimestamp, untilTimestamp);
+    .all(
+      ...scope.params,
+      sinceTimestamp,
+      untilTimestamp,
+      ...scope.params,
+      sinceTimestamp,
+      untilTimestamp
+    );
 }
 
 /**
@@ -538,12 +594,43 @@ export function loadCostEntriesInRange(
  * @returns {number} deleted count
  */
 export function cleanOldCostEntries(olderThanTimestamp: number) {
+  return rollupAndPruneCostHistory(olderThanTimestamp);
+}
+
+/**
+ * COST_HISTORY_ROLLUP_V1: prune per-request spend rows older than the cutoff without losing the
+ * spend. In ONE transaction, the rows' totals are added to domain_cost_rollup (per key, provider
+ * and hour) and only then are the rows deleted, so every budget window, the provider-share sums
+ * and the __global__ monthly cash cap read the same totals before and after a prune.
+ * The cutoff is floored to a whole hour so an hour bucket is never split between the two tables.
+ * @param {number} olderThanTimestamp epoch milliseconds
+ * @returns {number} deleted row count
+ */
+export function rollupAndPruneCostHistory(olderThanTimestamp: number) {
   ensureBudgetSchema();
   const db = getDbInstance();
-  const info = db
-    .prepare("DELETE FROM domain_cost_history WHERE timestamp < ?")
-    .run(olderThanTimestamp);
-  return info.changes;
+  const cutoff = Math.floor(olderThanTimestamp / COST_ROLLUP_BUCKET_MS) * COST_ROLLUP_BUCKET_MS;
+  const rollup = db.prepare(
+    `INSERT INTO domain_cost_rollup (api_key_id, provider, bucket_start, cost, cash_amount, entries)
+     SELECT api_key_id,
+            COALESCE(provider, ''),
+            (CAST(timestamp AS INTEGER) / ${COST_ROLLUP_BUCKET_MS}) * ${COST_ROLLUP_BUCKET_MS},
+            SUM(cost),
+            SUM(COALESCE(cash_cost, cost)),
+            COUNT(*)
+     FROM domain_cost_history WHERE timestamp < ?
+     GROUP BY 1, 2, 3
+     ON CONFLICT(api_key_id, provider, bucket_start) DO UPDATE SET
+       cost = cost + excluded.cost,
+       cash_amount = cash_amount + excluded.cash_amount,
+       entries = entries + excluded.entries`
+  );
+  const prune = db.prepare("DELETE FROM domain_cost_history WHERE timestamp < ?");
+  const tx = db.transaction((at: number) => {
+    rollup.run(at);
+    return prune.run(at).changes;
+  });
+  return tx(cutoff) as number;
 }
 
 /**
@@ -554,6 +641,7 @@ export function deleteCostEntries(apiKeyId: string) {
   ensureBudgetSchema();
   const db = getDbInstance();
   db.prepare("DELETE FROM domain_cost_history WHERE api_key_id = ?").run(apiKeyId);
+  db.prepare("DELETE FROM domain_cost_rollup WHERE api_key_id = ?").run(apiKeyId);
 }
 
 /**
@@ -563,6 +651,7 @@ export function deleteAllCostData() {
   ensureBudgetSchema();
   const db = getDbInstance();
   db.prepare("DELETE FROM domain_cost_history").run();
+  db.prepare("DELETE FROM domain_cost_rollup").run();
   db.prepare("DELETE FROM domain_budgets").run();
   db.prepare("DELETE FROM domain_budget_reset_logs").run();
 }
