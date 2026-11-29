@@ -72,6 +72,7 @@ import {
 } from "./providerWildcard.ts";
 import { preScreenTargets, type PreScreenResult } from "./quotaStrategies.ts";
 import { resolveAutoStrategyOrder, type ResolveAutoStrategyDeps } from "./resolveAutoStrategy.ts";
+import type { TieredRoutingHint } from "./tieredRoutingHeaders.ts";
 import {
   MAX_RR_COUNTERS,
   clampStickyWeightedTargetLimit,
@@ -136,6 +137,8 @@ export interface ResolvedComboTargetPipeline {
   /** Session-stickiness result — the attempt loop reads `.messageHash` on success/failure. */
   sticky: ApplyStickinessResult;
   preScreenMap: Map<string, PreScreenResult>;
+  /** ROUTING_TIERED_WEIGHTS only: tier and measured speeds for the response headers. */
+  tieredRouting?: TieredRoutingHint;
 }
 
 export type ResolveComboTargetPipelineResult =
@@ -423,7 +426,11 @@ async function orderByStrategy(
   initialOrderedTargets: ResolvedComboTarget[]
 ): Promise<
   | { earlyResponse: Response }
-  | { orderedTargets: ResolvedComboTarget[]; autoUsedExplicitRouter: boolean }
+  | {
+      orderedTargets: ResolvedComboTarget[];
+      autoUsedExplicitRouter: boolean;
+      tieredRouting?: TieredRoutingHint;
+    }
 > {
   const { strategy, body, combo, settings, config, log } = deps;
   if (strategy === "auto") {
@@ -445,6 +452,7 @@ async function orderByStrategy(
     return {
       orderedTargets: autoResult.orderedTargets,
       autoUsedExplicitRouter: autoResult.autoUsedExplicitRouter,
+      ...(autoResult.tieredRouting && { tieredRouting: autoResult.tieredRouting }),
     };
   }
   const orderedTargets = await applyStrategyOrdering(strategy, initialOrderedTargets, {
@@ -757,13 +765,19 @@ export async function resolveComboTargetPipeline(
     centralPolicy.enabled &&
     autoUsedExplicitRouter &&
     resolveDeadlineRoutingPolicy(combo.config, body) !== null;
+  // ROUTING_TIERED_WEIGHTS: the tiered ranking already weighs the task tier, and a simple request's
+  // fallback tail is deliberately the MEDIUM ranking (escalation). The name-based task-weight
+  // reorder below would undo that, so it is skipped; prompt-cache affinity still applies.
+  const tieredRouting = ordering.tieredRouting;
   orderedTargets = continuity.orderedTargets;
   // Fit-first keeps its own order and skips task-aware ordering below, so say which happened.
   shadow(preserveDeadlineOrder ? "fit_first_order_kept" : "task_ordered");
   // Fit-first already uses task fit and deadline evidence. Reordering its tail
   // here can restore a target that was demoted before a definite rejection.
   if (!preserveDeadlineOrder) {
-    orderedTargets = applyTaskAwareOrdering(deps, orderedTargets, autoUsedExplicitRouter);
+    if (!tieredRouting) {
+      orderedTargets = applyTaskAwareOrdering(deps, orderedTargets, autoUsedExplicitRouter);
+    }
     orderedTargets = await applyPromptCacheStage(
       deps,
       orderedTargets,
@@ -792,5 +806,16 @@ export async function resolveComboTargetPipeline(
     getWeightedStepKeyForTarget,
     sticky: continuity.sticky,
     preScreenMap,
+    ...(tieredRouting && {
+      tieredRouting: {
+        ...tieredRouting,
+        planned: orderedTargets[0]
+          ? {
+              provider: orderedTargets[0].provider,
+              model: parseModel(orderedTargets[0].modelStr).model || orderedTargets[0].modelStr,
+            }
+          : null,
+      },
+    }),
   };
 }

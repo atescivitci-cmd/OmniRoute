@@ -1,0 +1,102 @@
+/**
+ * Response headers of a tiered (ROUTING_TIERED_WEIGHTS) auto-combo decision.
+ *
+ *   X-OmniRoute-Task-Tier    simple | medium | complex   (the tier the request was ranked as)
+ *   X-OmniRoute-Expected-Ms  p50 of measured successful latency of the model that answered
+ *                            (successful responses only)
+ *
+ * Headers only: the body is never touched. The expected time is looked up for the model that
+ * actually answered (the response's X-OmniRoute-Model / X-OmniRoute-Provider, written by chatCore),
+ * else the first planned target. It is omitted when that model has no speed evidence (unknown is
+ * never sent as a number). Diagnostic only: nothing reads these headers back for routing.
+ */
+import { getProviderAlias } from "../../../src/shared/constants/providers.ts";
+import type { TaskTier } from "../autoCombo/tieredSelection.ts";
+import { inheritRoutingResponseState } from "./routingAttemptSafety.ts";
+
+export const TASK_TIER_HEADER = "X-OmniRoute-Task-Tier";
+export const EXPECTED_MS_HEADER = "X-OmniRoute-Expected-Ms";
+
+export interface TieredRoutingHint {
+  tier: TaskTier;
+  candidates: Array<{ provider: string; model: string; expectedMs: number | null }>;
+  /** provider/model of the first target after the whole target pipeline. */
+  planned?: { provider: string; model: string } | null;
+}
+
+/** Mutable holder threaded through relayOptions so the outer combo call can stamp its response. */
+export interface TieredRoutingSink {
+  hint?: TieredRoutingHint;
+}
+
+export const TIERED_ROUTING_SINK_KEY = "tieredRoutingSink";
+
+export function expectedMsFor(
+  hint: TieredRoutingHint,
+  served: { provider?: string | null; model?: string | null }
+): number | null {
+  const model = served.model?.trim();
+  if (model) {
+    const byModel = hint.candidates.filter(
+      (entry) => entry.model === model || `${entry.provider}/${entry.model}` === model
+    );
+    const provider = served.provider?.trim().toLowerCase();
+    const match =
+      byModel.length === 1
+        ? byModel[0]
+        : byModel.find(
+            (entry) =>
+              !!provider &&
+              (entry.provider.toLowerCase() === provider ||
+                String(getProviderAlias(entry.provider)).toLowerCase() === provider)
+          );
+    if (match) return match.expectedMs;
+    if (byModel.length > 0) return null;
+  }
+  const planned = hint.planned;
+  if (!planned) return null;
+  return (
+    hint.candidates.find(
+      (entry) => entry.provider === planned.provider && entry.model === planned.model
+    )?.expectedMs ?? null
+  );
+}
+
+export function tieredRoutingHeaders(
+  hint: TieredRoutingHint,
+  served: { provider?: string | null; model?: string | null }
+): Record<string, string> {
+  const headers: Record<string, string> = { [TASK_TIER_HEADER]: hint.tier };
+  const expected = expectedMsFor(hint, served);
+  if (typeof expected === "number" && Number.isFinite(expected) && expected > 0) {
+    headers[EXPECTED_MS_HEADER] = String(Math.round(expected));
+  }
+  return headers;
+}
+
+/** Stamp the tiered headers on a combo response; the body and routing state are kept. */
+export function withTieredRoutingHeaders(
+  response: Response,
+  hint: TieredRoutingHint | undefined
+): Response {
+  if (!response || !hint) return response;
+  const headers = tieredRoutingHeaders(hint, {
+    model: response.headers.get("X-OmniRoute-Model"),
+    provider: response.headers.get("X-OmniRoute-Provider"),
+  });
+  // An error response answers nothing, so it carries the tier but no expected answer time.
+  if (!response.ok) delete headers[EXPECTED_MS_HEADER];
+  try {
+    for (const [name, value] of Object.entries(headers)) response.headers.set(name, value);
+    return response;
+  } catch {
+    // Immutable headers (a fetch Response): copy, keeping the body stream and routing state.
+    const cloned = new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+    for (const [name, value] of Object.entries(headers)) cloned.headers.set(name, value);
+    return inheritRoutingResponseState(response, cloned);
+  }
+}
