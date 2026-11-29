@@ -346,3 +346,47 @@ test("P3 review: early target-resolution failures clear the FAMILY pin after the
   }
   assert.equal(getLastSessionModel(familyKey, combo.name), null, "family pin cleared");
 });
+
+test("P3 review: universal handoff is not triggered by the family key split", async () => {
+  // Before P3 the pin write recorded the served model under the plain session id just before
+  // universal handoff read it, so prevModel === currModel and no handoff summary was generated on
+  // a pinned combo. Keeping that plain-key write preserves that; the pin itself reads the family key.
+  seedConnections();
+  const combo = {
+    name: `pin-r4-handoff-${seq++}`,
+    strategy: "priority",
+    models: [{ model: "pinr4/a" }, { model: "pinr4/b" }],
+    context_cache_protection: true,
+    config: { maxRetries: 0, retryDelayMs: 0 },
+  };
+  const sessionId = `pin-r4-handoff-session-${seq++}`;
+  const calls: string[] = [];
+  const foreign: string[] = [];
+  const turnTexts = new Set(["edit the file", "title?"]);
+  const run = (body: Record<string, unknown>, failChatOnA: boolean) =>
+    handleComboChat({
+      body,
+      combo,
+      allCombos: [combo],
+      handleSingleModel: async (b: Record<string, unknown>, m: string) => {
+        calls.push(m);
+        // A universal-handoff summary request carries its own prompt, not the client's turn.
+        const messages = Array.isArray(b.messages) ? b.messages : [];
+        const last = messages[messages.length - 1] as { content?: unknown } | undefined;
+        if (!turnTexts.has(String(last?.content))) foreign.push(m);
+        const isChat = !Array.isArray(b.tools) || b.tools.length === 0;
+        if (failChatOnA && isChat && m === "pinr4/a")
+          return Response.json({ error: { message: "rate limited" } }, { status: 429 });
+        return ok(`served by ${m}`);
+      },
+      isModelAvailable: async () => true,
+      log,
+      settings: { modelLockout: { enabled: false } },
+      relayOptions: { sessionId, universalHandoffConfig: { enabled: true } },
+    }).then((r) => r.text());
+  await run(toolTurn(), false);
+  await run(sideRequest(), true);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(foreign, [], `no handoff generation: ${calls}`);
+  assert.equal(calls.at(-1), "pinr4/b", "the side request was served by b");
+});
