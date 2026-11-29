@@ -59,6 +59,7 @@ export const nvidiaProvider: RegistryEntry = {
       supportsVision: true,
       supportsReasoning: true,
       supportedThinkingEfforts: ["none", "high"],
+      reasoningEffortStrict: true,
       reasoningEffortNoneHandling: "native",
     },
     { id: "mistralai/devstral-2-123b-instruct-2512", name: "Devstral 2 123B" },

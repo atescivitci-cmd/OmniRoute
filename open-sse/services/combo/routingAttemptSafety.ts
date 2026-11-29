@@ -19,6 +19,7 @@ import {
   stallFailoverRefusal,
 } from "./stallFailover.ts";
 import { isOverloadFailoverEnabled, overloadFailoverRefusal } from "./overloadFailover.ts";
+import { wireErrorsUnqualified } from "./wireErrorEvidence.ts";
 
 // These capabilities are process-local. Wire headers/body fields cannot grant
 // replay permission or claim that an attempted provider operation did not run.
@@ -447,8 +448,7 @@ export function createRoutingAttemptGuard(options: {
   const overloadFailoverAllowed = (
     result: Response,
     transport: RoutingTransportAttempt,
-    model: string,
-    provider: string | undefined,
+    wireUnqualified: boolean,
     targetSignal: AbortSignal | null | undefined
   ): boolean => {
     if (!overloadFailoverEnabled || !overloadRefusals.has(result)) return false;
@@ -462,12 +462,10 @@ export function createRoutingAttemptGuard(options: {
       hardBound: input.hardBound,
       providerBound: input.providerBound,
       sanitizedSwitch,
-      // Same rule the guard applies to an NVIDIA 429 below: a wire code from NVIDIA is not
-      // positive evidence of non-generation unless the native handler marked it.
-      nvidiaUnqualified:
-        (provider === "nvidia" || (!provider && model.startsWith("nvidia/"))) &&
-        !nonDispatch.has(result) &&
-        !definiteRejection.has(result),
+      // Same rule the guard applies to a wire error below: when the target's connection data
+      // says its wire codes are not evidence of non-generation (wireErrorEvidence
+      // "unqualified", R6 F8), only a local marker qualifies. The caller computes it.
+      wireErrorsUnqualified: wireUnqualified,
       failoversUsed: budget.overloadFailovers ?? 0,
       callerAborted:
         options.signal?.aborted === true ||
@@ -844,7 +842,7 @@ export function createRoutingAttemptGuard(options: {
           // a different target may execute. Keep this separate from eligibility.
           if (LOCAL_COST_ERROR_CODES.has(code ?? "")) return stop(result, "local_cost_admission");
           // STALL_FAILOVER: our own stall abort before any model output (combo/stallFailover.ts).
-          // Placed before the provider-bound, nvidia and tool stops it is the exception to.
+          // Placed before the provider-bound, wire-evidence and tool stops it is the exception to.
           if (stallFailoverAllowed(result, transport, null, target?.modelAbortSignal)) {
             budget.stallFailovers = (budget.stallFailovers ?? 0) + 1;
             rejectedModels.add(model);
@@ -856,11 +854,14 @@ export function createRoutingAttemptGuard(options: {
           // control, like a 429 (combo/overloadFailover.ts). Placed before the provider-bound and
           // tool stops it is the exception to; the NVIDIA rule is applied inside, as for a 429.
           if (
+            overloadFailoverEnabled &&
+            overloadRefusals.has(result) &&
             overloadFailoverAllowed(
               result,
               transport,
-              model,
-              typed?.provider,
+              !nonDispatch.has(result) &&
+                !definiteRejection.has(result) &&
+                (await wireErrorsUnqualified(typed?.connectionId, typed?.provider, model)),
               target?.modelAbortSignal
             )
           ) {
@@ -891,13 +892,14 @@ export function createRoutingAttemptGuard(options: {
             priorFailure = result;
             return result;
           }
-          // A wire error code is not positive evidence of non-generation. The
-          // native handler marks the one qualified NVIDIA rejection locally.
+          // A wire error code is not positive evidence of non-generation for a target whose
+          // connection data says so (wireErrorEvidence "unqualified", R6 F8: data, never the
+          // provider name). The native handler marks a qualified rejection locally.
           if (
-            (typed?.provider === "nvidia" || (!typed?.provider && model.startsWith("nvidia/"))) &&
             ([401, 403, 404, 408, 429].includes(result.status) || result.status >= 500) &&
             !nonDispatch.has(result) &&
-            !definiteRejection.has(result)
+            !definiteRejection.has(result) &&
+            (await wireErrorsUnqualified(typed?.connectionId, typed?.provider, model))
           )
             return stop(result, "no_safe_fallback");
           if (

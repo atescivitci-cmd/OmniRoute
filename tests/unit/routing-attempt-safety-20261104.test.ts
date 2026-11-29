@@ -401,6 +401,20 @@ test("tool request still stops on statuses that do not prove non-execution", asy
   }
 });
 test("unqualified native-function 429 keeps its own stricter stop for tool requests", async () => {
+  // R6 F8: the stricter rule is connection DATA (wireErrorEvidence), not the provider name.
+  const { getDbInstance } = await import("../../src/lib/db/core.ts");
+  getDbInstance()
+    .prepare(
+      "INSERT OR REPLACE INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,1,?,?,?)"
+    )
+    .run(
+      "unq-fixture",
+      "nvidia",
+      "apikey",
+      JSON.stringify({ wireErrorEvidence: "unqualified" }),
+      "t",
+      "t"
+    );
   let n = 0;
   const run = guard(toolBody).wrap(async () => {
     n++;

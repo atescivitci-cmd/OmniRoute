@@ -76,9 +76,9 @@ export function zeroCostByCashClassEnabled(env: NodeJS.ProcessEnv = process.env)
  * today's behaviour is unchanged for it. Gated (default off) because it widens a MONEY gate: the
  * label is operator data the gateway cannot verify per request (a free-tier key on a project that
  * later enables billing would be charged), whereas the existing resolvers prove the exact
- * account/model. Only used for providers that have no provider-specific resolver: where one
- * exists (local Ollama, scoped NVIDIA trial) its answer stays authoritative, so a label can never
- * override a resolver's denial.
+ * account/model. Only used where no connection-specific resolver applies: where one does (local
+ * Ollama, a connection whose zeroCostEvidence names the hosted-trial resolver) its answer stays
+ * authoritative, so a label can never override a resolver's denial.
  */
 async function resolveCashClassEvidence(
   request: ZeroCostRequest
@@ -96,6 +96,17 @@ async function resolveCashClassEvidence(
   };
 }
 
+/**
+ * R6 F8: which connection-specific resolver may prove zero cost, read from the connection's
+ * DATA (providerSpecificData.zeroCostEvidence), never from the provider name. "hosted_trial"
+ * selects the hosted-trial resolver, which still proves the exact account, endpoint and model
+ * and returns no evidence otherwise. Unset keeps the cash-class path, as before.
+ */
+async function connectionZeroCostEvidence(request: ZeroCostRequest): Promise<string | null> {
+  const { getActiveConnectionZeroCostEvidence } = await import("../../../src/lib/db/providers.ts");
+  return getActiveConnectionZeroCostEvidence(request.connectionId, request.provider);
+}
+
 export async function hasCurrentZeroCostAdmission(request: ZeroCostRequest): Promise<boolean> {
   if (!request.provider || !request.model || !request.connectionId) return false;
   try {
@@ -103,7 +114,7 @@ export async function hasCurrentZeroCostAdmission(request: ZeroCostRequest): Pro
       ? await trustedResolver(request)
       : request.provider === "ollama-local"
         ? await (await import("./configuredLocalOllama.ts")).resolveConfiguredLocalOllama(request)
-        : request.provider === "nvidia"
+        : (await connectionZeroCostEvidence(request)) === "hosted_trial"
           ? await resolveConfiguredNvidiaTrial(request)
           : zeroCostByCashClassEnabled()
             ? await resolveCashClassEvidence(request)

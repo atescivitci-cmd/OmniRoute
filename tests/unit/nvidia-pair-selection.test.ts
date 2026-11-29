@@ -47,6 +47,9 @@ test("generation or usage alongside an entitlement-looking error is not proof of
 });
 test("untrusted NVIDIA wire codes and uncertain status do not authorize the next executor",async()=>{
  const {createRoutingAttemptGuard}=await import("../../open-sse/services/combo/routingAttemptSafety.ts");
+ // R6 F8: the stricter rule is connection DATA (wireErrorEvidence), not the provider name.
+ const {getDbInstance}=await import("../../src/lib/db/core.ts");
+ for(const id of ["a","b"]) getDbInstance().prepare("INSERT OR REPLACE INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,1,?,?,?)").run(id,"nvidia","apikey",JSON.stringify({wireErrorEvidence:"unqualified"}),"t","t");
  for(const [status,code] of [[401,"model_not_found"],[403,"nvidia_model_catalog_negative"],[404,"model_not_found"],[408,"timeout"],[503,"upstream_unavailable"]]){
   let calls=0;const b={messages:[{role:"user",content:"fixture"}]};
   const guard=createRoutingAttemptGuard({body:b,limit:2});

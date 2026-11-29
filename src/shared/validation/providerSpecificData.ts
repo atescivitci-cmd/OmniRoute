@@ -4,6 +4,12 @@ import {
   isOpenRouterPresetValue,
 } from "@/shared/constants/openRouterPreset";
 import { CASH_CLASSES, isCashClass } from "@/lib/usage/cashCost";
+import {
+  WIRE_ERROR_EVIDENCE_VALUES,
+  ZERO_COST_EVIDENCE_VALUES,
+  isWireErrorEvidence,
+  isZeroCostEvidenceSource,
+} from "@/shared/constants/connectionRoutingEvidence";
 
 function isHttpUrl(value: string): boolean {
   try {
@@ -51,6 +57,26 @@ function validateCacheBlock(data: Record<string, unknown>, ctx: z.RefinementCtx)
       message:
         'providerSpecificData.cache.cacheControlPassthrough must be one of "strip", "openai-format", "claude-format"',
       path: ["cache", "cacheControlPassthrough"],
+    });
+  }
+}
+
+// R6 F8 — per-connection routing evidence (see connectionRoutingEvidence.ts). null clears it.
+function validateRoutingEvidence(data: Record<string, unknown>, ctx: z.RefinementCtx): void {
+  const wire = data.wireErrorEvidence;
+  if (wire !== undefined && wire !== null && !isWireErrorEvidence(wire)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `providerSpecificData.wireErrorEvidence must be one of: ${WIRE_ERROR_EVIDENCE_VALUES.join(", ")}`,
+      path: ["wireErrorEvidence"],
+    });
+  }
+  const zeroCost = data.zeroCostEvidence;
+  if (zeroCost !== undefined && zeroCost !== null && !isZeroCostEvidenceSource(zeroCost)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `providerSpecificData.zeroCostEvidence must be one of: ${ZERO_COST_EVIDENCE_VALUES.join(", ")}`,
+      path: ["zeroCostEvidence"],
     });
   }
 }
@@ -254,6 +280,7 @@ export function validateProviderSpecificData(
   }
 
   validateCacheBlock(data, ctx);
+  validateRoutingEvidence(data, ctx);
 
   const consoleApiKey = data.consoleApiKey;
   if (consoleApiKey !== undefined && consoleApiKey !== null && typeof consoleApiKey !== "string") {

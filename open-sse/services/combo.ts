@@ -777,20 +777,18 @@ export async function buildAutoCandidates(
   // Remove current exact-pair evidence before ranking AND building the fallback
   // tail. Take one snapshot per pool, not one SQLite query per catalog model.
   // Dispatch still rechecks current evidence and per-attempt cost admission.
+  // R6 F8: the recorded catalog negatives carry their own provider, connection and model, so
+  // the exclusion matches on that data. No provider name is checked here.
   const excluded = new Set(
-    candidates.some((c) => c.provider === "nvidia" && c.connectionId)
-      ? listNvidiaModelNegatives().map((e) => JSON.stringify([e.connectionId, e.model]))
+    candidates.some((c) => c.connectionId)
+      ? listNvidiaModelNegatives().map((e) => JSON.stringify([e.provider, e.connectionId, e.model]))
       : []
   );
   return candidates.filter((c) => {
     const hiddenModels = hiddenModelsMap.get(c.provider);
     return (
       !hiddenModels?.has(c.model) &&
-      !(
-        c.provider === "nvidia" &&
-        c.connectionId &&
-        excluded.has(JSON.stringify([c.connectionId, c.model]))
-      )
+      !(c.connectionId && excluded.has(JSON.stringify([c.provider, c.connectionId, c.model])))
     );
   });
 }

@@ -88,7 +88,8 @@ test("flag ON: a provider-specific resolver stays authoritative (a label never o
     "conn-nvidia-unscoped",
     "nvidia",
     "apikey",
-    JSON.stringify({ cashClass: "free" }),
+    // R6 F8: the hosted-trial resolver is selected by connection DATA, not the provider name.
+    JSON.stringify({ cashClass: "free", zeroCostEvidence: "hosted_trial" }),
     "t",
     "t"
   );

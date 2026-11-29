@@ -141,7 +141,7 @@ const ALLOWED: OverloadFailoverCheck = {
   hardBound: false,
   providerBound: false,
   sanitizedSwitch: false,
-  nvidiaUnqualified: false,
+  wireErrorsUnqualified: false,
   failoversUsed: 0,
   callerAborted: false,
 };
@@ -157,7 +157,7 @@ test("predicate: allowed only when every condition holds; each failing condition
     [{ providerExecutedTools: true }, "provider_executed_tools"],
     [{ hardBound: true }, "provider_executed_tools"],
     [{ providerBound: true }, "provider_bound_unsanitized"],
-    [{ nvidiaUnqualified: true }, "nvidia_no_safe_fallback"],
+    [{ wireErrorsUnqualified: true }, "wire_error_unqualified"],
     [{ failoversUsed: MAX_OVERLOAD_FAILOVERS_PER_REQUEST }, "overload_failover_budget"],
   ];
   for (const [change, reason] of cases) {
@@ -284,12 +284,26 @@ test("guard, flag on: server tools, unsanitized provider-bound history and NVIDI
     }).wrap(overloaded())(signed, "gemini/m", {} as never);
     assert.equal(isRoutingTerminal(c), false, "provider-bound with sanitized switch");
 
+    // R6 F8: the stricter rule is connection DATA (wireErrorEvidence), not the provider name.
+    const { getDbInstance } = await import("../../src/lib/db/core.ts");
+    getDbInstance()
+      .prepare(
+        "INSERT OR REPLACE INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,1,?,?,?)"
+      )
+      .run(
+        "overload-unq-fixture",
+        "nvidia",
+        "apikey",
+        JSON.stringify({ wireErrorEvidence: "unqualified" }),
+        "t",
+        "t"
+      );
     const d = await createRoutingAttemptGuard({ body: TOOL_BODY, limit: 30 }).wrap(overloaded())(
       TOOL_BODY,
       "nvidia/z-ai/glm-5.3",
       { provider: "nvidia" } as never
     );
-    assert.equal(isRoutingTerminal(d), true, "nvidia, as for a 429");
+    assert.equal(isRoutingTerminal(d), true, "wireErrorEvidence unqualified, as for a 429");
   });
 });
 

@@ -96,6 +96,24 @@ export function declaredThinkingEfforts(provider: string, model: string): readon
   );
 }
 
+/**
+ * Catalog data (R4 P4): the exact registry model accepts only these efforts
+ * (`reasoningEffortStrict`). Null when the catalog does not declare a strict set.
+ */
+export function strictThinkingEfforts(provider: string, model: string): readonly string[] | null {
+  const entry = getRegistryEntry(provider)?.models?.find(
+    (m) => m.id === model || m.aliases?.includes(model)
+  );
+  return entry?.reasoningEffortStrict === true && entry.supportedThinkingEfforts?.length
+    ? entry.supportedThinkingEfforts
+    : null;
+}
+
+/** Catalog data (R4 P4): the provider's native endpoint refuses non-standard system blocks. */
+export function hasStrictSystemBlocks(provider: string): boolean {
+  return getRegistryEntry(provider)?.strictSystemBlocks === true;
+}
+
 export function noThinkingHandling(provider: string, model: string): "native" | "omit" | null {
   const entry = getRegistryEntry(provider)?.models?.find(
     (m) => m.id === model || m.aliases?.includes(model)

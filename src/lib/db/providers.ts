@@ -1081,6 +1081,54 @@ export function getActiveCostAdmissionAccount(
 }
 
 /**
+ * R6 F8: providerSpecificData.wireErrorEvidence for routing safety (see
+ * src/shared/constants/connectionRoutingEvidence.ts). With a connection id, that exact
+ * connection's value. Without one (a target whose connection is chosen later), "unqualified"
+ * when ANY active connection of the provider carries it, so the stricter fact wins.
+ * Returns null when no connection says anything. Throws on a read failure; callers decide.
+ */
+export function getConnectionWireErrorEvidence(
+  connectionId: string | null | undefined,
+  provider: string | null | undefined
+): "qualified" | "unqualified" | null {
+  const db = getDbInstance();
+  if (typeof connectionId === "string" && connectionId.length > 0) {
+    const row = db
+      .prepare(
+        `SELECT json_extract(provider_specific_data, '$.wireErrorEvidence') AS evidence
+         FROM provider_connections WHERE id=?`
+      )
+      .get(connectionId) as { evidence?: unknown } | undefined;
+    const value = row?.evidence;
+    return value === "qualified" || value === "unqualified" ? value : null;
+  }
+  if (typeof provider !== "string" || provider.length === 0) return null;
+  const row = db
+    .prepare(
+      `SELECT 1 AS hit FROM provider_connections
+       WHERE provider=? AND is_active=1
+         AND json_extract(provider_specific_data, '$.wireErrorEvidence')='unqualified'
+       LIMIT 1`
+    )
+    .get(provider) as { hit?: unknown } | undefined;
+  return row?.hit ? "unqualified" : null;
+}
+
+/** R6 F8: providerSpecificData.zeroCostEvidence of the exact active connection, or null. */
+export function getActiveConnectionZeroCostEvidence(
+  connectionId: string,
+  provider: string
+): "hosted_trial" | null {
+  const row = getDbInstance()
+    .prepare(
+      `SELECT json_extract(provider_specific_data, '$.zeroCostEvidence') AS evidence
+       FROM provider_connections WHERE id=? AND provider=? AND is_active=1`
+    )
+    .get(connectionId, provider) as { evidence?: unknown } | undefined;
+  return row?.evidence === "hosted_trial" ? "hosted_trial" : null;
+}
+
+/**
  * Operator-set cash class of one ACTIVE connection (providerSpecificData.cashClass), or null when
  * the connection is inactive/unknown or carries no valid class. Reads only that one JSON field,
  * never a credential. Used by ROUTING_ZERO_COST_BY_CASH_CLASS (autoCombo/zeroCostAdmission.ts).
