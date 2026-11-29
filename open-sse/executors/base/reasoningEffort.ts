@@ -74,7 +74,7 @@ function isNvidiaGlm52(provider: string, model: string | undefined): boolean {
  */
 export class StrictReasoningEffortUnsupportedError extends RequestCompatibilityError {
   constructor(message: string) {
-    super("request_required_control_unsupported");
+    super("request_required_control_unsupported", ["reasoning_effort"]);
     this.name = "StrictReasoningEffortUnsupportedError";
     this.message = message;
   }

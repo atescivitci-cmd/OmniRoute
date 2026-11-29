@@ -939,7 +939,7 @@ export class BaseExecutor {
             "REQUEST_COMPATIBILITY",
             `native system block refusal ${JSON.stringify({ code: error.code, provider: this.provider, model })}`
           );
-          throw new RequestCompatibilityError("request_required_control_unsupported");
+          throw new RequestCompatibilityError("request_required_control_unsupported", ["system"]);
         }
       }
       if (this.provider === "groq") {

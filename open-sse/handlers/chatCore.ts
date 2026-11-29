@@ -3802,7 +3802,13 @@ async function handleChatCoreRequest({
       // translated body, protocol integrity) used to return 422 with no operator trace.
       log?.warn?.(
         "REQUEST_COMPATIBILITY",
-        `post-translation refusal ${JSON.stringify({ code: error.code, provider, model })}`
+        `post-translation refusal ${JSON.stringify({
+          code: error.code,
+          provider,
+          model,
+          // COMPAT_REFUSED_CONTROL_V1: which field the translated body could not carry.
+          controls: error.controls,
+        })}`
       );
       return requestCompatibilityErrorResult(error);
     }

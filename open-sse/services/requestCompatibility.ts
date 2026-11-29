@@ -39,6 +39,8 @@ export interface RequestCompatibilityAccepted {
 export interface RequestCompatibilityRefused {
   ok: false;
   code: RequestCompatibilityRefusalCode;
+  /** COMPAT_REFUSED_CONTROL_V1: top-level field names that caused the refusal (names only). */
+  controls?: string[];
 }
 export type RequestCompatibilityAssessment =
   RequestCompatibilityAccepted | RequestCompatibilityRefused;
@@ -47,11 +49,14 @@ export type RequestCompatibilityProbe =
 
 export class RequestCompatibilityError extends Error {
   readonly code: RequestCompatibilityErrorCode;
+  /** COMPAT_REFUSED_CONTROL_V1: refused field names for operator logs; never request content. */
+  readonly controls: string[];
 
-  constructor(code: RequestCompatibilityErrorCode) {
+  constructor(code: RequestCompatibilityErrorCode, controls: string[] = []) {
     super(code);
     this.name = "RequestCompatibilityError";
     this.code = code;
+    this.controls = controls.filter((name) => /^[a-z0-9_]{1,40}$/.test(name)).slice(0, 8);
   }
 }
 
@@ -263,8 +268,11 @@ export function countDispatchedTools(tools: unknown, expandsNamespaces: boolean)
   return count;
 }
 
-function refusal(code: RequestCompatibilityRefusalCode): RequestCompatibilityRefused {
-  return { ok: false, code };
+function refusal(
+  code: RequestCompatibilityRefusalCode,
+  controls?: string[]
+): RequestCompatibilityRefused {
+  return controls && controls.length > 0 ? { ok: false, code, controls } : { ok: false, code };
 }
 
 function validTarget(target: RequestCompatibilityTarget): boolean {
@@ -302,8 +310,11 @@ export function probeRequestCompatibility(
     ) {
       return refusal("request_tool_limit_exceeded");
     }
-    if ((target.unsupportedControls || []).some((field) => hasDefined(body, field))) {
-      return refusal("request_required_control_unsupported");
+    const refusedControls = (target.unsupportedControls || []).filter((field) =>
+      hasDefined(body, field)
+    );
+    if (refusedControls.length > 0) {
+      return refusal("request_required_control_unsupported", safeNames(refusedControls));
     }
 
     const adaptations: string[] = [];
@@ -345,7 +356,8 @@ export function requireRequestCompatibility(
   target: RequestCompatibilityTarget
 ): RequestCompatibilityAccepted {
   const assessment = assessRequestCompatibility(body, target);
-  if (assessment.ok === false) throw new RequestCompatibilityError(assessment.code);
+  if (assessment.ok === false)
+    throw new RequestCompatibilityError(assessment.code, assessment.controls);
   return assessment;
 }
 
