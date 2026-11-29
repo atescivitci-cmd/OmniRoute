@@ -131,3 +131,61 @@ test("U7 exploration bucket is uniform: 5% share hits 4..6% of 20k keys", () => 
   for (let i = 0; i < N; i++) if (explorationBucket(`req-${i}`) < 0.05) hits++;
   assert.ok(hits / N > 0.04 && hits / N < 0.06, String(hits / N));
 });
+
+test("U8 pipeline: prompt-cache affinity (on by default) reshuffles the escalation tail of every request with a prefix", async () => {
+  // targetResolution.ts still runs applyPromptCacheStage after a tiered order (only the task-aware
+  // reorder is skipped). It keeps the first target and orders the REST by rendezvous hash, so the
+  // MEDIUM escalation tail, below-floor-last and failure-demoted-last are lost for any request
+  // with a system prompt, earlier turns or a prompt_cache_key (Cammy and every terminal client).
+  const { applyPromptCacheAffinity } =
+    await import("../../open-sse/services/combo/promptCacheAffinity.ts");
+  const t = (key: string) =>
+    ({
+      kind: "model",
+      stepId: key,
+      executionKey: key,
+      modelStr: key,
+      provider: key.split("/")[0],
+      providerId: null,
+      connectionId: null,
+    }) as never;
+  // Tiered SIMPLE output: winner, MEDIUM-ranked escalation, then below-floor, then failure-demoted.
+  const tiered = [
+    "gemini/flash",
+    "claude/opus",
+    "claude/sonnet",
+    "codex/sol",
+    "nvidia/gemma-below-floor",
+    "nvidia/kimi-just-stalled",
+  ].map(t);
+  let scrambled = 0;
+  for (let i = 0; i < 50; i++) {
+    const body = {
+      messages: [
+        { role: "system", content: `You are Cammy #${i}` },
+        { role: "user", content: "hi" },
+      ],
+    };
+    const out = applyPromptCacheAffinity(tiered, body, true);
+    if (!out.applied) continue;
+    const tail = out.targets
+      .map((x: { executionKey: string }) => x.executionKey)
+      .filter((k: string) => k !== "gemini/flash");
+    if (
+      tail.join() !==
+      [
+        "claude/opus",
+        "claude/sonnet",
+        "codex/sol",
+        "nvidia/gemma-below-floor",
+        "nvidia/kimi-just-stalled",
+      ].join()
+    )
+      scrambled++;
+  }
+  assert.equal(
+    scrambled,
+    0,
+    `escalation tail reordered by cache affinity on ${scrambled}/50 prefixed requests`
+  );
+});

@@ -108,7 +108,7 @@ function insertRow(p: Pair, o: RowOpts) {
       o.latency ?? (ok ? 2_000 : 64_000),
       o.latency ?? (ok ? 2_000 : 64_000),
       ok ? null : (o.code ?? "routing_deadline"),
-      o.cls ?? "c0n",
+      o.cls ?? "c0s" /* the class of chat(...) bodies: stream, small */,
       o.source ?? null,
       new Date(Date.now() - o.minutesAgo * 60_000).toISOString()
     );
@@ -311,9 +311,9 @@ test("B4 tool-class latency does not make a model look slow for chat SIMPLE (cla
   setFlags(ON);
   clearRows();
   // Live shape: sonnet-5-5 2.6 s on chat, 8.9 s on terminal tool turns; lite only ever chat.
-  seed(SONNET, 15, 2_000, { cls: "c0n" });
+  seed(SONNET, 15, 2_000, { cls: "c0s" });
   seed(SONNET, 60, 14_000, { cls: "t2s", tokensOutput: 900 });
-  seed(LITE, 15, 1_900, { cls: "c0n" });
+  seed(LITE, 15, 2_000, { cls: "c0s" });
   const d = await assembleAndRank([SONNET, LITE], GREETING);
   assert.equal(winner(d), id(SONNET), "chat speeds are equal; the higher-quality model should win");
 });
@@ -545,14 +545,19 @@ test("S1 tier mapping: greeting SIMPLE, plain ask MEDIUM, big high-effort design
   seedStandardPool();
   const pool = [FABLE, SONNET, LITE];
   const s = await assembleAndRank(pool, GREETING);
-  const m = await assembleAndRank(
-    pool,
-    chat(
-      "Write two short paragraphs about the history of tea and its spread to Europe, with dates.".repeat(
-        30
-      )
-    )
-  );
+  const m = await assembleAndRank(pool, {
+    stream: true,
+    messages: [
+      {
+        role: "system",
+        content: "You are a careful assistant. Follow the house rules. ".repeat(60),
+      },
+      {
+        role: "user",
+        content: "Draft an email to Duncan about the Q1 plan and the hiring timeline.",
+      },
+    ],
+  });
   const c = await assembleAndRank(pool, COMPLEX);
   assert.equal(tierOf(s), "simple");
   assert.equal(tierOf(m), "medium");
