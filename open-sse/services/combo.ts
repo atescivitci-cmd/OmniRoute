@@ -1,6 +1,8 @@
 import {
   createRoutingAttemptGuard,
   isKeyLimitRefusal,
+  isKnownNonDispatch,
+  inspectReplayInput,
   isStallReplayCandidate,
   isOverloadRefusal,
   routingGuardFor,
@@ -1104,6 +1106,10 @@ async function handleComboChatRemote({
   // provider-bound history is sanitized before the next dispatch exactly as after a key-limit
   // refusal. The guard allows a provider-bound stall replay only when this sanitization is on.
   let stallFailedOver = false;
+  // NONDISPATCH_SWITCH_V1: after the guard let a signed history move on from a pre-dispatch
+  // refusal, strip the signatures before the next dispatch, as after a key-limit refusal.
+  // Only for a signed history: the sanitizer also drops top-level `reasoning` settings.
+  let nonDispatchSignedSwitch = false;
   const keyLimitSwitchSanitizes =
     continuitySessionId !== null &&
     universalHandoffConfig.enabled &&
@@ -1660,7 +1666,10 @@ async function handleComboChatRemote({
             }
           }
 
-          if ((keyLimitRefused || stallFailedOver) && keyLimitSwitchSanitizes) {
+          if (
+            (keyLimitRefused || stallFailedOver || nonDispatchSignedSwitch) &&
+            keyLimitSwitchSanitizes
+          ) {
             attemptBody = sanitizeBodyAfterKeyLimit(
               attemptBody as Record<string, unknown>
             ) as typeof attemptBody;
@@ -1698,6 +1707,13 @@ async function handleComboChatRemote({
           });
 
           if (!result.ok && isKeyLimitRefusal(result)) keyLimitRefused = true;
+          if (
+            !result.ok &&
+            !nonDispatchSignedSwitch &&
+            isKnownNonDispatch(result) &&
+            inspectReplayInput(attemptBody as Record<string, unknown>).signatureBound
+          )
+            nonDispatchSignedSwitch = true;
           if (!result.ok && isRoutingTerminal(result)) return { ok: false, response: result };
           // OVERLOAD_FAILOVER (combo/overloadFailover.ts) sanitizes a provider-bound history the
           // same way: the guard allows it only when this sanitization is on.
