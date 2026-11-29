@@ -1063,6 +1063,7 @@ async function handleComboChatRemote({
     // ROUTING_QUALITY_BAND continuity: the model this conversation used last, from the existing
     // context-cache session history. Read only while a quality band is active.
     priorModel: qualityBandPriorModel(combo, pinSessionKey),
+    pinSessionKey,
   });
   if ("earlyResponse" in targetResolution) return targetResolution.earlyResponse;
   const { stickyWeightedLimit, getWeightedStepKeyForTarget, preScreenMap } = targetResolution;
