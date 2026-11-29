@@ -284,42 +284,26 @@ function repairQuotaSnapshots(db: SqliteDatabase): number {
 }
 
 /**
- * A domain row is an orphan when its api_key_id names no API key. The gateway-wide budget
+ * A budget row is an orphan when its api_key_id names no API key. The gateway-wide budget
  * (GLOBAL_BUDGET_ID, the monthly cash cap) is deliberately not an API key and is never an orphan:
- * treating it as one deleted the cap on every startup repair.
+ * treating it as one deleted the cap on every startup repair. Cost history is never orphan-repaired
+ * (see runDbHealthCheck).
  */
-function orphanDomainRowCondition(table: "domain_budgets" | "domain_cost_history"): string {
-  const base = "api_key_id NOT IN (SELECT id FROM api_keys)";
-  return table === "domain_budgets" ? `${base} AND api_key_id <> ?` : base;
-}
+const ORPHAN_BUDGET_CONDITION = "api_key_id NOT IN (SELECT id FROM api_keys) AND api_key_id <> ?";
 
-function orphanDomainRowParams(table: "domain_budgets" | "domain_cost_history"): string[] {
-  return table === "domain_budgets" ? [GLOBAL_BUDGET_ID] : [];
-}
-
-function countOrphanDomainRows(
-  db: SqliteDatabase,
-  table: "domain_budgets" | "domain_cost_history"
-) {
-  if (!hasRows(db, table)) return 0;
+function countOrphanBudgets(db: SqliteDatabase) {
+  if (!hasRows(db, "domain_budgets")) return 0;
   const row = db
-    .prepare(
-      `SELECT COUNT(*) AS count
-       FROM ${table}
-       WHERE ${orphanDomainRowCondition(table)}`
-    )
-    .get(...orphanDomainRowParams(table)) as { count?: number } | undefined;
+    .prepare(`SELECT COUNT(*) AS count FROM domain_budgets WHERE ${ORPHAN_BUDGET_CONDITION}`)
+    .get(GLOBAL_BUDGET_ID) as { count?: number } | undefined;
   return row?.count || 0;
 }
 
-function repairOrphanDomainRows(
-  db: SqliteDatabase,
-  table: "domain_budgets" | "domain_cost_history"
-): number {
-  if (!hasRows(db, table)) return 0;
+function repairOrphanBudgets(db: SqliteDatabase): number {
+  if (!hasRows(db, "domain_budgets")) return 0;
   return db
-    .prepare(`DELETE FROM ${table} WHERE ${orphanDomainRowCondition(table)}`)
-    .run(...orphanDomainRowParams(table)).changes;
+    .prepare(`DELETE FROM domain_budgets WHERE ${ORPHAN_BUDGET_CONDITION}`)
+    .run(GLOBAL_BUDGET_ID).changes;
 }
 
 function countInvalidJsonRows(
@@ -482,7 +466,7 @@ export function runDbHealthCheck(
     }
   }
 
-  const orphanBudgets = countOrphanDomainRows(db, "domain_budgets");
+  const orphanBudgets = countOrphanBudgets(db);
   if (orphanBudgets > 0) {
     issues.push({
       type: "broken_reference",
@@ -492,23 +476,12 @@ export function runDbHealthCheck(
     });
     if (autoRepair) {
       ensureBackupBeforeRepair();
-      repairedCount += repairOrphanDomainRows(db, "domain_budgets");
+      repairedCount += repairOrphanBudgets(db);
     }
   }
 
-  const orphanCostHistory = countOrphanDomainRows(db, "domain_cost_history");
-  if (orphanCostHistory > 0) {
-    issues.push({
-      type: "broken_reference",
-      table: "domain_cost_history",
-      description: "Domain cost history referenced API keys that no longer exist.",
-      count: orphanCostHistory,
-    });
-    if (autoRepair) {
-      ensureBackupBeforeRepair();
-      repairedCount += repairOrphanDomainRows(db, "domain_cost_history");
-    }
-  }
+  // domain_cost_history rows of deleted keys are not orphans: they are spend that happened, and
+  // the gateway-wide cash cap sums every row. They are kept, never "repaired" away.
 
   const invalidFallbackChains = countInvalidJsonRows(db, "domain_fallback_chains", "chain");
   if (invalidFallbackChains > 0) {
