@@ -523,6 +523,11 @@ function convertPrefixItemsToItems(obj: unknown): void {
       typeof record.items === "object" &&
       !Array.isArray(record.items);
     if (!hasObjectItems && members.length > 0) {
+      // Resolve each member's own union (e.g. a nullable `anyOf: [T, null]`) BEFORE wrapping
+      // the members in an outer union: the anyOf flattener copies the selected member as is,
+      // so an unresolved inner union would survive it and keyword cleanup would delete it,
+      // leaving an untyped `items: {}`.
+      for (const member of members) flattenAnyOfOneOf(member);
       record.items = members.length === 1 ? members[0] : { anyOf: members };
     }
     delete record.prefixItems;

@@ -85,3 +85,22 @@ test("input schema object is not mutated", () => {
   cleanJSONSchemaForAntigravity(input);
   assert.deepEqual(input, tupleSchema);
 });
+
+// Review finding on #62: nullable tuple members (`anyOf: [T, null]`) must keep their type. The
+// outer union must not wrap an unresolved inner union that keyword cleanup later deletes.
+test("nullable tuple members keep their type (no empty items schema)", () => {
+  const nullableInt = { anyOf: [{ type: "integer" }, { type: "null" }] };
+  const cleaned = cleanJSONSchemaForAntigravity({
+    type: "object",
+    properties: { range: { type: "array", prefixItems: [nullableInt, nullableInt] } },
+  }) as { properties: { range: { type: string; items: Record<string, unknown> } } };
+  assert.equal(cleaned.properties.range.type, "array");
+  assert.equal(cleaned.properties.range.items.type, "integer", JSON.stringify(cleaned));
+  assert.equal(JSON.stringify(cleaned).includes("anyOf"), false);
+
+  const mixed = cleanJSONSchemaForAntigravity({
+    type: "array",
+    prefixItems: [nullableInt, { anyOf: [{ type: "string" }, { type: "null" }] }],
+  }) as { items: Record<string, unknown> };
+  assert.ok(typeof mixed.items.type === "string", JSON.stringify(mixed));
+});
