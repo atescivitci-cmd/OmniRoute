@@ -16,22 +16,31 @@
  *     more below it maps to 0. Plain min-max lets one weak candidate (0.4 on the scale) squeeze the
  *     leaders into the top tenth of the range, so 20 % of quality could no longer tell them apart;
  *     ranks would turn a 0.001 difference into a full step. A fixed span keeps real gaps real.
- * Sn: speed from measured evidence, the p50 of SUCCESSFUL end-to-end latencies of the model
- *     (usage_history.latency_ms; ttft_ms is written equal to latency_ms today so it adds nothing),
- *     for the request's own class in the last 24 h, else 7 d, else the class tier (light or heavy,
- *     requestClass.ts) in 24 h, else 7 d, with at least SPEED_MIN_SAMPLES rows. Normalised inside
- *     the pool on a log scale (fastest 1, slowest 0): twice as fast is the same gain at 1 s as at
- *     20 s. A model with no such evidence gets the MEDIAN Sn of the measured pool: it is neither
- *     rewarded nor punished for being unmeasured.
+ * Sn: speed from measured evidence: the expected time to a SUCCESSFUL answer of the request's
+ *     class, p50 of the size-normalised successful latencies divided by the smoothed success rate
+ *     of the same rows (a model that is quick only because it fails earns nothing for it).
+ *     - Size: each successful latency is scaled to a reference answer of REFERENCE_OUTPUT_TOKENS
+ *       with a fixed overhead of OVERHEAD_TOKENS (latency * (overhead + ref) / (overhead + out)),
+ *       so a one-line answer does not look fast next to a page-long one, and a page-long answer is
+ *       not punished for its length. ttft_ms is written equal to latency_ms today: not used.
+ *     - Scope: own request class 24 h, else 7 d, else the class tier (light or heavy,
+ *       requestClass.ts) 24 h, else 7 d, with at least `minSamples` real outcomes (default 10).
+ *     - Scale: FIXED anchors, not the pool: log(time) between `fastMs` (1) and `slowMs` (0), so
+ *       adding or removing a slow candidate can never change who wins among the others.
+ *     - Shrink: Sn = 0.5 + n/(n + minSamples) * (raw - 0.5); a thin record stays near neutral.
+ *     - Unknown speed is 0.5 (the anchor midpoint, about 11 s by default): neither rewarded nor
+ *       punished.
  *
  * Simple tier only:
  *  - quality floor: a candidate whose measured quality is below the floor (or that has no quality
  *    data) is ordered after every candidate that clears it, so a weak model cannot win a simple
  *    request, tool-using or not, on speed alone. Never excluded: it still serves when nothing else
  *    is eligible. Hard capability gates (tools, vision, context) stay where they are.
- *  - exploration: a deterministic share of simple requests (hash of the request id, else the
- *    conversation) goes to an eligible candidate that clears the floor but has no speed evidence,
- *    so a fast model earns measurements instead of staying neutral forever.
+ *  - exploration: a deterministic share of simple CONVERSATIONS (hash of the conversation key) goes
+ *    to an eligible candidate that clears the floor but has no speed evidence for this class, so a
+ *    fast model earns measurements. Never when the conversation's prior model is still eligible
+ *    (no hopping mid-conversation), and never to a model whose record in any other class is
+ *    already slower than neutral (the any-class expected time is the prior).
  *  - escalation: after the simple winner, the fallback order is the MEDIUM ranking (floor first),
  *    so a failed or empty simple pick is retried on a quality-leaning model, not on the next
  *    speed-first one.
@@ -41,6 +50,7 @@
 import { createHash } from "node:crypto";
 import { USAGE_SOURCE_ROUTING_CANARY } from "../../../src/shared/constants/usageSource.ts";
 import { requestClassTier } from "./requestClass.ts";
+import { modelOutcome } from "./failureEvidence.ts";
 
 export type TaskTier = "simple" | "medium" | "complex";
 
@@ -52,10 +62,18 @@ export const TIER_WEIGHTS: Record<TaskTier, { quality: number; speed: number }> 
 
 /** Quality this far or more below the pool's best measured quality earns no quality credit. */
 export const QUALITY_SPAN = 0.2;
-/** Successful latency rows a model needs, in one scope, before its speed counts as measured. */
-export const SPEED_MIN_SAMPLES = 3;
+/** Real outcomes a model needs, in one scope, before its speed counts as measured. */
+export const SPEED_MIN_SAMPLES = 10;
+/** Outcomes (any class) a model needs before its any-class record can keep it out of exploration. */
+export const SPEED_PRIOR_MIN_SAMPLES = 3;
 export const SPEED_SHORT_WINDOW_MS = 24 * 3_600_000;
 export const SPEED_LONG_WINDOW_MS = 7 * 24 * 3_600_000;
+/** Size normalisation: fixed per-answer overhead and the reference answer, in output tokens. */
+export const OVERHEAD_TOKENS = 200;
+export const REFERENCE_OUTPUT_TOKENS = 200;
+/** Speed anchors (expected ms to a successful answer): at or below fast = 1, at or above slow = 0. */
+export const DEFAULT_SPEED_FAST_MS = 2_000;
+export const DEFAULT_SPEED_SLOW_MS = 60_000;
 
 /** Defaults used while the settings below are unset. */
 export const DEFAULT_SIMPLE_QUALITY_FLOOR = 0.83;
@@ -72,9 +90,17 @@ export function taskTierForLevel(level: string): TaskTier {
 export type SpeedScope = "class_24h" | "class_7d" | "tier_24h" | "tier_7d" | "any_24h" | "any_7d";
 
 export interface SpeedEvidence {
-  /** Median successful end-to-end latency in the scope below. */
+  /** Median raw successful end-to-end latency in the scope. */
   p50Ms: number;
+  /** Real outcomes (successes and model failures) in the scope. */
   samples: number;
+  successes: number;
+  /** (successes + 1) / (samples + 2). */
+  successRate: number;
+  /** p50Ms / successRate: expected time to a successful answer of this class (the header value). */
+  expectedMs: number;
+  /** Size-normalised p50 / successRate: what the ranking compares. */
+  normalizedMs: number;
   scope: SpeedScope;
 }
 
@@ -83,6 +109,9 @@ export interface SpeedEvidenceRow {
   model: string;
   success: boolean;
   latencyMs?: number | null;
+  tokensOutput?: number | null;
+  errorCode?: string | null;
+  status?: string | number | null;
   source?: string | null;
   requestClass?: string | null;
   timestamp: string;
@@ -94,10 +123,90 @@ function median(values: number[]): number {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+interface Cell {
+  n: number;
+  ok: number;
+  raw: number[];
+  normalized: number[];
+}
+const emptyCell = (): Cell => ({ n: 0, ok: 0, raw: [], normalized: [] });
+
+function sizeNormalized(latency: number, tokensOutput: number | null | undefined): number {
+  const out = Number.isFinite(Number(tokensOutput)) ? Math.max(0, Number(tokensOutput)) : 0;
+  return (latency * (OVERHEAD_TOKENS + REFERENCE_OUTPUT_TOKENS)) / (OVERHEAD_TOKENS + out);
+}
+
+/** Outcome of one row as speed evidence: "ok" with a latency, "fail", or null (says nothing). */
+function speedOutcome(row: SpeedEvidenceRow): { ok: boolean; latency: number } | null {
+  const outcome = modelOutcome({
+    provider: row.provider,
+    model: row.model,
+    success: row.success,
+    errorCode: row.errorCode ?? null,
+    status: row.status ?? null,
+    latencyMs: row.latencyMs ?? null,
+    timestamp: row.timestamp,
+  });
+  if (outcome === null) return null;
+  const latency = Number(row.latencyMs);
+  if (outcome && (!Number.isFinite(latency) || latency <= 0)) return null;
+  return { ok: outcome, latency };
+}
+
+function evidenceOf(cell: Cell, scope: SpeedScope): SpeedEvidence {
+  const successRate = (cell.ok + 1) / (cell.n + 2);
+  const p50 = cell.raw.length ? median(cell.raw) : Number.POSITIVE_INFINITY;
+  const norm = cell.normalized.length ? median(cell.normalized) : Number.POSITIVE_INFINITY;
+  return {
+    p50Ms: Number.isFinite(p50) ? Math.round(p50) : 0,
+    samples: cell.n,
+    successes: cell.ok,
+    successRate: Math.round(successRate * 1000) / 1000,
+    expectedMs: Number.isFinite(p50) ? Math.round(p50 / successRate) : Number.POSITIVE_INFINITY,
+    normalizedMs: Number.isFinite(norm) ? Math.round(norm / successRate) : Number.POSITIVE_INFINITY,
+    scope,
+  };
+}
+
+function collect(
+  rows: Iterable<SpeedEvidenceRow>,
+  options: { now?: number; excludeRoutingCanary?: boolean },
+  bucket: (row: SpeedEvidenceRow, short: boolean) => SpeedScope[]
+): Map<string, Partial<Record<SpeedScope, Cell>>> {
+  const now = options.now ?? Date.now();
+  const cells = new Map<string, Partial<Record<SpeedScope, Cell>>>();
+  for (const row of rows) {
+    if (!row.provider || !row.model) continue;
+    if (options.excludeRoutingCanary && row.source === USAGE_SOURCE_ROUTING_CANARY) continue;
+    const at = Date.parse(row.timestamp);
+    if (!Number.isFinite(at) || at > now || now - at > SPEED_LONG_WINDOW_MS) continue;
+    const outcome = speedOutcome(row);
+    if (!outcome) continue;
+    const scopes = bucket(row, now - at <= SPEED_SHORT_WINDOW_MS);
+    if (scopes.length === 0) continue;
+    const key = `${row.provider}/${row.model}`;
+    let byScope = cells.get(key);
+    if (!byScope) {
+      byScope = {};
+      cells.set(key, byScope);
+    }
+    for (const scope of scopes) {
+      const cell = (byScope[scope] ??= emptyCell());
+      cell.n += 1;
+      if (outcome.ok) {
+        cell.ok += 1;
+        cell.raw.push(outcome.latency);
+        cell.normalized.push(sizeNormalized(outcome.latency, row.tokensOutput));
+      }
+    }
+  }
+  return cells;
+}
+
 /**
- * Speed evidence per `provider/model` for one request class. Only successful rows with a positive
- * latency count (the readers already turn an empty 200 into a failure). Unclassified rows are not
- * evidence of any class. Routing-canary rows are skipped when asked (ROUTING_CANARY_NOT_EVIDENCE).
+ * Speed evidence per `provider/model` for one request class (see the module comment). Only models
+ * with at least `minSamples` real outcomes in one scope are returned. Unclassified rows are not
+ * evidence of any class; routing-canary rows are skipped when asked (ROUTING_CANARY_NOT_EVIDENCE).
  */
 export function computeSpeedEvidence(
   rows: Iterable<SpeedEvidenceRow>,
@@ -108,54 +217,53 @@ export function computeSpeedEvidence(
     excludeRoutingCanary?: boolean;
   } = {}
 ): Map<string, SpeedEvidence> {
-  const now = options.now ?? Date.now();
-  const minSamples = options.minSamples ?? SPEED_MIN_SAMPLES;
+  const minSamples = Math.max(1, options.minSamples ?? SPEED_MIN_SAMPLES);
   const requestClass = options.requestClass ?? null;
   const tier = requestClass ? requestClassTier(requestClass) : null;
-  // Per model, per scope: latencies.
-  const cells = new Map<string, Record<SpeedScope, number[]>>();
-  for (const row of rows) {
-    if (!row.provider || !row.model || !row.success) continue;
-    if (options.excludeRoutingCanary && row.source === USAGE_SOURCE_ROUTING_CANARY) continue;
-    const latency = Number(row.latencyMs);
-    if (!Number.isFinite(latency) || latency <= 0) continue;
-    const at = Date.parse(row.timestamp);
-    if (!Number.isFinite(at) || at > now || now - at > SPEED_LONG_WINDOW_MS) continue;
-    const short = now - at <= SPEED_SHORT_WINDOW_MS;
-    const key = `${row.provider}/${row.model}`;
-    let cell = cells.get(key);
-    if (!cell) {
-      cell = { class_24h: [], class_7d: [], tier_24h: [], tier_7d: [], any_24h: [], any_7d: [] };
-      cells.set(key, cell);
-    }
-    if (!requestClass) {
-      if (short) cell.any_24h.push(latency);
-      cell.any_7d.push(latency);
-      continue;
-    }
-    const rowClass = typeof row.requestClass === "string" ? row.requestClass : null;
-    if (!rowClass) continue;
-    if (rowClass === requestClass) {
-      if (short) cell.class_24h.push(latency);
-      cell.class_7d.push(latency);
-    }
+  const cells = collect(rows, options, (row, short) => {
+    if (!requestClass) return short ? ["any_24h", "any_7d"] : ["any_7d"];
+    const rowClass =
+      typeof row.requestClass === "string" && row.requestClass ? row.requestClass : null;
+    if (!rowClass) return [];
+    const scopes: SpeedScope[] = [];
+    if (rowClass === requestClass)
+      scopes.push(...(short ? (["class_24h", "class_7d"] as const) : (["class_7d"] as const)));
     if (tier && requestClassTier(rowClass) === tier) {
-      if (short) cell.tier_24h.push(latency);
-      cell.tier_7d.push(latency);
+      scopes.push(...(short ? (["tier_24h", "tier_7d"] as const) : (["tier_7d"] as const)));
     }
-  }
+    return scopes;
+  });
   const order: SpeedScope[] = requestClass
     ? ["class_24h", "class_7d", "tier_24h", "tier_7d"]
     : ["any_24h", "any_7d"];
   const result = new Map<string, SpeedEvidence>();
-  for (const [key, cell] of cells) {
+  for (const [key, byScope] of cells) {
     for (const scope of order) {
-      const values = cell[scope];
-      if (values.length >= minSamples) {
-        result.set(key, { p50Ms: Math.round(median(values)), samples: values.length, scope });
+      const cell = byScope[scope];
+      if (cell && cell.n >= minSamples) {
+        result.set(key, evidenceOf(cell, scope));
         break;
       }
     }
+  }
+  return result;
+}
+
+/**
+ * Any-class expected time to a successful answer (7 d, raw latency), per model with at least
+ * SPEED_PRIOR_MIN_SAMPLES outcomes. Never ranks anything: it only keeps a model that is already
+ * known to be slow out of exploration.
+ */
+export function computeSpeedPriors(
+  rows: Iterable<SpeedEvidenceRow>,
+  options: { now?: number; excludeRoutingCanary?: boolean } = {}
+): Map<string, number> {
+  const cells = collect(rows, options, () => ["any_7d"]);
+  const result = new Map<string, number>();
+  for (const [key, byScope] of cells) {
+    const cell = byScope.any_7d;
+    if (!cell || cell.n < SPEED_PRIOR_MIN_SAMPLES) continue;
+    result.set(key, evidenceOf(cell, "any_7d").expectedMs);
   }
   return result;
 }
@@ -167,20 +275,41 @@ export function normalizeQuality(score: number, poolBest: number, span = QUALITY
 }
 
 /**
- * Log-scale speed normalisation inside the pool: fastest measured p50 1, slowest 0. Unknown speed
- * (null) gets the median of the measured values; with fewer than two distinct measured values
- * every candidate gets 0.5 (nothing to compare).
+ * Fixed-anchor log speed: expected ms at or below `fastMs` is 1, at or above `slowMs` is 0, log
+ * linear between. Pool-independent, so a dominated candidate never changes the others' values.
+ * Unknown, non-finite or non-positive input is the neutral 0.5.
  */
-export function normalizeSpeeds(p50s: Array<number | null>): number[] {
-  const known = p50s.filter((v): v is number => typeof v === "number" && v > 0);
-  if (known.length === 0) return p50s.map(() => 0.5);
-  const logs = known.map((v) => Math.log(v));
-  const lo = Math.min(...logs);
-  const hi = Math.max(...logs);
-  if (hi - lo < 1e-9) return p50s.map(() => 0.5);
-  const norm = (v: number) => (hi - Math.log(v)) / (hi - lo);
-  const neutral = median(known.map(norm));
-  return p50s.map((v) => (typeof v === "number" && v > 0 ? norm(v) : neutral));
+export function anchoredSpeed(
+  expectedMs: number | null | undefined,
+  fastMs = DEFAULT_SPEED_FAST_MS,
+  slowMs = DEFAULT_SPEED_SLOW_MS
+): number {
+  if (typeof expectedMs !== "number" || Number.isNaN(expectedMs) || expectedMs <= 0) return 0.5;
+  if (!(slowMs > fastMs) || fastMs <= 0) return 0.5;
+  if (expectedMs === Number.POSITIVE_INFINITY) return 0;
+  const raw = (Math.log(slowMs) - Math.log(expectedMs)) / (Math.log(slowMs) - Math.log(fastMs));
+  return Math.max(0, Math.min(1, raw));
+}
+
+/** The expected time that maps to the neutral 0.5 (geometric midpoint of the anchors). */
+export function neutralSpeedMs(fastMs = DEFAULT_SPEED_FAST_MS, slowMs = DEFAULT_SPEED_SLOW_MS) {
+  return Math.sqrt(fastMs * slowMs);
+}
+
+/** Shrink a measured speed toward neutral by its sample count: n / (n + k). */
+export function shrinkSpeed(anchored: number, samples: number, k = SPEED_MIN_SAMPLES): number {
+  if (!Number.isFinite(anchored) || !(samples > 0)) return 0.5;
+  const w = samples / (samples + Math.max(1, k));
+  return 0.5 + w * (anchored - 0.5);
+}
+
+/** Speed values for a list of expected times (no shrink): the fixed-anchor scale, element-wise. */
+export function normalizeSpeeds(
+  expectedMs: Array<number | null>,
+  fastMs = DEFAULT_SPEED_FAST_MS,
+  slowMs = DEFAULT_SPEED_SLOW_MS
+): number[] {
+  return expectedMs.map((value) => anchoredSpeed(value, fastMs, slowMs));
 }
 
 export function tieredScore(tier: TaskTier, qualityNorm: number, speedNorm: number): number {
@@ -211,6 +340,11 @@ export interface TieredSettings {
   enabled: boolean;
   simpleQualityFloor: number;
   explorationShare: number;
+  /** Real outcomes needed before a speed counts as measured (also the shrink constant). */
+  speedMinSamples?: number;
+  /** Fixed speed anchors (expected ms to a successful answer). */
+  speedFastMs?: number;
+  speedSlowMs?: number;
 }
 
 function parseFraction(raw: unknown, fallback: number, max: number): number {
@@ -224,6 +358,15 @@ function parseFraction(raw: unknown, fallback: number, max: number): number {
 export const FLAG_TIERED_WEIGHTS = "ROUTING_TIERED_WEIGHTS";
 export const SETTING_TIERED_SIMPLE_FLOOR = "ROUTING_TIERED_SIMPLE_FLOOR";
 export const SETTING_TIERED_EXPLORATION = "ROUTING_TIERED_EXPLORATION";
+export const SETTING_TIERED_SPEED_MIN_SAMPLES = "ROUTING_TIERED_SPEED_MIN_SAMPLES";
+export const SETTING_TIERED_SPEED_FAST_MS = "ROUTING_TIERED_SPEED_FAST_MS";
+export const SETTING_TIERED_SPEED_SLOW_MS = "ROUTING_TIERED_SPEED_SLOW_MS";
+
+function parsePositive(raw: unknown, fallback: number, max: number): number {
+  const value = Number(String(raw ?? "").trim());
+  if (!String(raw ?? "").trim() || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(value, max);
+}
 
 export function tieredSettings(env: NodeJS.ProcessEnv = process.env): TieredSettings {
   const raw = String(env[FLAG_TIERED_WEIGHTS] ?? "")
@@ -241,7 +384,29 @@ export function tieredSettings(env: NodeJS.ProcessEnv = process.env): TieredSett
       DEFAULT_EXPLORATION_SHARE,
       MAX_EXPLORATION_SHARE
     ),
+    ...speedSettings(env),
   };
+}
+
+function speedSettings(env: NodeJS.ProcessEnv) {
+  const speedMinSamples = Math.round(
+    parsePositive(env[SETTING_TIERED_SPEED_MIN_SAMPLES], SPEED_MIN_SAMPLES, 1000)
+  );
+  let speedFastMs = parsePositive(
+    env[SETTING_TIERED_SPEED_FAST_MS],
+    DEFAULT_SPEED_FAST_MS,
+    600_000
+  );
+  let speedSlowMs = parsePositive(
+    env[SETTING_TIERED_SPEED_SLOW_MS],
+    DEFAULT_SPEED_SLOW_MS,
+    3_600_000
+  );
+  if (!(speedSlowMs > speedFastMs)) {
+    speedFastMs = DEFAULT_SPEED_FAST_MS;
+    speedSlowMs = DEFAULT_SPEED_SLOW_MS;
+  }
+  return { speedMinSamples, speedFastMs, speedSlowMs };
 }
 
 /** What the decision record and the response headers carry for one ranked candidate. */
@@ -250,10 +415,18 @@ export interface TieredFactors {
   weights: { quality: number; speed: number };
   qualityNorm: number;
   speedNorm: number;
-  /** p50 of measured successful latency, or null when the model has no speed evidence. */
+  /**
+   * Expected time to a successful answer of this class (p50 / success rate), or null when the
+   * model has no speed evidence for it. This is the X-OmniRoute-Expected-Ms value.
+   */
   expectedMs: number | null;
+  /** Size-normalised expected time the speed value was computed from (null when unknown). */
+  normalizedMs?: number | null;
+  successRate?: number | null;
   speedSamples: number;
   speedScope: SpeedScope | null;
+  /** Any-class expected time (exploration prior only), when known. */
+  priorMs?: number | null;
   /** Simple tier only. */
   qualityFloor?: number;
   belowFloor?: boolean;
@@ -263,7 +436,7 @@ export interface TieredFactors {
   exploration?: {
     share: number;
     bucket: number;
-    key: "request" | "conversation";
+    key: "conversation";
     unmeasuredEligible: number;
     displaced: string;
   };

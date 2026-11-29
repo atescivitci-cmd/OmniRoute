@@ -55,10 +55,15 @@ import { ageHours as qualityAgeHours, QUALITY_STALE_AFTER_HOURS } from "./qualit
 import type { ProviderCandidate } from "./scoring.ts";
 import { quotaRankingFactor } from "./scoring.ts";
 import {
+  anchoredSpeed,
+  DEFAULT_SPEED_FAST_MS,
+  DEFAULT_SPEED_SLOW_MS,
   explorationBucket,
   explorationPick,
+  neutralSpeedMs,
   normalizeQuality,
-  normalizeSpeeds,
+  shrinkSpeed,
+  SPEED_MIN_SAMPLES,
   taskTierForLevel,
   tieredScore,
   tieredSettings,
@@ -107,6 +112,8 @@ export interface FitFirstCandidate extends ProviderCandidate {
    * or unreliable for this class. Ordered after every candidate without one; never excluded.
    */
   failureAvoidance?: FailureAvoidance | null;
+  /** ROUTING_TIERED_WEIGHTS only, set by assembly: any-class expected time (exploration prior). */
+  speedPriorMs?: number | null;
   /**
    * ROUTING_TIERED_WEIGHTS only, set by assembly: measured speed of this model for the request's
    * class (tieredSelection.computeSpeedEvidence), or null when it has too few samples.
@@ -1031,9 +1038,12 @@ function durableEvidenceFactors(note: DurableEvidenceNote): Partial<FitFirstFact
 
 /**
  * ROUTING_TIERED_WEIGHTS, simple tier only, after the band (tieredSelection.ts):
- *  1. exploration: when the request's stable key falls inside `share`, an eligible candidate of the
+ *  1. exploration: when the CONVERSATION's key falls inside `share`, an eligible candidate of the
  *     head group (top local tier, not failure-demoted, clears the quality floor, proven quality)
- *     that has NO speed evidence goes first, so it earns measurements;
+ *     that has NO speed evidence for this class, and is not already known to be slow in another
+ *     class (any-class expected time above the neutral point), goes first. Skipped while the
+ *     conversation's prior model is still an eligible head-group candidate (no mid-conversation
+ *     hop);
  *  2. escalation: everything after the first candidate is ordered by the MEDIUM-weight score
  *     (floor first), so a failed or empty simple pick is retried on a quality-leaning model.
  * Local-last tiers and failure demotion keep their order in both steps.
@@ -1043,7 +1053,8 @@ function applySimpleTierExplorationAndEscalation(
   options: {
     share: number;
     key: string;
-    keyKind: "request" | "conversation";
+    priorModel: string | null;
+    explorePriorMaxMs: number;
     localTier: (provider: string) => number;
     belowFloor: (entry: RankedFitFirstCandidate) => number;
     unproven: (entry: RankedFitFirstCandidate) => number;
@@ -1051,15 +1062,28 @@ function applySimpleTierExplorationAndEscalation(
 ): void {
   const { localTier, belowFloor, unproven } = options;
   const topTier = localTier(ranked[0].candidate.provider);
-  if (options.share > 0) {
+  const headEligible = (entry: RankedFitFirstCandidate) =>
+    localTier(entry.candidate.provider) === topTier &&
+    failureAvoidanceTier(entry.candidate) === 0 &&
+    !belowFloor(entry) &&
+    !unproven(entry);
+  const prior = options.priorModel?.toLowerCase() ?? null;
+  const priorStillEligible =
+    !!prior &&
+    ranked.some(
+      (entry) =>
+        headEligible(entry) && candidateModelString(entry.candidate).toLowerCase() === prior
+    );
+  if (options.share > 0 && !priorStillEligible) {
     const bucket = explorationBucket(options.key);
     const pool = ranked.filter(
       (entry) =>
-        localTier(entry.candidate.provider) === topTier &&
-        failureAvoidanceTier(entry.candidate) === 0 &&
-        !belowFloor(entry) &&
-        !unproven(entry) &&
-        entry.factors.tiered?.expectedMs === null
+        headEligible(entry) &&
+        entry.factors.tiered?.speedScope === null &&
+        !(
+          typeof entry.factors.tiered?.priorMs === "number" &&
+          entry.factors.tiered.priorMs > options.explorePriorMaxMs
+        )
     );
     if (bucket < options.share && pool.length > 0) {
       const chosen = pool[explorationPick(options.key, pool.length)];
@@ -1069,7 +1093,7 @@ function applySimpleTierExplorationAndEscalation(
       chosen.factors.tiered!.exploration = {
         share: options.share,
         bucket: Math.round(bucket * 10_000) / 10_000,
-        key: options.keyKind,
+        key: "conversation",
         unmeasuredEligible: pool.length,
         displaced:
           chosen === displaced
@@ -1113,11 +1137,6 @@ export function rankFitFirstFreeCandidates(args: {
   priorModel?: string | null;
   /** ROUTING_TIERED_WEIGHTS settings; read from the process environment when absent. */
   tiered?: TieredSettings;
-  /**
-   * Stable key of THIS request (the routing request id) for the simple-tier exploration draw.
-   * Absent: the conversation key is used, so one conversation always draws the same way.
-   */
-  explorationKey?: string | null;
 }): FitFirstDecision {
   const task = classifyTask(args.body);
   const { profile: _taskProfileProposal, ...taskIntent } = inferFitFirstIntent(args.body);
@@ -1353,23 +1372,31 @@ export function rankFitFirstFreeCandidates(args: {
         .filter((quality) => !quality.source.startsWith("neutral"))
         .map((quality) => quality.score)
     );
-    const speedNorms = normalizeSpeeds(
-      eligible.map((candidate) => candidate.speedEvidence?.p50Ms ?? null)
-    );
-    eligible.forEach((candidate, index) => {
+    const fastMs = tieredConfig.speedFastMs ?? DEFAULT_SPEED_FAST_MS;
+    const slowMs = tieredConfig.speedSlowMs ?? DEFAULT_SPEED_SLOW_MS;
+    const minSamples = tieredConfig.speedMinSamples ?? SPEED_MIN_SAMPLES;
+    eligible.forEach((candidate) => {
       const quality = qualityByCandidate.get(candidate)!;
       const qualityNorm = normalizeQuality(quality.score, measuredBest);
-      const speedNorm = speedNorms[index];
       const speed = candidate.speedEvidence ?? null;
+      // Fixed anchors (pool-independent), shrunk toward neutral by the sample count.
+      const speedNorm = speed
+        ? shrinkSpeed(anchoredSpeed(speed.normalizedMs, fastMs, slowMs), speed.samples, minSamples)
+        : 0.5;
       const round = (value: number) => Math.round(value * 1000) / 1000;
+      const finiteOrNull = (value: number | undefined) =>
+        typeof value === "number" && Number.isFinite(value) ? value : null;
       const factors: TieredFactors = {
         tier,
         weights: TIER_WEIGHTS[tier],
         qualityNorm: round(qualityNorm),
         speedNorm: round(speedNorm),
-        expectedMs: speed ? speed.p50Ms : null,
+        expectedMs: speed ? finiteOrNull(speed.expectedMs) : null,
+        normalizedMs: speed ? finiteOrNull(speed.normalizedMs) : null,
+        successRate: speed ? speed.successRate : null,
         speedSamples: speed ? speed.samples : 0,
         speedScope: speed ? speed.scope : null,
+        priorMs: finiteOrNull(candidate.speedPriorMs ?? undefined),
         ...(tier === "simple" && {
           qualityFloor: tieredConfig.simpleQualityFloor,
           // No quality data never clears the floor: unknown is not proven good enough.
@@ -1588,8 +1615,13 @@ export function rankFitFirstFreeCandidates(args: {
   if (tiered && tier === "simple" && ranked.length > 1) {
     applySimpleTierExplorationAndEscalation(ranked, {
       share: tieredConfig.explorationShare,
-      key: args.explorationKey || fingerprint,
-      keyKind: args.explorationKey ? "request" : "conversation",
+      // The conversation, never the request: one conversation draws the same way every turn.
+      key: fingerprint,
+      priorModel: args.priorModel ?? null,
+      explorePriorMaxMs: neutralSpeedMs(
+        tieredConfig.speedFastMs ?? DEFAULT_SPEED_FAST_MS,
+        tieredConfig.speedSlowMs ?? DEFAULT_SPEED_SLOW_MS
+      ),
       localTier: (provider) => localFallbackTier(provider, args.localFallbackPolicy),
       belowFloor,
       unproven,

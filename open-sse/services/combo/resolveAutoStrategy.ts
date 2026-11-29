@@ -617,9 +617,6 @@ export async function resolveAutoStrategyOrder(
         localFallbackPolicy: strictCentralPolicy.localFallbackPolicy,
         conversationKey: getConversationTieKey(body, { sessionId: relayOptions?.sessionId }),
         priorModel: deps.priorModel ?? null,
-        // ROUTING_TIERED_WEIGHTS: the simple-tier exploration draw is keyed on this request.
-        explorationKey:
-          typeof relayOptions?.routingRequestId === "string" ? relayOptions.routingRequestId : null,
       });
       // ROUTING_QUALITY_FIRST: the Pressed responsiveness and deadline-aware reorderings rank on
       // 7-day call history, so neither runs when the request was ranked on quality; the order stays

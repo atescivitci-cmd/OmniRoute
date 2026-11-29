@@ -250,6 +250,7 @@ import {
 } from "./combo/tieredRoutingHeaders.ts";
 import {
   computeSpeedEvidence,
+  computeSpeedPriors,
   SPEED_LONG_WINDOW_MS,
   tieredSettings,
   type SpeedEvidence,
@@ -522,6 +523,7 @@ export async function buildAutoCandidates(
   // themselves, and rows come newest first, so their 24 h / 30 min rows are the same rows.
   const tieredActive = fairSettings.qualityFirst && tieredSettings().enabled;
   let speedEvidence: Map<string, SpeedEvidence> | null = null;
+  let speedPriors: Map<string, number> | null = null;
   try {
     const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
     const evidenceRows = await getModelEvidenceRows(
@@ -541,7 +543,9 @@ export async function buildAutoCandidates(
       speedEvidence = computeSpeedEvidence(evidenceRows, {
         requestClass: evidenceOptions.requestClass ?? null,
         excludeRoutingCanary: canaryNotEvidence,
+        minSamples: tieredSettings().speedMinSamples,
       });
+      speedPriors = computeSpeedPriors(evidenceRows, { excludeRoutingCanary: canaryNotEvidence });
     }
     if (fairSettings.qualityFirst) {
       recentRealFailures = countRecentRealFailures(evidenceRows, {
@@ -812,6 +816,7 @@ export async function buildAutoCandidates(
         ...(durableEvidence && { durableEvidence }),
         failureAvoidance: failureAvoidance.get(historicalKey) ?? null,
         ...(speedEvidence && { speedEvidence: speedEvidence.get(historicalKey) ?? null }),
+        ...(speedPriors && { speedPriorMs: speedPriors.get(historicalKey) ?? null }),
         ...(recentRealFailures && {
           brokenNow: brokenNowFor({
             recentRealFailures: recentRealFailures.get(historicalKey) ?? 0,

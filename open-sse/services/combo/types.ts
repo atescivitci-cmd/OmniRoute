@@ -165,6 +165,8 @@ export type AutoProviderCandidate = ProviderCandidate & {
   failureAvoidance?: import("../autoCombo/failureEvidence.ts").FailureAvoidance | null;
   /** ROUTING_TIERED_WEIGHTS only: measured speed for the request's class, or null (too few rows). */
   speedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
+  /** ROUTING_TIERED_WEIGHTS only: any-class expected time, the exploration prior. */
+  speedPriorMs?: number | null;
   successfulLatencySampleCount?: number;
   stepId: string;
   executionKey: string;

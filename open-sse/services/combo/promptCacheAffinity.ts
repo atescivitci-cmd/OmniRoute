@@ -285,12 +285,19 @@ export function applyPromptCacheAffinity(
     };
   }
 
-  const ranked = targets.map((target, index) => ({
-    target,
-    index,
-    identity: promptCacheTargetIdentity(target),
-    score: rendezvousScore(resolution.key, promptCacheTargetIdentity(target)),
-  }));
+  // A prompt cache lives in an ACCOUNT. Only account-bound targets take part in the rendezvous
+  // order; a target with no account keeps its slot, so a ranked fallback order of unbound targets
+  // (different models) is never reshuffled by a hash that pins no cache (2026-11-29).
+  const bound = (target: ResolvedComboTarget) =>
+    typeof target.connectionId === "string" && target.connectionId.trim().length > 0;
+  const ranked = targets
+    .map((target, index) => ({
+      target,
+      index,
+      identity: promptCacheTargetIdentity(target),
+      score: rendezvousScore(resolution.key, promptCacheTargetIdentity(target)),
+    }))
+    .filter((entry) => bound(entry.target));
 
   ranked.sort((a, b) => {
     if (a.score > b.score) return -1;
@@ -298,9 +305,12 @@ export function applyPromptCacheAffinity(
     const identityOrder = a.identity.localeCompare(b.identity);
     return identityOrder !== 0 ? identityOrder : a.index - b.index;
   });
+  const boundOrder = ranked.map((entry) => entry.target);
+  let next = 0;
+  const ordered = targets.map((target) => (bound(target) ? boundOrder[next++] : target));
 
   return {
-    targets: ranked.map((entry) => entry.target),
+    targets: ordered,
     applied: true,
     source: resolution.source,
     fingerprint: resolution.fingerprint,
