@@ -18,7 +18,9 @@ const CREDIT_EXHAUSTION_PATTERNS: readonly RegExp[] = [
   /\byou(?:'|’)ve reached your additional usage limit for your plan\b/i,
   /\bcredit[ _]balance[ _](?:is[ _])?too[ _]low\b/i,
   /\binsufficient[ _]quota\b/i,
-  /\bexceeded[ ]your[ ]current(?:[ ]usage)?[ ]quota\b/i,
+  // "current" (OpenAI insufficient_quota text) and "monthly" (GitHub Copilot plan exhausted,
+  // HTTP 402, live 2026-11-29: the guard stopped tool requests instead of advancing).
+  /\bexceeded[ ]your[ ](?:current|monthly)(?:[ ]usage)?[ ]quota\b/i,
   /\binsufficient[ _](?:account[ _])?balance\b/i,
   /\bbilling[ _]hard[ _]limit[ _](?:has[ _]been[ _])?reached\b/i,
   /\binsufficient[ _]credits?\b/i,
