@@ -163,6 +163,8 @@ export type AutoProviderCandidate = ProviderCandidate & {
   brokenNow?: import("../autoCombo/qualityFirst.ts").BrokenNow | null;
   /** Recent stall / empty answer, or unreliable for this request class: ranked after healthy ones. */
   failureAvoidance?: import("../autoCombo/failureEvidence.ts").FailureAvoidance | null;
+  /** ROUTING_TIERED_WEIGHTS only: measured speed for the request's class, or null (too few rows). */
+  speedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
   successfulLatencySampleCount?: number;
   stepId: string;
   executionKey: string;

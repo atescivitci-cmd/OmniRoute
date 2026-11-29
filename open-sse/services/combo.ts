@@ -244,6 +244,17 @@ import {
 import type { DurableEvidenceNote } from "./combo/types.ts";
 import { brokenNowFor, countRecentRealFailures } from "./autoCombo/qualityFirst.ts";
 import {
+  TIERED_ROUTING_SINK_KEY,
+  withTieredRoutingHeaders,
+  type TieredRoutingSink,
+} from "./combo/tieredRoutingHeaders.ts";
+import {
+  computeSpeedEvidence,
+  SPEED_LONG_WINDOW_MS,
+  tieredSettings,
+  type SpeedEvidence,
+} from "./autoCombo/tieredSelection.ts";
+import {
   CLASS_EVIDENCE_WINDOW_MS,
   computeFailureAvoidance,
   type FailureAvoidance,
@@ -506,13 +517,32 @@ export async function buildAutoCandidates(
   // A read failure fails open (nothing excluded or demoted for history), but loudly.
   let recentRealFailures: Map<string, number> | null = null;
   let failureAvoidance: Map<string, FailureAvoidance> = new Map();
+  // ROUTING_TIERED_WEIGHTS (on top of quality-first only): the same read covers 7 days so the
+  // speed evidence can fall back from 24 h to 7 d. The two readers below window by timestamp
+  // themselves, and rows come newest first, so their 24 h / 30 min rows are the same rows.
+  const tieredActive = fairSettings.qualityFirst && tieredSettings().enabled;
+  let speedEvidence: Map<string, SpeedEvidence> | null = null;
   try {
     const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
-    const evidenceRows = await getModelEvidenceRows({
-      windowHours: CLASS_EVIDENCE_WINDOW_MS / 3_600_000,
-      maxRows: 20000,
-      emptyAnswerAsFailure: true,
-    });
+    const evidenceRows = await getModelEvidenceRows(
+      tieredActive
+        ? {
+            windowHours: SPEED_LONG_WINDOW_MS / 3_600_000,
+            maxRows: 50000,
+            emptyAnswerAsFailure: true,
+          }
+        : {
+            windowHours: CLASS_EVIDENCE_WINDOW_MS / 3_600_000,
+            maxRows: 20000,
+            emptyAnswerAsFailure: true,
+          }
+    );
+    if (tieredActive) {
+      speedEvidence = computeSpeedEvidence(evidenceRows, {
+        requestClass: evidenceOptions.requestClass ?? null,
+        excludeRoutingCanary: canaryNotEvidence,
+      });
+    }
     if (fairSettings.qualityFirst) {
       recentRealFailures = countRecentRealFailures(evidenceRows, {
         excludeRoutingCanary: canaryNotEvidence,
@@ -781,6 +811,7 @@ export async function buildAutoCandidates(
         ...(classEvidenceStatus && { classEvidenceStatus }),
         ...(durableEvidence && { durableEvidence }),
         failureAvoidance: failureAvoidance.get(historicalKey) ?? null,
+        ...(speedEvidence && { speedEvidence: speedEvidence.get(historicalKey) ?? null }),
         ...(recentRealFailures && {
           brokenNow: brokenNowFor({
             recentRealFailures: recentRealFailures.get(historicalKey) ?? 0,
@@ -882,6 +913,10 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
       );
     }
   }
+  // ROUTING_TIERED_WEIGHTS: one sink per outermost combo call (a nested combo reuses it).
+  const existingSink = options.relayOptions?.[TIERED_ROUTING_SINK_KEY] as
+    TieredRoutingSink | undefined;
+  const tieredSink: TieredRoutingSink = existingSink ?? {};
   options = {
     ...options,
     correlationId: requestId,
@@ -891,13 +926,17 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
     handleSingleModel: guard.wrap(options.handleSingleModel),
     routingAttemptGuard: guard,
     isReplayTerminal: isRoutingTerminal,
-    relayOptions: { ...options.relayOptions, routingRequestId: requestId },
+    relayOptions: {
+      ...options.relayOptions,
+      routingRequestId: requestId,
+      [TIERED_ROUTING_SINK_KEY]: tieredSink,
+    },
   };
   // All admitted providers, including local Ollama, use the same ordered pool.
   // A historical route name/config cannot inject a separately pinned target.
   // Retain whole-operation cancellation/deadline coverage during preparation,
   // before the normal per-target headers/body runner can begin.
-  return buildTargetTimeoutRunner({
+  const response = await buildTargetTimeoutRunner({
     comboTargetTimeoutMs: 0,
     deadlineMs: guard.deadline(),
     signal: AbortSignal.any([options.signal, guard.signal()].filter(Boolean) as AbortSignal[]),
@@ -905,6 +944,8 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
     handleSingleModel: (_body, _model, target) =>
       handleComboChatRemote({ ...options, signal: target?.modelAbortSignal }),
   })(options.body, options.combo.name);
+  // Only the call that created the sink stamps it, so a nested combo is stamped once.
+  return existingSink ? response : withTieredRoutingHeaders(response, tieredSink.hint);
 }
 
 async function handleComboChatRemote({
@@ -1086,6 +1127,12 @@ async function handleComboChatRemote({
   });
   if ("earlyResponse" in targetResolution) return targetResolution.earlyResponse;
   const { stickyWeightedLimit, getWeightedStepKeyForTarget, preScreenMap } = targetResolution;
+  // ROUTING_TIERED_WEIGHTS: hand the tier and measured speeds to the outer combo call, which
+  // stamps them on whatever response it returns (headers only).
+  const tieredSink = relayOptions?.[TIERED_ROUTING_SINK_KEY] as TieredRoutingSink | undefined;
+  if (targetResolution.tieredRouting && tieredSink && typeof tieredSink === "object") {
+    tieredSink.hint = targetResolution.tieredRouting;
+  }
   const _sticky = targetResolution.sticky;
   let orderedTargets = targetResolution.orderedTargets;
 
