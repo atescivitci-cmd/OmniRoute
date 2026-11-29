@@ -5347,18 +5347,20 @@ async function handleChatCoreRequest({
         const malformed = describeMalformedNonStream(translatedResponse, malformedTranslatedReason);
         const malformedMessage = `[${provider}/${model}] ${malformed.message}`;
         // R4 P5 diagnostic, content-free: the TYPE names the reply carried (never text), to tell
-        // a reasoning-only reply from a translator that dropped an item type.
-        log?.warn?.(
-          "EMPTY_OUTPUT",
-          JSON.stringify({
-            provider,
-            model,
-            reason: malformedTranslatedReason,
-            code: malformed.code,
-            translatedItemTypes: describeOutputItemTypes(translatedResponse),
-            upstreamItemTypes: describeOutputItemTypes(responseBody),
-          })
-        );
+        // a reasoning-only reply from a translator that dropped an item type. Only with the flag
+        // on, so the flag-off output stays exactly as before.
+        if (isEmptyOutputFailoverEnabled())
+          log?.warn?.(
+            "EMPTY_OUTPUT",
+            JSON.stringify({
+              provider,
+              model,
+              reason: malformedTranslatedReason,
+              code: malformed.code,
+              translatedItemTypes: describeOutputItemTypes(translatedResponse),
+              upstreamItemTypes: describeOutputItemTypes(responseBody),
+            })
+          );
         const malformedClientBody = buildErrorBody(HTTP_STATUS.BAD_GATEWAY, malformedMessage);
         malformedClientBody.error.code = malformed.code;
         malformedClientBody.error.type = malformed.type;

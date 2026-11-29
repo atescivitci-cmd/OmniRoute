@@ -19,14 +19,15 @@
  *   4. A history bound to the failed provider (signed thinking / encrypted reasoning) moves on only
  *      when the combo sanitizes the body first (the existing sanitized-switch path).
  *
- * Bounds: at most MAX_EMPTY_OUTPUT_FAILOVERS_PER_REQUEST per request (shared by every forked guard),
- * and the failed model is rejected on every connection for the rest of the request. A pinned
+ * Bounds: at most MAX_EMPTY_OUTPUT_FAILOVERS_PER_REQUEST per request (the budget is shared by every
+ * forked guard), and the failed model is rejected on every connection by the guard that allowed
+ * the failover (a forked stage guard keeps its own rejection set, as for the stall failover). A pinned
  * attempt that fails over hands the turn to the strategy, so the session pin moves to the model
  * that answers. Cost: the empty attempt is billed when the provider reported usage (chatCore
  * records it), and the failover attempt is billed as usual.
  *
- * Flag off (the default): chatCore does not set the mark and the guard does not consult it, so the
- * outcome is exactly the previous one.
+ * Flag off (the default): chatCore neither sets the mark nor logs the item-type diagnostic, and the
+ * guard does not consult the mark, so the outcome is exactly the previous one.
  */
 export const ROUTING_EMPTY_OUTPUT_FAILOVER_ENV = "ROUTING_EMPTY_OUTPUT_FAILOVER";
 export const MAX_EMPTY_OUTPUT_FAILOVERS_PER_REQUEST = 1;
