@@ -1,6 +1,7 @@
 /**
- * The request class reaches buildAutoCandidates through the real caller (resolveAutoStrategyOrder)
- * only while ROUTING_DURABLE_EVIDENCE is on; with it off the call is exactly the old six arguments.
+ * The request class reaches buildAutoCandidates through the real caller (resolveAutoStrategyOrder).
+ * Until 2026-11-29 only while ROUTING_DURABLE_EVIDENCE was on; it is now always passed because the
+ * failure demotion (autoCombo/failureEvidence.ts) is per request class on every route.
  */
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -73,9 +74,12 @@ test("flag on: the request class derived from the body is passed as the 7th argu
   assert.deepEqual(chat[6], { requestClass: "c0n" });
 });
 
-test("flag off or unset: no class is derived or passed", async () => {
+// Since 2026-11-29 the class is passed whatever the flag: the failure demotion
+// (autoCombo/failureEvidence.ts) reads it on every route. The durable evidence itself stays gated
+// on ROUTING_DURABLE_EVIDENCE inside buildAutoCandidates (durable-evidence-replay tests).
+test("flag off or unset: the request class is still passed (failure demotion reads it)", async () => {
   for (const flag of [undefined, "0"]) {
     const args = await capturedArgs(flag, TOOL_BODY);
-    assert.equal(args[6], undefined);
+    assert.deepEqual(args[6], { requestClass: "t0s" });
   }
 });

@@ -45,6 +45,11 @@ import {
 } from "./lightEvidenceProfile.ts";
 import { getTaskFitnessWithSource, getTaskQualityWithSource } from "./taskFitness.ts";
 import type { BrokenNow } from "./qualityFirst.ts";
+import {
+  demoteAvoidedCandidates,
+  failureAvoidanceTier,
+  type FailureAvoidance,
+} from "./failureEvidence.ts";
 import { getCatalogToolCallVerdict } from "../../../src/lib/db/catalogToolEvidence.ts";
 import { ageHours as qualityAgeHours, QUALITY_STALE_AFTER_HOURS } from "./qualityAge.ts";
 import type { ProviderCandidate } from "./scoring.ts";
@@ -84,6 +89,11 @@ export interface FitFirstCandidate extends ProviderCandidate {
   successfulLatencySampleCount?: number;
   /** ROUTING_QUALITY_FIRST only, set by assembly: broken right now (excluded), or null. */
   brokenNow?: BrokenNow | null;
+  /**
+   * Set by assembly (failureEvidence.ts): a recent stall or empty answer for this request class,
+   * or unreliable for this class. Ordered after every candidate without one; never excluded.
+   */
+  failureAvoidance?: FailureAvoidance | null;
 }
 
 export type QualityEvidenceKind =
@@ -197,6 +207,8 @@ export interface FitFirstFactors {
   qualityBandKeptPrior?: boolean;
   /** Quality-first could not rank this request on quality and used the blended ranking. */
   qualityFallback?: "no_measured_candidates";
+  /** Demoted for failures (failureEvidence.ts): ordered after every candidate without this. */
+  failureAvoidance?: FailureAvoidance;
 }
 
 export interface RankedFitFirstCandidate {
@@ -1349,6 +1361,7 @@ export function rankFitFirstFreeCandidates(args: {
             tieBreak: "spread_conversation_hash" as const,
           }),
           ...(qualityFallback && { qualityFallback }),
+          ...(candidate.failureAvoidance && { failureAvoidance: candidate.failureAvoidance }),
         },
         tieBreaker: neutralTieBreaker(
           fingerprint,
@@ -1363,11 +1376,15 @@ export function rankFitFirstFreeCandidates(args: {
           // conversation hash. Nothing measured from usage breaks a quality tie.
           localFallbackTier(a.candidate.provider, args.localFallbackPolicy) -
             localFallbackTier(b.candidate.provider, args.localFallbackPolicy) ||
+          // Failure demotion: a recent stall/empty answer or class unreliability goes after
+          // every healthy candidate of the tier, whatever its quality.
+          failureAvoidanceTier(a.candidate) - failureAvoidanceTier(b.candidate) ||
           b.factors.score - a.factors.score ||
           unproven(a) - unproven(b) ||
           a.tieBreaker.localeCompare(b.tieBreaker)
         : localFallbackTier(a.candidate.provider, args.localFallbackPolicy) -
             localFallbackTier(b.candidate.provider, args.localFallbackPolicy) ||
+          failureAvoidanceTier(a.candidate) - failureAvoidanceTier(b.candidate) ||
           b.factors.score - a.factors.score ||
           b.factors.taskFitness - a.factors.taskFitness ||
           b.factors.complexityFit - a.factors.complexityFit ||
@@ -1389,7 +1406,8 @@ export function rankFitFirstFreeCandidates(args: {
       (entry) =>
         localFallbackTier(entry.candidate.provider, args.localFallbackPolicy) === topTier &&
         entry.factors.score >= floor &&
-        !unproven(entry)
+        !unproven(entry) &&
+        failureAvoidanceTier(entry.candidate) === 0
     );
     const memberSet = new Set(members);
     members.sort((a, b) => a.tieBreaker.localeCompare(b.tieBreaker));
@@ -1424,6 +1442,10 @@ export function rankFitFirstFreeCandidates(args: {
   if (classActive && ranked.length > 1 && oneTier) {
     if (fair.tieBand > 0) applyBand(ranked, fair.tieBand);
   }
+  // No band or tie reordering may lift a demoted candidate back above a healthy one.
+  demoteAvoidedCandidates(ranked, (provider) =>
+    localFallbackTier(provider, args.localFallbackPolicy)
+  );
 
   return {
     taskIntent,

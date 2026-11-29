@@ -117,6 +117,28 @@ export function createLatencyBucket(provider: string, model: string): LatencyBuc
  */
 export const CLIENT_ABANDON_MAX_MS = 10_000;
 
+/** Error code the ranking evidence gives a 200 row that delivered no answer (isEmptyAnswerRow). */
+export const EMPTY_ANSWER_CODE = "empty_answer";
+
+/**
+ * A row written as a success whose answer was empty: the provider reported usage (input or
+ * reasoning tokens) and zero output tokens. Live 2026-11-29: gemini-3.5-flash returned 200 with
+ * 15 to 17 reasoning tokens and no text three times in one hour; each counted as a success, so the
+ * router kept choosing it. A row with no usage at all (tokens unknown) is NOT judged empty: some
+ * paths record no token counts, and the absence of a count is not evidence of an empty answer.
+ */
+export function isEmptyAnswerRow(row: {
+  success: unknown;
+  tokensOutput: unknown;
+  tokensInput?: unknown;
+  tokensReasoning?: unknown;
+}): boolean {
+  if (Number(row.success) === 0 || row.success === false) return false;
+  if (row.tokensOutput === null || row.tokensOutput === undefined) return false;
+  if (Number(row.tokensOutput) !== 0) return false;
+  return Number(row.tokensInput ?? 0) > 0 || Number(row.tokensReasoning ?? 0) > 0;
+}
+
 /** True for a stream a client closed within seconds of starting it (see CLIENT_ABANDON_MAX_MS). */
 export function isClientAbandon(errorCode: unknown, latencyMs: unknown): boolean {
   if (errorCode !== "client_disconnected") return false;

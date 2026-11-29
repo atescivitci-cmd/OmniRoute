@@ -28,6 +28,12 @@ import {
 } from "../autoCombo/pressedResponsiveness.ts";
 import { rankFitFirstFreeCandidates, type FitFirstDecision } from "../autoCombo/fitFirstPolicy.ts";
 import {
+  demoteAvoidedCandidates,
+  demotedCandidates,
+  summarizeProviderRanks,
+} from "../autoCombo/failureEvidence.ts";
+import { localFallbackTier } from "../autoCombo/localFallbackPolicy.ts";
+import {
   resolveRequestModePack,
   parseRequestBudgetCap,
   parseRequestBudgetFallback,
@@ -436,9 +442,9 @@ export async function resolveAutoStrategyOrder(
     resetWindowConfig,
     resilienceSettings,
     relayOptions?.bypassProviderQuotaPolicy === true,
-    // ROUTING_DURABLE_EVIDENCE: the request's class selects which evidence family ranks it. Not
-    // derived (and not passed) while the setting is off, so the default call is unchanged.
-    fairSelectionSettings().durableEvidence ? { requestClass: deriveRequestClass(body) } : undefined
+    // The request's class selects the failure demotion's evidence (failureEvidence.ts) and, while
+    // ROUTING_DURABLE_EVIDENCE is on, the durable evidence family (gated inside the assembly).
+    { requestClass: deriveRequestClass(body) }
   );
   const expandedCandidates = candidates;
   // Candidates refused by the account cost admission below. They never reach the ranker, so they
@@ -616,6 +622,10 @@ export async function resolveAutoStrategyOrder(
           relayOptions?.routingRequestId
         );
         deps.signal?.throwIfAborted();
+        // The responsiveness reorder may not lift a failure-demoted candidate above a healthy one.
+        demoteAvoidedCandidates(fitFirstDecision.ranked, (provider) =>
+          localFallbackTier(provider, strictCentralPolicy.localFallbackPolicy)
+        );
       }
       const deadlinePolicy = qualityFirstRanking
         ? null
@@ -630,6 +640,10 @@ export async function resolveAutoStrategyOrder(
           relayOptions?.routingRequestId
         );
         deps.signal?.throwIfAborted();
+        // Nor may the deadline-aware reorder (the trace below records the final order).
+        demoteAvoidedCandidates(fitFirstDecision.ranked, (provider) =>
+          localFallbackTier(provider, strictCentralPolicy.localFallbackPolicy)
+        );
         const eligible = new Set(eligibleTargets);
         const expandedModels = new Set(expandedCandidates.map((candidate) => candidate.modelStr));
         const admitted = new Set(candidates);
@@ -1009,6 +1023,12 @@ export async function resolveAutoStrategyOrder(
             provenance: entry.candidate.provenance ?? null,
           })),
           excluded: fitFirstDecision.excluded,
+          // The alternatives above keep only the next five. These say where every provider
+          // landed and which candidates were demoted, so a provider that was ranked low is never
+          // mistaken for one that was dropped before ranking.
+          rankedCount: fitFirstDecision.ranked.length,
+          providerRanks: summarizeProviderRanks(fitFirstDecision.ranked),
+          demoted: demotedCandidates(fitFirstDecision.ranked),
           ...(deadlineRankTrace && { deadlineRankTrace }),
         },
         source: "auto-fit-first",

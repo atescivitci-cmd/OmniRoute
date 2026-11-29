@@ -161,6 +161,8 @@ export type AutoProviderCandidate = ProviderCandidate & {
   durableEvidence?: DurableEvidenceNote;
   /** ROUTING_QUALITY_FIRST only: why this candidate is broken right now (excluded), or null. */
   brokenNow?: import("../autoCombo/qualityFirst.ts").BrokenNow | null;
+  /** Recent stall / empty answer, or unreliable for this request class: ranked after healthy ones. */
+  failureAvoidance?: import("../autoCombo/failureEvidence.ts").FailureAvoidance | null;
   successfulLatencySampleCount?: number;
   stepId: string;
   executionKey: string;
