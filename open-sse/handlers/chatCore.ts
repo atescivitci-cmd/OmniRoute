@@ -356,7 +356,9 @@ import {
 import {
   UPSTREAM_STALLED_CODE,
   createUpstreamStallWatch,
+  createUpstreamStalledError,
   createUpstreamStalledResponse,
+  isDeadlineStreamUpgradeEnabled,
   isUpstreamStalledError,
   classifyFirstEventClientAbort,
   resolveFirstEventWait,
@@ -2186,7 +2188,21 @@ async function handleChatCoreRequest({
   // wants JSON; the non-streaming branch below accumulates the SSE and converts
   // it back to JSON (same mechanism already used for Claude-Code-compatible
   // providers via isClaudeCodeCompatible).
-  const upstreamStream = stream || isClaudeCodeCompatible || providerRequiresStreaming;
+  // ROUTING_DEADLINE_STREAM_UPGRADE (default off, see upstreamStall.ts): a stream:false OpenAI
+  // format combo attempt that holds the streaming fallback reservation (deadline-aware route,
+  // stall failover permitted) streams upstream, so a model that sends nothing is cut at the
+  // half-budget first-event cap instead of holding the whole route budget. The client still
+  // gets JSON: the !stream drain below converts the SSE, as it does for forceStream providers.
+  const deadlineStreamUpgrade =
+    isCombo &&
+    !stream &&
+    !isClaudeCodeCompatible &&
+    !providerRequiresStreaming &&
+    targetFormat === FORMATS.OPENAI &&
+    isDeadlineStreamUpgradeEnabled() &&
+    getRoutingStreamFallbackDeadlineAt() !== undefined;
+  const upstreamStream =
+    stream || isClaudeCodeCompatible || providerRequiresStreaming || deadlineStreamUpgrade;
   // ROUTING_STALL_DEADLINE_MS (default off): a combo attempt whose upstream call streams must
   // produce its first event within the deadline or it is aborted, recorded against the model as
   // 504 upstream_stalled, and the combo moves on. Not applied to non-streaming upstream calls,
@@ -2798,6 +2814,12 @@ async function handleChatCoreRequest({
 
   // Chat clients may send stream_options.include_usage, but OpenAI Responses
   // upstreams (including Azure AI Foundry /responses) reject stream_options.
+  // ROUTING_DEADLINE_STREAM_UPGRADE: the executor keeps an explicit stream:false from the
+  // translated body, so the upgraded attempt must say stream:true itself (the default executor
+  // then adds stream_options.include_usage, so usage is still accounted).
+  if (deadlineStreamUpgrade && translatedBody && typeof translatedBody === "object") {
+    translatedBody.stream = true;
+  }
   if (targetFormat === FORMATS.OPENAI_RESPONSES && "stream_options" in translatedBody) {
     delete translatedBody.stream_options;
   }
@@ -3282,7 +3304,7 @@ async function handleChatCoreRequest({
               // call answered with a JSON body (read whole by maybeConvertJsonBodyToSse), is
               // not watched past this point: a JSON body legitimately arrives all at once.
               upstreamStall.markHeaders(
-                Boolean(stream) &&
+                (Boolean(stream) || deadlineStreamUpgrade) &&
                   res.response.ok &&
                   !/application\/json/i.test(res.response.headers.get("content-type") || "")
               );
@@ -3627,8 +3649,54 @@ async function handleChatCoreRequest({
         stripStaleForwardingHeaders(responseHeaders);
         stripNextMiddlewareControlHeaders(responseHeaders);
         const contentType = (responseHeaders.get("content-type") || "").toLowerCase();
+        let drainSource = rawResult.response;
+        if (
+          deadlineStreamUpgrade &&
+          rawResult.response.ok &&
+          !/application\/json/i.test(contentType) &&
+          Number.isFinite(upstreamStall.reservedCapMs())
+        ) {
+          // ROUTING_DEADLINE_STREAM_UPGRADE: wait for the first model event under the reserved
+          // half-budget cap before draining. Nothing reaches the client before the drain ends,
+          // so a cut here is a clean stall: the combo may fail over (replay-safety guard).
+          const capMs = upstreamStall.reservedCapMs();
+          const readiness = await ensureStreamReadiness(rawResult.response, {
+            timeoutMs: capMs,
+            provider,
+            model: modelToCall,
+            log,
+            abortSignal: clientRawRequest?.signal ?? null,
+          });
+          if (readiness.ok === false) {
+            upstreamStall.endAttempt();
+            releaseRawResultAccountSemaphore();
+            releaseRawResultAccountSemaphore = () => {};
+            if (readiness.code === "STREAM_READINESS_TIMEOUT") {
+              const stallError = createUpstreamStalledError(
+                upstreamStall.deadlineMs,
+                provider || "unknown",
+                modelToCall || "unknown"
+              );
+              log?.warn?.("STALL", `${stallError.message}; no first stream event (stream:false)`);
+              throw stallError;
+            }
+            const abortError = new Error(readiness.reason || "Request aborted");
+            abortError.name = "AbortError";
+            throw abortError;
+          }
+          const firstEventMs = upstreamStall.markFirstEvent();
+          if (firstEventMs !== null) {
+            log?.info?.(
+              "STALL",
+              `first stream event after ${firstEventMs}ms (${provider}/${modelToCall}, stream:false)`
+            );
+          }
+          drainSource = readiness.response;
+        } else if (deadlineStreamUpgrade) {
+          upstreamStall.endAttempt();
+        }
         const payload = await readNonStreamingResponseBody(
-          rawResult.response,
+          drainSource,
           contentType,
           upstreamStream
         );
