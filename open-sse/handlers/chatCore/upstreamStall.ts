@@ -30,6 +30,16 @@
  * The reservation is computed at dispatch, after queue waits, and is not renewed after a
  * stall failover. The existing replay guard still decides whether advancing is permitted.
  *
+ * DEADLINE_AWARE_FIRST_EVENT_V1 (2026-11-29): on a deadline-aware route the routing guard also
+ * gives a STREAMING attempt a reservation when a stall failover would be permitted for the
+ * request (see routingAttemptSafety.ts). The same half-budget deadline then bounds both phases:
+ * no headers by it aborts the attempt, and with headers but no first model event the first-event
+ * wait is capped at it even when stream readiness alone would wait longer. Live: cammy-route
+ * (40 s budget) waited max(readiness 80 s, 120 s) on a model that sent headers and then nothing,
+ * so the attempt ate the whole route budget and ended 504 with no failover. Without a binding
+ * reservation (no deadline-aware route, or half the budget is longer than the deadline) the
+ * first-event wait is exactly as before.
+ *
  * Outside that exception, NOT applied to an upstream call that does not stream, nor to a stream:true call
  * that the upstream answered with a JSON body. Those legitimately send nothing until the whole
  * generation is done (real non-streaming generations of 60 to 285 s exist), so "no first byte
@@ -110,6 +120,12 @@ export type UpstreamStallWatch = {
    * no first-event phase is open.
    */
   remainingMs: (now?: number) => number;
+  /**
+   * Hard cap for the first-event wait in ms when a trusted fallback reservation is the binding
+   * bound of this attempt (it is shorter than the plain deadline); Infinity otherwise, and
+   * Infinity when no first-event phase is open.
+   */
+  reservedCapMs: (now?: number) => number;
   /** ms since the current (or last) attempt was dispatched; 0 before any attempt or when off. */
   attemptElapsedMs: (now?: number) => number;
   dispose: () => void;
@@ -123,6 +139,7 @@ const DISABLED_WATCH: UpstreamStallWatch = {
   markFirstEvent: () => null,
   endAttempt: () => {},
   remainingMs: () => Infinity,
+  reservedCapMs: () => Infinity,
   attemptElapsedMs: () => 0,
   dispose: () => {},
 };
@@ -139,6 +156,8 @@ export function createUpstreamStallWatch(options: {
   if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) return DISABLED_WATCH;
 
   let attemptDeadlineMs = deadlineMs;
+  // True when the fallback reservation, not the plain deadline, bounds the current attempt.
+  let reservationBinding = false;
   let phase: StallPhase = "idle";
   let startedAt = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -163,6 +182,7 @@ export function createUpstreamStallWatch(options: {
             Math.min(deadlineMs, Math.floor((options.fallbackDeadlineAt - startedAt) / 2))
           )
         : deadlineMs;
+      reservationBinding = attemptDeadlineMs < deadlineMs;
       const controller = new AbortController();
       timer = setTimeout(() => {
         timer = null;
@@ -196,6 +216,10 @@ export function createUpstreamStallWatch(options: {
     },
     remainingMs(now = Date.now()) {
       if (phase !== "awaiting_first_event") return Infinity;
+      return Math.max(1, startedAt + attemptDeadlineMs - now);
+    },
+    reservedCapMs(now = Date.now()) {
+      if (phase !== "awaiting_first_event" || !reservationBinding) return Infinity;
       return Math.max(1, startedAt + attemptDeadlineMs - now);
     },
     attemptElapsedMs(now = Date.now()) {
@@ -236,16 +260,30 @@ export function classifyFirstEventClientAbort(args: {
  * The first-event wait under the stall deadline: never shorter than stream readiness's own
  * (adaptive) timeout, extended to the rest of the stall budget when that is longer. Reports which
  * bound is binding so a timeout is labelled by cause, not by clock comparison afterwards.
+ *
+ * `reservedCapMs` (watch.reservedCapMs()) is the one exception: a binding fallback reservation on
+ * a deadline-aware route caps the wait, even below readiness, and the cut is labelled a stall.
  */
 export function resolveFirstEventWait(
   readinessTimeoutMs: number,
-  stallRemainingMs: number
+  stallRemainingMs: number,
+  reservedCapMs: number = Infinity
 ): { timeoutMs: number; stallBound: boolean } {
+  let wait: { timeoutMs: number; stallBound: boolean };
   if (!Number.isFinite(stallRemainingMs))
-    return { timeoutMs: readinessTimeoutMs, stallBound: false };
+    wait = { timeoutMs: readinessTimeoutMs, stallBound: false };
   // readiness <= 0 means readiness is off; the stall budget alone then bounds the wait.
-  if (readinessTimeoutMs <= 0) return { timeoutMs: stallRemainingMs, stallBound: true };
-  return stallRemainingMs > readinessTimeoutMs
-    ? { timeoutMs: stallRemainingMs, stallBound: true }
-    : { timeoutMs: readinessTimeoutMs, stallBound: false };
+  else if (readinessTimeoutMs <= 0) wait = { timeoutMs: stallRemainingMs, stallBound: true };
+  else
+    wait =
+      stallRemainingMs > readinessTimeoutMs
+        ? { timeoutMs: stallRemainingMs, stallBound: true }
+        : { timeoutMs: readinessTimeoutMs, stallBound: false };
+  if (
+    Number.isFinite(reservedCapMs) &&
+    reservedCapMs > 0 &&
+    (wait.timeoutMs <= 0 || reservedCapMs < wait.timeoutMs)
+  )
+    return { timeoutMs: reservedCapMs, stallBound: true };
+  return wait;
 }
