@@ -1,5 +1,7 @@
 import type { HandleSingleModel, SingleModelTarget } from "./types.ts";
 import { createHash } from "node:crypto";
+import { getNativeDeadlineAt } from "../../utils/nativeDeadlineContext.ts";
+import { buildDeadlineRequestClass } from "../../utils/nativeDispatchEvidence.ts";
 import { LOCAL_COST_ERROR_CODES } from "../autoCombo/zeroCostAdmission.ts";
 import { isCredentialRejectionText } from "./credentialRejection.ts";
 import { isCreditExhaustionError } from "./creditExhaustion.ts";
@@ -847,8 +849,24 @@ export function createRoutingAttemptGuard(options: {
           connectionId: safeId(typed?.connectionId),
         });
         let received: Response | null = null;
+        // Reserve time for ONE normally selected alternative only on centrally
+        // deadline-qualified, text-only structured inference. No wire opt-in.
+        const nativeDeadlineAt = getNativeDeadlineAt();
+        const fallbackDeadlineAt =
+          stallFailoverEnabled &&
+          (budget.stallFailovers ?? 0) === 0 &&
+          !input.hasTools &&
+          !input.hardBound &&
+          !input.providerBound &&
+          !providerExecutedTools &&
+          buildDeadlineRequestClass(body) &&
+          nativeDeadlineAt &&
+          budget.deadlineMs
+            ? Math.min(nativeDeadlineAt, budget.deadlineMs)
+            : undefined;
         const transport = createRoutingTransportAttempt({
           signal: target?.modelAbortSignal ?? options.signal,
+          fallbackDeadlineAt,
         });
         const transportForCatch = transport;
         try {

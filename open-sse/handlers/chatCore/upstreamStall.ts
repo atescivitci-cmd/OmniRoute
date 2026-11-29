@@ -24,7 +24,13 @@
  * successful answers with tiny outputs after 73 s and 285 s, so first-token time itself can be
  * that long; usage_history.ttft_ms cannot settle it (it equals latency_ms for streams).
  *
- * Deliberately NOT applied to an upstream call that does not stream, nor to a stream:true call
+ * Ordinary non-streaming calls are not watched. The narrow exception is a text-only structured
+ * call with a trusted fallback reservation from the routing guard: its headers deadline is at
+ * most half the remaining combo budget, leaving one normally selected alternative time to run.
+ * The reservation is computed at dispatch, after queue waits, and is not renewed after a
+ * stall failover. The existing replay guard still decides whether advancing is permitted.
+ *
+ * Outside that exception, NOT applied to an upstream call that does not stream, nor to a stream:true call
  * that the upstream answered with a JSON body. Those legitimately send nothing until the whole
  * generation is done (real non-streaming generations of 60 to 285 s exist), so "no first byte
  * yet" is no evidence of a stall. They keep today's timeouts.
@@ -123,6 +129,8 @@ const DISABLED_WATCH: UpstreamStallWatch = {
 
 export function createUpstreamStallWatch(options: {
   deadlineMs: number;
+  /** Trusted total deadline: reserve half the remaining time for fallback. */
+  fallbackDeadlineAt?: number;
   provider: string;
   model: string;
   log?: { warn?: (tag: string, message: string) => void } | null;
@@ -130,6 +138,7 @@ export function createUpstreamStallWatch(options: {
   const deadlineMs = Math.floor(options.deadlineMs);
   if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) return DISABLED_WATCH;
 
+  let attemptDeadlineMs = deadlineMs;
   let phase: StallPhase = "idle";
   let startedAt = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -141,19 +150,31 @@ export function createUpstreamStallWatch(options: {
 
   return {
     enabled: true,
-    deadlineMs,
+    get deadlineMs() {
+      return attemptDeadlineMs;
+    },
     beginAttempt() {
       clearTimer();
       phase = "awaiting_headers";
       startedAt = Date.now();
+      attemptDeadlineMs = options.fallbackDeadlineAt
+        ? Math.max(
+            1,
+            Math.min(deadlineMs, Math.floor((options.fallbackDeadlineAt - startedAt) / 2))
+          )
+        : deadlineMs;
       const controller = new AbortController();
       timer = setTimeout(() => {
         timer = null;
         if (phase !== "awaiting_headers") return;
-        const error = createUpstreamStalledError(deadlineMs, options.provider, options.model);
+        const error = createUpstreamStalledError(
+          attemptDeadlineMs,
+          options.provider,
+          options.model
+        );
         options.log?.warn?.("STALL", `${error.message}; aborting this attempt`);
         controller.abort(error);
-      }, deadlineMs);
+      }, attemptDeadlineMs);
       // A pending stall timer must never keep an otherwise exiting process alive.
       timer.unref?.();
       return controller.signal;
@@ -175,7 +196,7 @@ export function createUpstreamStallWatch(options: {
     },
     remainingMs(now = Date.now()) {
       if (phase !== "awaiting_first_event") return Infinity;
-      return Math.max(1, startedAt + deadlineMs - now);
+      return Math.max(1, startedAt + attemptDeadlineMs - now);
     },
     attemptElapsedMs(now = Date.now()) {
       return startedAt > 0 ? Math.max(0, now - startedAt) : 0;

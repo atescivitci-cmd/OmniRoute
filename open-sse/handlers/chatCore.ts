@@ -30,6 +30,7 @@ import {
   classifyOverloadRefusal,
   isOverloadFailoverEnabled,
 } from "../services/combo/overloadFailover.ts";
+import { getRoutingFallbackDeadlineAt } from "../services/routingTransportContext.ts";
 import { isStallFailoverEnabled } from "../services/combo/stallFailover.ts";
 import {
   accountModelRevision,
@@ -2186,9 +2187,13 @@ async function handleChatCoreRequest({
   // ROUTING_STALL_DEADLINE_MS (default off): a combo attempt whose upstream call streams must
   // produce its first event within the deadline or it is aborted, recorded against the model as
   // 504 upstream_stalled, and the combo moves on. Not applied to non-streaming upstream calls,
-  // which legitimately send nothing until the whole answer is done (see upstreamStall.ts).
+  // which legitimately send nothing until the whole answer is done (see upstreamStall.ts),
+  // except a structured text attempt given a trusted fallback reservation by the routing guard.
+  const fallbackDeadlineAt = !upstreamStream ? getRoutingFallbackDeadlineAt() : undefined;
   const upstreamStall = createUpstreamStallWatch({
-    deadlineMs: isCombo && upstreamStream ? resolveRoutingStallDeadlineMs() : 0,
+    deadlineMs:
+      isCombo && (upstreamStream || fallbackDeadlineAt) ? resolveRoutingStallDeadlineMs() : 0,
+    fallbackDeadlineAt,
     provider: provider || "unknown",
     model: model || "unknown",
     log,

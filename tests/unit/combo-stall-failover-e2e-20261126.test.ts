@@ -68,8 +68,10 @@ async function setup(
     req.on("data", (part) => (raw += part));
     req.on("end", () => {
       let model = "";
+      let streaming = true;
       try {
         model = String(JSON.parse(raw).model || "");
+        streaming = JSON.parse(raw).stream !== false;
       } catch {
         /* not JSON */
       }
@@ -77,6 +79,28 @@ async function setup(
       bodies.push(raw);
       const behaviour = behaviours[model] ?? "answer";
       if (behaviour === "hold-headers") return;
+      if (!streaming && behaviour === "answer") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "json-test",
+            object: "chat.completion",
+            model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({ reply: "real alternative reply" }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 5, completion_tokens: 8, total_tokens: 13 },
+          })
+        );
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       res.flushHeaders();
       if (behaviour === "headers-then-silent") {
@@ -489,3 +513,90 @@ test("both flags on, deadline 3.5 s on /v1/messages: ping, then a single message
     await stop();
   }
 });
+
+test("structured non-streaming attempt reserves the total deadline for ordinary fallback", async () => {
+  process.env.ROUTING_STALL_DEADLINE_MS = "120000";
+  process.env.ROUTING_STALL_FAILOVER = "1";
+  const setupResult = await setup(
+    { "gpt-4o": "hold-headers", "gpt-4o-mini": "answer" },
+    { config: { maxRetries: 1, comboTimeoutMs: 5000, deadlineAwareRouting: true } }
+  );
+  try {
+    const start = Date.now();
+    const response = await postChat(
+      new Request("http://localhost/api/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: setupResult.comboName,
+          stream: false,
+          max_tokens: 64,
+          response_format: { type: "json_object" },
+          messages: [{ role: "user", content: "Return a JSON trip reply" }],
+        }),
+      })
+    );
+    const data = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(data));
+    assert.match(data.choices[0].message.content, /real alternative reply/);
+    assert.deepEqual(setupResult.calls, ["gpt-4o", "gpt-4o-mini"]);
+    assert.ok(Date.now() - start < 5000);
+    const rows = await usageRows(setupResult.connectionId);
+    assert.ok(rows.some((r) => r.model === "gpt-4o" && r.error_code === "upstream_stalled"));
+  } finally {
+    await setupResult.stop();
+  }
+});
+
+for (const kind of ["tools", "cancelled", "no-more-replays"] as const) {
+  test(`bounded structured fallback preserves ${kind} limits`, async () => {
+    process.env.ROUTING_STALL_DEADLINE_MS = "120000";
+    process.env.ROUTING_STALL_FAILOVER = "1";
+    const setupResult = await setup(
+      {
+        "gpt-4o": "hold-headers",
+        "gpt-4o-mini": kind === "no-more-replays" ? "hold-headers" : "answer",
+        "gpt-4.1": "answer",
+      },
+      { config: { maxRetries: 1, comboTimeoutMs: 1500, deadlineAwareRouting: true } }
+    );
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (kind === "cancelled") timer = setTimeout(() => controller.abort(), 200);
+      const response = await postChat(
+        new Request("http://localhost/api/v1/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: setupResult.comboName,
+            stream: false,
+            max_tokens: 64,
+            response_format: { type: "json_object" },
+            ...(kind === "tools"
+              ? {
+                  tools: [
+                    {
+                      type: "function",
+                      function: { name: "send_email", parameters: { type: "object" } },
+                    },
+                  ],
+                }
+              : {}),
+            messages: [{ role: "user", content: "Return a JSON trip reply" }],
+          }),
+        })
+      );
+      assert.notEqual(response.status, 200);
+      await readAll(response);
+      assert.deepEqual(
+        setupResult.calls,
+        kind === "no-more-replays" ? ["gpt-4o", "gpt-4o-mini"] : ["gpt-4o"]
+      );
+    } finally {
+      clearTimeout(timer);
+      await setupResult.stop();
+    }
+  });
+}

@@ -136,6 +136,8 @@ for (const item of budget) {
   // Remove block and line comments to avoid false positives with the word "any" in comments
   let cleanContent = content.replace(/\/\*[\s\S]*?\*\//g, "");
   cleanContent = cleanContent.replace(/\/\/.*$/gm, "");
+  // AbortSignal.any() is a standard cancellation API, not a TypeScript any.
+  cleanContent = cleanContent.replace(/\bAbortSignal\.any(?=\s*\()/g, "AbortSignal.combine");
   const matches = cleanContent.match(anyRegex);
   const count = matches ? matches.length : 0;
   const status = count <= item.maxAny ? "OK" : "FAIL";

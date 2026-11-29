@@ -110,6 +110,7 @@ function diagnostic(error: unknown): TransportFailureDiagnostic {
 export type RoutingTransportAttempt = Readonly<{ [brand]: true }>;
 type State = {
   signal?: AbortSignal | null;
+  fallbackDeadlineAt?: number;
   modelDispatches: number;
   wireDispatches: number;
   uncertain: boolean;
@@ -148,11 +149,12 @@ export class RoutingTransportSafetyError extends Error {
 }
 
 export function createRoutingTransportAttempt(
-  options: { signal?: AbortSignal | null } = {}
+  options: { signal?: AbortSignal | null; fallbackDeadlineAt?: number } = {}
 ): RoutingTransportAttempt {
   const token = Object.freeze({ [brand]: true as const });
   states.set(token, {
     signal: options.signal,
+    fallbackDeadlineAt: options.fallbackDeadlineAt,
     modelDispatches: 0,
     wireDispatches: 0,
     uncertain: false,
@@ -178,6 +180,11 @@ function assertState(state: State): void {
   if (state.uncertain || state.cancelled || state.blocked) {
     throw new RoutingTransportSafetyError(state);
   }
+}
+
+/** Process-local fallback reservation; never read from request metadata or headers. */
+export function getRoutingFallbackDeadlineAt(): number | undefined {
+  return currentState()?.fallbackDeadlineAt;
 }
 
 export function getCurrentRoutingTransportAttempt(): RoutingTransportAttempt | undefined {

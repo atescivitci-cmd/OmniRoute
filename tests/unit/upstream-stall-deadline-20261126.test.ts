@@ -323,3 +323,25 @@ test("client leaving during the first-event wait: model failure past the thresho
     { status: 499, code: "client_disconnected" }
   );
 });
+
+test("trusted fallback reservation is measured at dispatch after queue wait", () => {
+  const originalNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const watch = createUpstreamStallWatch({
+      deadlineMs: 120000,
+      fallbackDeadlineAt: 165000,
+      provider: "p",
+      model: "m",
+    });
+    now += 10000;
+    watch.beginAttempt();
+    assert.equal(watch.deadlineMs, 27500);
+    watch.markHeaders(false);
+    assert.equal(watch.remainingMs(), Infinity);
+    watch.dispose();
+  } finally {
+    Date.now = originalNow;
+  }
+});
