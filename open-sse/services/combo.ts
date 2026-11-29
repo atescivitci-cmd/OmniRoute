@@ -42,6 +42,7 @@ import {
   clearComboFailureTracking,
   recordComboFailure,
 } from "./combo/failureTracker.ts";
+import { readContextPin } from "./combo/contextPinKey.ts";
 import { buildNoUpstreamResponseDiagnostics, buildRecoveryHint } from "./combo/pinRecovery.ts";
 import { buildTargetTimeoutRunner } from "./combo/targetTimeoutRunner.ts";
 import { recordComboRequest, recordComboShadowRequest, getComboMetrics } from "./comboMetrics.ts";
@@ -357,7 +358,7 @@ function qualityBandPriorModel(
   if (!fair.qualityFirst || !(fair.qualityBand > 0)) return null;
   if (!combo.context_cache_protection || !pinSessionKey) return null;
   try {
-    return getLastSessionModel(pinSessionKey, combo.name);
+    return readContextPin(pinSessionKey, combo.name, getLastSessionModel);
   } catch {
     return null;
   }
