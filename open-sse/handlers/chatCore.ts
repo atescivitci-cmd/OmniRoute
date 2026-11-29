@@ -11,6 +11,10 @@ import {
 import { resolveRequestCompatibilityTarget } from "../services/requestCompatibilityTarget.ts";
 import { requestCompatibilityErrorResult } from "../services/requestCompatibilityResponse.ts";
 import {
+  describeOutputItemTypes,
+  isEmptyOutputFailoverEnabled,
+} from "../services/combo/emptyOutputFailover.ts";
+import {
   keyLimitTargetRefusal,
   type KeyUsageLimitMarker,
 } from "../services/keyLimitFallThrough.ts";
@@ -20,6 +24,7 @@ import {
   markDefiniteRejection,
   markStallReplayCandidate,
   markOverloadRefusal,
+  markEmptyOutputCandidate,
 } from "../services/combo/routingAttemptSafety.ts";
 import {
   classifyOverloadRefusal,
@@ -5341,6 +5346,21 @@ async function handleChatCoreRequest({
         }).catch(() => {});
         const malformed = describeMalformedNonStream(translatedResponse, malformedTranslatedReason);
         const malformedMessage = `[${provider}/${model}] ${malformed.message}`;
+        // R4 P5 diagnostic, content-free: the TYPE names the reply carried (never text), to tell
+        // a reasoning-only reply from a translator that dropped an item type. Only with the flag
+        // on, so the flag-off output stays exactly as before.
+        if (isEmptyOutputFailoverEnabled())
+          log?.warn?.(
+            "EMPTY_OUTPUT",
+            JSON.stringify({
+              provider,
+              model,
+              reason: malformedTranslatedReason,
+              code: malformed.code,
+              translatedItemTypes: describeOutputItemTypes(translatedResponse),
+              upstreamItemTypes: describeOutputItemTypes(responseBody),
+            })
+          );
         const malformedClientBody = buildErrorBody(HTTP_STATUS.BAD_GATEWAY, malformedMessage);
         malformedClientBody.error.code = malformed.code;
         malformedClientBody.error.type = malformed.type;
@@ -5375,13 +5395,23 @@ async function handleChatCoreRequest({
         );
         nonStreamUsageRowWritten = true;
         trackPendingRequest(model, provider, pendingConnId, false);
-        return createErrorResult(
+        const malformedResult = createErrorResult(
           HTTP_STATUS.BAD_GATEWAY,
           malformedMessage,
           null,
           malformed.code,
           malformed.type
         );
+        // R4 P5 (ROUTING_EMPTY_OUTPUT_FAILOVER, default off): a complete reply with no usable
+        // output, held here before anything reached the client, is a failover candidate. The mark
+        // is process-local; the routing guard still applies every other condition.
+        if (
+          isEmptyOutputFailoverEnabled() &&
+          malformedTranslatedReason === "empty_choices" &&
+          malformed.code === "upstream_empty_response"
+        )
+          markEmptyOutputCandidate(malformedResult.response);
+        return malformedResult;
       }
 
       persistNonStreamingUsageRow(usage, nonStreamingUsageCtx);
