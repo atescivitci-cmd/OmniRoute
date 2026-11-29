@@ -204,6 +204,7 @@ const factorsOf = (d: Decision, pair: Pair) =>
   d.ranked.find((e) => `${e.candidate.provider}/${e.candidate.model}` === id(pair))!.factors;
 const NO_EXPLORE: TieredSettings = {
   enabled: true,
+  evidenceFloor: true,
   simpleQualityFloor: DEFAULT_SIMPLE_QUALITY_FLOOR,
   explorationShare: 0,
 };
@@ -362,6 +363,7 @@ test("exploration draw: deterministic per key, and about the configured share ov
 test("settings: off by default, floor 0.83 and exploration 5 % unless set, exploration capped", () => {
   assert.deepEqual(tieredSettings({}), {
     enabled: false,
+    evidenceFloor: false,
     simpleQualityFloor: DEFAULT_SIMPLE_QUALITY_FLOOR,
     explorationShare: DEFAULT_EXPLORATION_SHARE,
     speedMinSamples: 10,
@@ -920,5 +922,52 @@ test("an unmeasured model known slow in other classes is not given a fast estima
   const o = factorsOf(d, OPUS).tiered!;
   assert.equal(o.speedSource, "own_any_class");
   assert.ok(o.speedNorm < factorsOf(d, FLASH).tiered!.speedNorm);
+  setFlags({});
+});
+
+test("evidence floor: off by default; on, one slot per provider for its best-quality unmeasured model", async () => {
+  clearRows();
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
+  speed(OPUS, 9_000, "c0s");
+  // Unmeasured: HAIKU and the codex model are proven and clear the floor; FLASH too.
+  const SOL: Pair = ["codex", "gpt-5.6-sol"];
+  const pool = [OPUS, HAIKU, SOL, FLASH];
+  const off = await assembleAndRank(pool, SIMPLE, {
+    tiered: { ...NO_EXPLORE, evidenceFloor: false, explorationShare: 1 },
+    conversationKey: "conv-x",
+  });
+  assert.ok(
+    off.ranked.every((e) => e.factors.tiered?.exploration === undefined),
+    "flag off"
+  );
+  const picked = new Map<string, number>();
+  for (let i = 0; i < 60; i++) {
+    const d = await assembleAndRank(pool, SIMPLE, {
+      tiered: { ...NO_EXPLORE, explorationShare: 1 },
+      conversationKey: `conv-${i}`,
+    });
+    const ex = d.ranked[0].factors.tiered!.exploration!;
+    assert.ok(ex, "share 1: every fresh simple conversation explores");
+    assert.equal(ex.providers, 3, "claude, codex and gemini each hold one slot");
+    picked.set(
+      d.ranked[0].candidate.provider,
+      (picked.get(d.ranked[0].candidate.provider) ?? 0) + 1
+    );
+  }
+  assert.deepEqual([...picked.keys()].sort(), ["claude", "codex", "gemini"]);
+  setFlags({});
+});
+
+test("no quality key: ineligible with the reason under tiered, never an invented score", async () => {
+  clearRows();
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
+  const NOKEY: Pair = ["nvidia", "meta/llama-3.2-1b-instruct"];
+  speed(NOKEY, 300, "c0s");
+  const d = await assembleAndRank([HAIKU, NOKEY], SIMPLE, { tiered: NO_EXPLORE });
+  assert.deepEqual(order(d), [id(HAIKU)]);
+  assert.ok(d.excluded.some((e) => e.model === NOKEY[1] && e.reason === "no_quality_key"));
+  setFlags({ ROUTING_QUALITY_FIRST: "1" });
+  const today = await assembleAndRank([HAIKU, NOKEY], SIMPLE);
+  assert.equal(today.ranked.length, 2, "flag off: ranked last as today");
   setFlags({});
 });

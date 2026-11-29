@@ -1137,9 +1137,13 @@ function applySimpleTierExplorationAndEscalation(
       (entry) =>
         headEligible(entry) && candidateModelString(entry.candidate).toLowerCase() === prior
     );
-  if (options.explore && options.share > 0 && !priorStillEligible) {
+  // Evidence floor (ROUTING_TIERED_EVIDENCE_FLOOR): one slot per PROVIDER, held by that
+  // provider's best-quality unmeasured candidate, so exploration spreads evidence across providers
+  // instead of exploring the provider with the most models. A bound conversation (it already has a
+  // prior model) never explores.
+  if (options.explore && options.share > 0 && !priorStillEligible && !options.priorModel) {
     const bucket = explorationBucket(options.key);
-    const pool = ranked.filter(
+    const unmeasured = ranked.filter(
       (entry) =>
         headEligible(entry) &&
         entry.factors.tiered?.speedScope === null &&
@@ -1148,6 +1152,23 @@ function applySimpleTierExplorationAndEscalation(
           entry.factors.tiered.priorMs > options.explorePriorMaxMs
         )
     );
+    const bestByProvider = new Map<string, RankedFitFirstCandidate>();
+    for (const entry of unmeasured) {
+      const provider = entry.candidate.provider;
+      const best = bestByProvider.get(provider);
+      const quality = entry.factors.qualityScore ?? 0;
+      const bestQuality = best?.factors.qualityScore ?? 0;
+      if (
+        !best ||
+        quality > bestQuality + 1e-12 ||
+        (Math.abs(quality - bestQuality) <= 1e-12 &&
+          entry.tieBreaker.localeCompare(best.tieBreaker) < 0)
+      ) {
+        bestByProvider.set(provider, entry);
+      }
+    }
+    const providers = [...bestByProvider.keys()].sort();
+    const pool = providers.map((provider) => bestByProvider.get(provider)!);
     if (bucket < options.share && pool.length > 0) {
       const chosen = pool[explorationPick(options.key, pool.length)];
       const displaced = ranked[0];
@@ -1157,7 +1178,8 @@ function applySimpleTierExplorationAndEscalation(
         share: options.share,
         bucket: Math.round(bucket * 10_000) / 10_000,
         key: "conversation",
-        unmeasuredEligible: pool.length,
+        unmeasuredEligible: unmeasured.length,
+        providers: providers.length,
         displaced:
           chosen === displaced
             ? "none"
@@ -1442,6 +1464,21 @@ export function rankFitFirstFreeCandidates(args: {
   // ROUTING_TIERED_WEIGHTS (only on top of a quality-first ranking with measured candidates):
   // score = wq * qualityNorm + ws * speedNorm, weights by the request's tier (tieredSelection.ts).
   const tiered = qualityRanking && tieredWanted;
+  // A candidate with no quality key cannot be scored on quality: under tiered selection it is
+  // ineligible, recorded with the reason, never given an invented score. Only while some candidate
+  // IS measured (otherwise the request falls back to the blended ranking, as before).
+  if (tiered) {
+    eligible = eligible.filter((candidate) => {
+      if (!qualityByCandidate.get(candidate)?.source.startsWith("neutral")) return true;
+      excluded.push({
+        provider: candidate.provider,
+        model: candidate.model,
+        reason: "no_quality_key",
+        provenance: candidate.provenance,
+      });
+      return false;
+    });
+  }
   const tier = tierInfo?.tier ?? taskTierForLevel(task.level);
   // DEL-10 (2026-11-29): every provider, local and free included, competes on the same score. The
   // tiered order never consults the local-last policy; the other rankings keep it unchanged.
@@ -1746,7 +1783,7 @@ export function rankFitFirstFreeCandidates(args: {
   const freshAsk = !tierInfo?.continuation;
   if (tiered && tier !== "complex" && ranked.length > 1) {
     applySimpleTierExplorationAndEscalation(ranked, {
-      explore: freshAsk,
+      explore: freshAsk && tieredConfig.evidenceFloor === true,
       escalate: tier === "simple",
       exploreQualityFloor: tieredConfig.simpleQualityFloor,
       share: tieredConfig.explorationShare,

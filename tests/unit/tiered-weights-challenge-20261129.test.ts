@@ -65,12 +65,13 @@ const LIVE = {
   ROUTING_REQUEST_CLASS_WRITE: "1",
   ROUTING_TOOLS_FROM_CATALOG: "1",
 };
-const ALL_FLAGS = [...Object.keys(LIVE), "ROUTING_TIERED_WEIGHTS"];
+const ALL_FLAGS = [...Object.keys(LIVE), "ROUTING_TIERED_WEIGHTS", "ROUTING_TIERED_EVIDENCE_FLOOR"];
 function setFlags(extra: Record<string, string> = {}) {
   for (const name of ALL_FLAGS) delete process.env[name];
   Object.assign(process.env, LIVE, extra);
 }
-const ON = { ROUTING_TIERED_WEIGHTS: "1" };
+// Exploration moved behind its own flag (evidence floor, v2); these cases exercise it.
+const ON = { ROUTING_TIERED_WEIGHTS: "1", ROUTING_TIERED_EVIDENCE_FLOOR: "1" };
 
 type Pair = readonly [string, string];
 const FABLE: Pair = ["claude", "claude-fable-5"]; // quality 0.941 general

@@ -380,6 +380,11 @@ export function pickEffortVariant(tier: TaskTier, efforts: Array<string | null>)
 
 export interface TieredSettings {
   enabled: boolean;
+  /**
+   * ROUTING_TIERED_EVIDENCE_FLOOR (default off): exploration as a per-candidate evidence floor.
+   * Off: no exploration at all.
+   */
+  evidenceFloor?: boolean;
   simpleQualityFloor: number;
   explorationShare: number;
   /** Real outcomes needed before a speed counts as measured (also the shrink constant). */
@@ -400,6 +405,7 @@ function parseFraction(raw: unknown, fallback: number, max: number): number {
 export const FLAG_TIERED_WEIGHTS = "ROUTING_TIERED_WEIGHTS";
 export const SETTING_TIERED_SIMPLE_FLOOR = "ROUTING_TIERED_SIMPLE_FLOOR";
 export const SETTING_TIERED_EXPLORATION = "ROUTING_TIERED_EXPLORATION";
+export const FLAG_TIERED_EVIDENCE_FLOOR = "ROUTING_TIERED_EVIDENCE_FLOOR";
 export const SETTING_TIERED_SPEED_MIN_SAMPLES = "ROUTING_TIERED_SPEED_MIN_SAMPLES";
 export const SETTING_TIERED_SPEED_FAST_MS = "ROUTING_TIERED_SPEED_FAST_MS";
 export const SETTING_TIERED_SPEED_SLOW_MS = "ROUTING_TIERED_SPEED_SLOW_MS";
@@ -414,8 +420,13 @@ export function tieredSettings(env: NodeJS.ProcessEnv = process.env): TieredSett
   const raw = String(env[FLAG_TIERED_WEIGHTS] ?? "")
     .trim()
     .toLowerCase();
+  const floorRaw = String(env[FLAG_TIERED_EVIDENCE_FLOOR] ?? "")
+    .trim()
+    .toLowerCase();
   return {
     enabled: raw === "1" || raw === "true" || raw === "yes" || raw === "on",
+    evidenceFloor:
+      floorRaw === "1" || floorRaw === "true" || floorRaw === "yes" || floorRaw === "on",
     simpleQualityFloor: parseFraction(
       env[SETTING_TIERED_SIMPLE_FLOOR],
       DEFAULT_SIMPLE_QUALITY_FLOOR,
@@ -476,11 +487,7 @@ export interface TieredFactors {
    * the median of the measured candidates of this pool, or neutral.
    */
   speedSource?:
-    | "measured"
-    | "provider_class_median"
-    | "pool_class_median"
-    | "own_any_class"
-    | "neutral";
+    "measured" | "provider_class_median" | "pool_class_median" | "own_any_class" | "neutral";
   /** For an unmeasured model: the estimate the source above gives (raw ms to a successful answer). */
   estimateMs?: number | null;
   /** Effort variants of this base model that were folded into this candidate. */
@@ -497,5 +504,7 @@ export interface TieredFactors {
     key: "conversation";
     unmeasuredEligible: number;
     displaced: string;
+    /** Providers that had an unmeasured best-quality candidate (one slot each). */
+    providers?: number;
   };
 }
