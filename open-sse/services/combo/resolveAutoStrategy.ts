@@ -185,6 +185,21 @@ import {
  * `{ earlyResponse }` so the host can decide to return them, and the mutated
  * `orderedTargets` / `autoUsedExplicitRouter` are returned instead of closed over.
  */
+/**
+ * Stage A baseline: how long the auto strategy spent building candidates and in total, in whole
+ * milliseconds. `candidates` is null when the build did not run.
+ */
+export function selectionTimings(
+  startedAt: number,
+  candidatesReadyAt: number | null,
+  now: number
+): { candidates: number | null; total: number } {
+  return {
+    candidates: candidatesReadyAt === null ? null : Math.round(candidatesReadyAt - startedAt),
+    total: Math.round(now - startedAt),
+  };
+}
+
 export async function resolveAutoStrategyOrder(
   deps: ResolveAutoStrategyDeps
 ): Promise<ResolveAutoStrategyResult> {
@@ -201,6 +216,10 @@ export async function resolveAutoStrategyOrder(
     expandAutoCandidatePool = expandAutoComboCandidatePool,
   } = deps;
   deps.signal?.throwIfAborted();
+  // ROUTING_SELECTION_TIMINGS (stage A baseline, 2026-11-30): phase timings recorded in the
+  // routing decision's factors. Observation only; nothing reads them for routing.
+  const selectionStartedAt = performance.now();
+  let candidatesReadyAt: number | null = null;
   let orderedTargets = deps.orderedTargets;
   let autoUsedExplicitRouter = false;
   let tieredRouting: TieredRoutingHint | undefined;
@@ -456,6 +475,7 @@ export async function resolveAutoStrategyOrder(
     // ROUTING_DURABLE_EVIDENCE is on, the durable evidence family (gated inside the assembly).
     { requestClass: deriveRequestClass(body) }
   );
+  candidatesReadyAt = performance.now();
   const expandedCandidates = candidates;
   // Candidates refused by the account cost admission below. They never reach the ranker, so they
   // are added to the decision's exclusions explicitly; before 2026-11-26 they vanished silently
@@ -1066,6 +1086,7 @@ export async function resolveAutoStrategyOrder(
           providerRanks: summarizeProviderRanks(fitFirstDecision.ranked),
           demoted: demotedCandidates(fitFirstDecision.ranked),
           ...(deadlineRankTrace && { deadlineRankTrace }),
+          timingsMs: selectionTimings(selectionStartedAt, candidatesReadyAt, performance.now()),
         },
         source: "auto-fit-first",
       };

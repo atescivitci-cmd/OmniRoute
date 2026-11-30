@@ -623,6 +623,11 @@ export interface UsageEntry {
    * request by the chat core, which is only set while ROUTING_REQUEST_CLASS_WRITE is on.
    */
   requestClass?: string | null;
+  /**
+   * Stage A baseline: true time from request start to the first upstream stream event, in ms.
+   * Stored in its own column (first_event_ms) because ttft_ms feeds the speed ranking.
+   */
+  firstEventMs?: number | null;
 }
 
 /**
@@ -644,6 +649,28 @@ export function hasUsageRowSince(connectionId: string, source: string, sinceIso:
 }
 
 const requestClassColumn = new WeakMap<object, boolean>();
+const usageColumnCache = new WeakMap<object, Map<string, boolean>>();
+
+/** Whether usage_history has `column` (cached per database handle). */
+function hasUsageColumn(db: ReturnType<typeof getDbInstance>, column: string): boolean {
+  let known = usageColumnCache.get(db);
+  if (!known) {
+    known = new Map();
+    usageColumnCache.set(db, known);
+  }
+  const cached = known.get(column);
+  if (cached !== undefined) return cached;
+  let present = false;
+  try {
+    const columns = db.prepare("PRAGMA table_info(usage_history)").all() as Array<{ name: string }>;
+    present = columns.some((c) => c.name === column);
+  } catch {
+    present = false;
+  }
+  known.set(column, present);
+  return present;
+}
+
 function hasRequestClassColumn(db: ReturnType<typeof getDbInstance>): boolean {
   const known = requestClassColumn.get(db);
   if (known !== undefined) return known;
@@ -770,6 +797,17 @@ export async function saveRequestUsage(entry: UsageEntry) {
         db.prepare("UPDATE usage_history SET request_class = ? WHERE id = last_insert_rowid()").run(
           requestClass
         );
+      }
+      const firstEventMs = Number(entry.firstEventMs);
+      if (
+        entry.firstEventMs != null &&
+        Number.isFinite(firstEventMs) &&
+        firstEventMs >= 0 &&
+        hasUsageColumn(db, "first_event_ms")
+      ) {
+        db.prepare(
+          "UPDATE usage_history SET first_event_ms = ? WHERE id = last_insert_rowid()"
+        ).run(Math.round(firstEventMs));
       }
     })();
 

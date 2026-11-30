@@ -1,0 +1,12 @@
+-- Migration 144: true time to first upstream event on usage_history (stage A routing baseline)
+-- usage_history.ttft_ms records total latency for streams (a missing first-token time falls back
+-- to latency_ms), and the speed ranking reads ttft_ms. Writing true values there would change
+-- routing, so the real first-event time gets its own column that nothing routes on.
+-- NULL = written before the column existed, a non-stream request, or no event before the end.
+-- Nullable and idempotent. No index.
+--
+-- NOTE: the runner applies this migration in code (applyFirstEventMsMigration in
+-- migrationRunner.ts) so a column that already exists is not an error. This file is the readable
+-- record of the change and is not executed as-is.
+--   ALTER TABLE usage_history ADD COLUMN first_event_ms INTEGER DEFAULT NULL;
+SELECT 1;

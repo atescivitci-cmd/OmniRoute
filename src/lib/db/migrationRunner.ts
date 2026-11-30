@@ -418,6 +418,8 @@ function isSchemaAlreadyApplied(
       return hasColumn(db, "usage_history", "source") && hasColumn(db, "call_logs", "source");
     case "139":
       return hasColumn(db, "usage_history", "request_class");
+    case "144":
+      return hasColumn(db, "usage_history", "first_event_ms");
     case "141":
       return (
         hasColumn(db, "domain_cost_history", "cash_cost") &&
@@ -524,6 +526,16 @@ function applyRequestClassMigration(db: SqliteAdapter): void {
     "usage_history",
     "request_class",
     "ALTER TABLE usage_history ADD COLUMN request_class TEXT DEFAULT NULL"
+  );
+}
+
+// Migration 144: true first upstream event time on usage_history (see 144_usage_history_first_event_ms.sql).
+function applyFirstEventMsMigration(db: SqliteAdapter): void {
+  ensureColumn(
+    db,
+    "usage_history",
+    "first_event_ms",
+    "ALTER TABLE usage_history ADD COLUMN first_event_ms INTEGER DEFAULT NULL"
   );
 }
 
@@ -1056,6 +1068,8 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
         applyUsageSourceMigration(db);
       } else if (migration.version === "139" && migration.name === "usage_history_request_class") {
         applyRequestClassMigration(db);
+      } else if (migration.version === "144" && migration.name === "usage_history_first_event_ms") {
+        applyFirstEventMsMigration(db);
       } else if (migration.version === "141" && migration.name === "budget_cash_cost_basis") {
         applyBudgetCashCostMigration(db);
       } else if (
