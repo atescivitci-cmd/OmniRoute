@@ -22,6 +22,7 @@ import { resolveResilienceSettings } from "../../../src/lib/resilience/settings"
 import { FETCH_TIMEOUT_MS } from "../../config/constants.ts";
 import { deriveComboSessionKey } from "./autoStrategy.ts";
 import { contextPinSessionKey, readContextPin } from "./contextPinKey.ts";
+import { getAvoidedModels, isPinFailureDropEnabled } from "./failureTracker.ts";
 import type { ComboContext } from "./context.ts";
 import {
   classifyToolContinuation,
@@ -77,7 +78,26 @@ function resolveContextCachePin(ctx: ComboContext): {
     pinSessionKey &&
     !(ctx.body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
   ) {
-    const pinned = readContextPin(pinSessionKey, combo.name, getLastSessionModel);
+    let pinned = readContextPin(pinSessionKey, combo.name, getLastSessionModel);
+    // ROUTING_PIN_FAILURE_DROP: never re-pin a conversation to a model that just failed it.
+    if (
+      pinned &&
+      isPinFailureDropEnabled() &&
+      getAvoidedModels(pinSessionKey, combo.name).has(pinned)
+    ) {
+      log.info(
+        "COMBO",
+        JSON.stringify({
+          event: "context_pin_decision",
+          phase: "reselect",
+          outcome: "unknown",
+          requestId: relayOptions?.routingRequestId ?? null,
+          reason: "pinned_model_failed_this_conversation",
+          priorModel: pinned,
+        })
+      );
+      pinned = null;
+    }
     if (pinned) {
       const fitFirst = resolveFitFirstFreeConfig(combo);
       const boundary = classifyToolContinuation(ctx.body);

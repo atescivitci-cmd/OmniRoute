@@ -166,3 +166,124 @@ export function getComboFailureCount(
 export function __resetComboFailureTrackerForTests(): void {
   failureMap.clear();
 }
+
+/**
+ * ROUTING_PIN_FAILURE_DROP (2026-11-30, stage 0 of the agreed per-turn routing plan).
+ *
+ * Incident 2026-11-29 17:41-17:50Z: one Claude Code terminal conversation on a
+ * context-cache-protected combo hit 49 consecutive upstream 502s
+ * (malformed_translated_response) from its pinned model. Every failure came back
+ * through the pinned-dispatch return in handleComboChat, which never called
+ * recordComboFailure, so the threshold-3 clear above was unreachable on that path
+ * and the pin was never dropped.
+ *
+ * With the flag on, a server-side failure (HTTP 5xx) of a PINNED dispatch drops the
+ * pin immediately and records the failed model as "avoid" for THIS conversation only.
+ * The next turn skips the pin and the strategy ranks that model last for the
+ * conversation, so the loop ends after one failed turn. Other conversations keep the
+ * model: the failure can be specific to one conversation's history or protocol path.
+ *
+ * Off by default. In memory only (lost on restart, like the counter above).
+ */
+export const ROUTING_PIN_FAILURE_DROP_ENV = "ROUTING_PIN_FAILURE_DROP";
+
+/** How long a conversation avoids a model that failed it (matches the 30-minute idle expiry). */
+export const PIN_FAILURE_AVOID_TTL_MS = 30 * 60 * 1000;
+
+export function isPinFailureDropEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = String(env[ROUTING_PIN_FAILURE_DROP_ENV] ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "on" || raw === "yes";
+}
+
+/** Only a server-side failure says the model (or its path) is broken for this conversation. */
+export function isPinFailureStatus(status: number): boolean {
+  return Number.isFinite(status) && status >= 500 && status <= 599;
+}
+
+const avoidMap = new Map<string, Map<string, number>>();
+
+function evictAvoid(now: number): void {
+  for (const [k, models] of avoidMap) {
+    for (const [model, until] of models) if (until <= now) models.delete(model);
+    if (models.size === 0) avoidMap.delete(k);
+  }
+  while (avoidMap.size > MAX_ENTRIES) {
+    const first = avoidMap.keys().next().value;
+    if (first === undefined) break;
+    avoidMap.delete(first);
+  }
+}
+
+/**
+ * Record that the pinned model failed this conversation: clear its pin now (no
+ * threshold) and avoid the model for this conversation for PIN_FAILURE_AVOID_TTL_MS.
+ * Never throws.
+ */
+export function recordPinnedModelFailure(
+  sessionId: string | null | undefined,
+  comboName: string,
+  model: string,
+  now: number = Date.now()
+): { pinCleared: boolean } {
+  if (!sessionId || !model) return { pinCleared: false };
+  try {
+    evictAvoid(now);
+    const key = keyOf(sessionId, comboName);
+    const models = avoidMap.get(key) ?? new Map<string, number>();
+    models.set(model, now + PIN_FAILURE_AVOID_TTL_MS);
+    avoidMap.set(key, models);
+    // Keep the consecutive counter honest for diagnostics on this path too.
+    recordComboFailure(sessionId, comboName);
+    try {
+      deleteSessionModelHistory(sessionId, comboName);
+      const plainSessionId = plainSessionIdOf(sessionId);
+      if (plainSessionId) deleteSessionModelHistory(plainSessionId, comboName);
+      return { pinCleared: true };
+    } catch {
+      return { pinCleared: false };
+    }
+  } catch {
+    return { pinCleared: false };
+  }
+}
+
+/** Models this conversation must not be pinned to, and should try last. Never throws. */
+export function getAvoidedModels(
+  sessionId: string | null | undefined,
+  comboName: string,
+  now: number = Date.now()
+): Set<string> {
+  if (!sessionId) return new Set();
+  try {
+    const models = avoidMap.get(keyOf(sessionId, comboName));
+    if (!models) return new Set();
+    const live = new Set<string>();
+    for (const [model, until] of models) if (until > now) live.add(model);
+    return live;
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Move this conversation's avoided models to the end of the order, keeping every other
+ * relative position. Never removes a target: when every option was avoided, the order
+ * is unchanged in effect and the request still runs.
+ */
+export function demoteAvoidedTargets<T extends { modelStr: string }>(
+  targets: T[],
+  avoided: Set<string>
+): T[] {
+  if (avoided.size === 0 || targets.length < 2) return targets;
+  const keep: T[] = [];
+  const last: T[] = [];
+  for (const t of targets) (avoided.has(t.modelStr) ? last : keep).push(t);
+  return last.length === 0 ? targets : [...keep, ...last];
+}
+
+/** Test-only. */
+export function __resetPinFailureAvoidForTests(): void {
+  avoidMap.clear();
+}

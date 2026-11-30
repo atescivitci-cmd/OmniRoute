@@ -42,7 +42,10 @@ import type { ComboDiagnostics } from "../utils/error.ts";
 import {
   COMBO_FAILURE_THRESHOLD,
   clearComboFailureTracking,
+  isPinFailureDropEnabled,
+  isPinFailureStatus,
   recordComboFailure,
+  recordPinnedModelFailure,
 } from "./combo/failureTracker.ts";
 import { readContextPin } from "./combo/contextPinKey.ts";
 import { buildNoUpstreamResponseDiagnostics, buildRecoveryHint } from "./combo/pinRecovery.ts";
@@ -1039,7 +1042,30 @@ async function handleComboChatRemote({
       isModelAvailable,
       log,
     });
-    if (pinnedDispatch) return pinnedDispatch;
+    if (pinnedDispatch) {
+      // ROUTING_PIN_FAILURE_DROP: this return used to bypass recordComboFailure, so a pinned
+      // model failing turn after turn never tripped the pin clear (incident 2026-11-29).
+      if (isPinFailureDropEnabled() && isPinFailureStatus(pinnedDispatch.status)) {
+        const { pinCleared } = recordPinnedModelFailure(pinSessionKey, combo.name, pinnedModel);
+        log.warn(
+          "COMBO",
+          JSON.stringify({
+            event: "context_pin_decision",
+            phase: "attempt_rejected",
+            outcome: "failed",
+            requestId:
+              typeof relayOptions?.routingRequestId === "string"
+                ? relayOptions.routingRequestId
+                : null,
+            reason: "pinned_model_failed_this_conversation",
+            priorModel: pinnedModel,
+            status: pinnedDispatch.status,
+            pinCleared,
+          })
+        );
+      }
+      return pinnedDispatch;
+    }
   }
 
   const cfg = config as Record<string, unknown>;
