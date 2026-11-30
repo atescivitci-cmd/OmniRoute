@@ -57,7 +57,12 @@ import {
   resolveWeightedTargets,
 } from "./comboStructure.ts";
 import { applyContextRequirements } from "./contextRequirements.ts";
-import { recordComboFailure } from "./failureTracker.ts";
+import {
+  demoteAvoidedTargets,
+  getAvoidedModels,
+  isPinFailureDropEnabled,
+  recordComboFailure,
+} from "./failureTracker.ts";
 import { getKnownContextOverflow } from "./knownContextOverflow.ts";
 import { buildEmptyComboTargetsPayload, buildRecoveryHint } from "./pinRecovery.ts";
 import {
@@ -818,6 +823,14 @@ export async function resolveComboTargetPipeline(
   // every other provider (DEL-10, 2026-11-29), so the local-last pass is not applied to it.
   if (centralPolicy.enabled && !tieredRouting) {
     orderedTargets = enforceLocalLast(orderedTargets, centralPolicy.localFallbackPolicy);
+  }
+
+  // ROUTING_PIN_FAILURE_DROP: a model that just failed this conversation is tried last for it.
+  if (isPinFailureDropEnabled()) {
+    orderedTargets = demoteAvoidedTargets(
+      orderedTargets,
+      getAvoidedModels(deps.pinSessionKey ?? null, combo.name)
+    );
   }
 
   // Parallel pre-screen: check provider profiles and model availability for all targets
