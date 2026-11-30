@@ -28,6 +28,8 @@ export type RecordStreamingUsageStatsContext = {
   isCombo: boolean;
   comboStrategy: string | null | undefined;
   endpoint?: string | null | undefined;
+  /** True ms from request start to the first upstream event (stage A baseline); null if unknown. */
+  firstEventMs?: number | null;
 };
 
 function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsContext): void {
@@ -48,6 +50,7 @@ function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsC
     serviceTier: ctx.effectiveServiceTier,
     comboStrategy: ctx.isCombo ? ctx.comboStrategy || undefined : undefined,
     endpoint: ctx.endpoint || undefined,
+    firstEventMs: ctx.firstEventMs ?? null,
   }).catch((err) => {
     console.error("Failed to save usage stats:", err.message);
   });

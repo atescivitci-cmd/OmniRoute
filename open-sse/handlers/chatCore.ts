@@ -5670,6 +5670,9 @@ async function handleChatCoreRequest({
     upstreamStall.reservedCapMs()
   );
   const readinessStartedAt = Date.now();
+  // Stage A baseline: true ms from request start to the first upstream event (usage_history
+  // first_event_ms). ttft_ms keeps its old meaning because the speed ranking reads it.
+  let upstreamFirstEventMs: number | null = null;
   let streamReadiness = await ensureStreamReadiness(providerResponse, {
     timeoutMs: firstEventWait.timeoutMs,
     provider,
@@ -5709,6 +5712,7 @@ async function handleChatCoreRequest({
     markStallReplayCandidate(streamReadiness.response);
   }
   if (streamReadiness.ok === true) {
+    upstreamFirstEventMs = Date.now() - startTime;
     const firstEventMs = upstreamStall.markFirstEvent();
     // Real time to first event, for tuning ROUTING_STALL_DEADLINE_MS (usage_history.ttft_ms
     // records total latency for streams). Logged only while the flag is on.
@@ -5898,6 +5902,7 @@ async function handleChatCoreRequest({
       streamStatus: normalizedStreamStatus,
       startTime,
       ttft,
+      firstEventMs: upstreamFirstEventMs,
       streamErrorCode,
       connectionId: streamConnectionId,
       apiKeyInfo,

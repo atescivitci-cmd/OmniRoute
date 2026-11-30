@@ -146,6 +146,10 @@ export function ensureUsageHistoryColumns(db: SqliteDatabase) {
       db.exec("ALTER TABLE usage_history ADD COLUMN request_class TEXT DEFAULT NULL");
       console.log("[DB] Added usage_history.request_class column");
     }
+    if (!columnNames.has("first_event_ms")) {
+      db.exec("ALTER TABLE usage_history ADD COLUMN first_event_ms INTEGER DEFAULT NULL");
+      console.log("[DB] Added usage_history.first_event_ms column");
+    }
     if (!columnNames.has("account_key")) {
       db.exec("ALTER TABLE usage_history ADD COLUMN account_key TEXT");
       console.log("[DB] Added usage_history.account_key column");
