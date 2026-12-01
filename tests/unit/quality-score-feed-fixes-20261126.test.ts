@@ -147,6 +147,7 @@ test("D8: a snapshot more than 30% smaller than the stored table is refused; old
       fetchImpl: server((category, rows) =>
         keep.has(category) ? {} : { rows: [rows[0], rows.at(-1)!, ...rows.slice(1, 19)] }
       ),
+      force: true, // full fetch: "overall" is unchanged, so the R3 check would keep the rows
     })
   );
   assert.equal(value.success, false);
@@ -164,7 +165,7 @@ test("D9: data older than 72 h logs at error level on every attempt and reports 
     .run(QUALITY_SOURCE);
   const failing = server((category) => (category === "math" ? { total: 1 } : {}));
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { errors } = await quiet(() => syncQualityScores({ fetchImpl: failing }));
+    const { errors } = await quiet(() => syncQualityScores({ fetchImpl: failing, force: true }));
     assert.ok(
       errors.some((line) => /\[QUALITY_SYNC\] STALE: quality scores are 8\d\.\d h old/.test(line))
     );
@@ -188,11 +189,12 @@ test("D9: the failure count is persisted and survives a restart", async () => {
   assert.equal(readQualitySyncState()!.consecutiveFailures, 0, "a success resets it");
 });
 
-test("retry backoff: 5, 15, 60 min after failures, then daily", () => {
+test("retry backoff: 5, 15, 60 min after failures, then every 6 h (R2, 2026-12-01)", () => {
   assert.equal(nextQualitySyncDelayMs(1), 5 * 60_000);
   assert.equal(nextQualitySyncDelayMs(2), 15 * 60_000);
   assert.equal(nextQualitySyncDelayMs(3), 60 * 60_000);
-  assert.equal(nextQualitySyncDelayMs(4), 86_400_000);
+  assert.equal(nextQualitySyncDelayMs(4), 6 * 3_600_000);
+  assert.equal(nextQualitySyncDelayMs(9), 6 * 3_600_000);
   assert.equal(nextQualitySyncDelayMs(0), 86_400_000);
 });
 

@@ -43,6 +43,19 @@
  * category was fetched and validated. A failed sync keeps the last good rows (never expires them),
  * logs at error level and is visible in getQualityScoreSyncStatus() (state "failing"/"stale",
  * data age in hours) and in each routing decision (qualityAgeHours / qualityStale).
+ *
+ * Reliability (2026-12-01): the /filter endpoint answers a page in 8-43 s and returns sporadic
+ * HTTP 500/502, so one try per page under a 30 s limit failed 9 syncs in a row from 2026-11-29
+ * 19:52Z, each throwing away up to 29 good pages.
+ *   R1: each page gets up to 3 tries (timeouts, network errors, HTTP 408/429/5xx), waits of about
+ *       2 s and 8 s plus jitter or the server's Retry-After (max 60 s), a 60 s limit per try and
+ *       a 12 min limit for the whole sync. Validation stays all-or-nothing.
+ *   R2: after the 5/15/60 min retries a failing feed retries every 6 h, not once a day.
+ *   R3: the publish date and "overall" row total of the last stored snapshot are persisted. While
+ *       a full fetch is under 7 days old, a sync first reads one page; the same date and total
+ *       prove the snapshot is unchanged, so the rows are kept and marked verified now (synced_at)
+ *       instead of refetching about 30 pages. A boot within 24 h of a success waits for the
+ *       daily slot instead of syncing on every restart.
  */
 
 import { isArenaEloSyncEnabled } from "@/shared/utils/featureFlags";
@@ -56,6 +69,7 @@ import {
   getModelIntelligenceSourceSummary,
   readQualitySyncState,
   replaceModelIntelligenceBySource,
+  touchModelIntelligenceSource,
   writeQualitySyncState,
   type ModelIntelligenceEntry,
 } from "./db/modelIntelligence";
@@ -68,15 +82,27 @@ export const LMARENA_FILTER_URL = "https://datasets-server.huggingface.co/filter
 const PAGE_SIZE = 100;
 const MAX_PAGES_PER_CATEGORY = 20;
 const MIN_ROWS_PER_CATEGORY = 20;
-const FETCH_TIMEOUT_MS = 30_000;
+/** R1: limit for one try of one page. */
+export const PAGE_TIMEOUT_MS = 60_000;
+/** R1: tries per page, and the base waits between them (plus up to 25% jitter). */
+export const PAGE_ATTEMPTS = 3;
+export const PAGE_RETRY_DELAYS_MS = [2_000, 8_000];
+/** R1: a Retry-After longer than this is capped (and no wait passes the sync deadline). */
+export const MAX_PAGE_RETRY_WAIT_MS = 60_000;
+/** R1: the whole sync, every page and wait included, must finish within this. */
+export const SYNC_DEADLINE_MS = 12 * 60_000;
+/** R3: the one-page unchanged check is trusted only while the last full fetch is this recent. */
+export const UNCHANGED_CHECK_MAX_AGE_MS = 7 * 86_400_000;
 export { ageHours, QUALITY_STALE_AFTER_HOURS };
 
 /** A snapshot this much smaller than the stored table is refused (the old rows are kept). */
 export const MAX_SNAPSHOT_SHRINK = 0.3;
 /** Kept data older than this logs at error level on every sync attempt. */
 export const QUALITY_LOUD_STALE_HOURS = 72;
-/** Retry delays after a failed sync, then the daily interval. */
+/** Retry delays after a failed sync; after these, QUALITY_RETRY_STEADY_MS until a success. */
 export const QUALITY_RETRY_DELAYS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000];
+/** R2: retry interval for a feed that is still failing after the quick retries. */
+export const QUALITY_RETRY_STEADY_MS = 6 * 60 * 60_000;
 
 export const QUALITY_CATEGORY_PLAN: ReadonlyArray<{ category: string; tasks: string[] }> = [
   { category: "overall", tasks: ["default"] },
@@ -117,8 +143,19 @@ export type FetchLike = (
   ok: boolean;
   status: number;
   statusText?: string;
+  headers?: { get(name: string): string | null };
   text(): Promise<string>;
 }>;
+
+/** R1 seams: the whole-sync deadline and injectable time for tests. */
+export interface PageFetchOptions {
+  /** Epoch ms by which the whole sync must finish. */
+  deadlineAt?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  /** 0..1, for the retry jitter. */
+  random?: () => number;
+}
 
 export interface QualitySyncResult {
   success: boolean;
@@ -130,6 +167,8 @@ export interface QualitySyncResult {
   /** On failure: rows kept from the last good sync. */
   keptRows?: number;
   keptSyncedAt?: string | null;
+  /** R3: the upstream snapshot was verified unchanged; stored rows kept and marked verified now. */
+  unchanged?: boolean;
 }
 
 export interface QualitySyncStatus {
@@ -161,6 +200,9 @@ let lastSuccessAt: string | null = null;
 let lastError: string | null = null;
 let consecutiveFailures = 0;
 let leaderboardPublishDate: string | null = null;
+let overallRowTotal: number | null = null;
+let lastFullSyncAt: string | null = null;
+let nextSyncAt: string | null = null;
 
 /** Test seam: reset module state. */
 export function _resetQualityScoreSyncState(): void {
@@ -172,6 +214,9 @@ export function _resetQualityScoreSyncState(): void {
   lastError = null;
   consecutiveFailures = 0;
   leaderboardPublishDate = null;
+  overallRowTotal = null;
+  lastFullSyncAt = null;
+  nextSyncAt = null;
 }
 
 function errorMessage(error: unknown): string {
@@ -245,30 +290,116 @@ export function parseLeaderboardPage(
   return { rows, total };
 }
 
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** HTTP statuses worth another try: request timeout, rate limit, server-side errors. */
+export function isRetryablePageStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+/** Retry-After as milliseconds (delta-seconds or an HTTP date), or null when absent/invalid. */
+export function parseRetryAfterMs(
+  value: string | null | undefined,
+  now = Date.now()
+): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const at = Date.parse(trimmed);
+  return Number.isFinite(at) ? Math.max(0, at - now) : null;
+}
+
+/**
+ * R1: one leaderboard page with up to PAGE_ATTEMPTS tries. Timeouts, network errors and HTTP
+ * 408/429/5xx are retried; any other status and every shape error (not JSON, partial, wrong
+ * category...) fails at once, because a retry cannot fix a page the sync must not trust.
+ */
+export async function fetchLeaderboardPage(
+  category: string,
+  offset: number,
+  page: number,
+  fetchImpl: FetchLike = fetch as unknown as FetchLike,
+  options: PageFetchOptions = {}
+): Promise<{ rows: LeaderboardRow[]; total: number }> {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? defaultSleep;
+  const random = options.random ?? Math.random;
+  const deadlineAt = options.deadlineAt ?? Number.POSITIVE_INFINITY;
+  const url = leaderboardPageUrl(category, offset);
+  const label = `LMArena leaderboard "${category}" page ${page}`;
+  let lastError: Error | null = null;
+  let attempt = 0;
+  while (attempt < PAGE_ATTEMPTS) {
+    attempt += 1;
+    const remaining = deadlineAt - now();
+    if (remaining <= 0) {
+      throw new Error(
+        `${label}: the quality sync deadline passed` +
+          (lastError ? ` (last error: ${lastError.message})` : "")
+      );
+    }
+    let retryAfterMs: number | null = null;
+    try {
+      const response = await fetchImpl(url, {
+        signal: AbortSignal.timeout(Math.min(PAGE_TIMEOUT_MS, remaining)),
+      });
+      if (response.ok) {
+        const text = await response.text();
+        let json: unknown;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          throw Object.assign(new Error(`${label} is not JSON`), { final: true });
+        }
+        try {
+          return parseLeaderboardPage(json, category);
+        } catch (error) {
+          throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
+            final: true,
+          });
+        }
+      }
+      const httpError = new Error(
+        `${label} returned HTTP ${response.status}${
+          response.statusText ? ` ${response.statusText}` : ""
+        }`
+      );
+      if (!isRetryablePageStatus(response.status)) {
+        throw Object.assign(httpError, { final: true });
+      }
+      lastError = httpError;
+      retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null, now());
+    } catch (error) {
+      if ((error as { final?: boolean } | null)?.final) throw error;
+      // Timeout, network error or an aborted body read: retryable.
+      lastError = new Error(`${label} failed: ${errorMessage(error)}`);
+    }
+    if (attempt >= PAGE_ATTEMPTS) break;
+    const base = PAGE_RETRY_DELAYS_MS[attempt - 1] ?? PAGE_RETRY_DELAYS_MS.at(-1)!;
+    const wait = Math.min(
+      retryAfterMs ?? base + Math.floor(base * 0.25 * random()),
+      MAX_PAGE_RETRY_WAIT_MS
+    );
+    if (wait >= deadlineAt - now()) break;
+    console.warn(
+      `[QUALITY_SYNC] ${lastError!.message}; try ${attempt + 1} of ${PAGE_ATTEMPTS} in ${Math.round(
+        wait / 1000
+      )} s`
+    );
+    await sleep(wait);
+  }
+  throw new Error(`${lastError?.message ?? `${label} failed`} (after ${attempt} tries)`);
+}
+
 export async function fetchLeaderboardCategory(
   category: string,
-  fetchImpl: FetchLike = fetch as unknown as FetchLike
+  fetchImpl: FetchLike = fetch as unknown as FetchLike,
+  options: PageFetchOptions = {}
 ): Promise<LeaderboardRow[]> {
   const rows: LeaderboardRow[] = [];
   let total = Infinity;
   for (let page = 0; page < MAX_PAGES_PER_CATEGORY && rows.length < total; page++) {
-    const url = leaderboardPageUrl(category, rows.length);
-    const response = await fetchImpl(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (!response.ok) {
-      throw new Error(
-        `LMArena leaderboard "${category}" page ${page} returned HTTP ${response.status}${
-          response.statusText ? ` ${response.statusText}` : ""
-        }`
-      );
-    }
-    const text = await response.text();
-    let json: unknown;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      throw new Error(`LMArena leaderboard "${category}" page ${page} is not JSON`);
-    }
-    const parsed = parseLeaderboardPage(json, category);
+    const parsed = await fetchLeaderboardPage(category, rows.length, page, fetchImpl, options);
     total = parsed.total;
     if (parsed.rows.length === 0) break;
     rows.push(...parsed.rows);
@@ -304,12 +435,13 @@ export async function fetchLeaderboardCategory(
 
 /** Every category of the plan, or an error: a sync never replaces data with a partial snapshot. */
 export async function fetchQualityLeaderboards(
-  fetchImpl: FetchLike = fetch as unknown as FetchLike
+  fetchImpl: FetchLike = fetch as unknown as FetchLike,
+  options: PageFetchOptions = {}
 ): Promise<LeaderboardSnapshot> {
   const snapshot: LeaderboardSnapshot = {};
   // Sequential on purpose: anonymous Hugging Face access is rate limited.
   for (const { category } of QUALITY_CATEGORY_PLAN) {
-    snapshot[category] = await fetchLeaderboardCategory(category, fetchImpl);
+    snapshot[category] = await fetchLeaderboardCategory(category, fetchImpl, options);
   }
   return snapshot;
 }
@@ -406,8 +538,45 @@ export function transformQualitySnapshot(
  * Fetch, validate, transform and atomically replace the "lmarena" rows. On any failure the last
  * good rows stay in place and the failure is logged at error level with their age.
  */
+export type QualitySyncOptions = {
+  dryRun?: boolean;
+  fetchImpl?: FetchLike;
+  /** Whole-sync limit (default SYNC_DEADLINE_MS). */
+  deadlineMs?: number;
+  /** Skip the R3 unchanged check and always fetch and validate every category. */
+  force?: boolean;
+} & Omit<PageFetchOptions, "deadlineAt">;
+
+/**
+ * R3: one page of "overall" proves the stored snapshot is still the upstream one when its publish
+ * date and row total match what the last full fetch stored, and that fetch is under
+ * UNCHANGED_CHECK_MAX_AGE_MS old. Returns false (do a full fetch) when any of that is unknown.
+ */
+async function upstreamUnchanged(
+  fetchImpl: FetchLike | undefined,
+  pageOptions: PageFetchOptions,
+  storedRows: number
+): Promise<boolean> {
+  const nowMs = (pageOptions.now ?? Date.now)();
+  const fullAt = lastFullSyncAt ? Date.parse(lastFullSyncAt) : NaN;
+  if (
+    storedRows === 0 ||
+    !leaderboardPublishDate ||
+    overallRowTotal === null ||
+    !Number.isFinite(fullAt) ||
+    nowMs - fullAt > UNCHANGED_CHECK_MAX_AGE_MS
+  ) {
+    return false;
+  }
+  const category = QUALITY_CATEGORY_PLAN[0].category;
+  const probe = await fetchLeaderboardPage(category, 0, 0, fetchImpl, pageOptions);
+  if (probe.rows.length === 0) return false;
+  const dates = new Set(probe.rows.map((row) => row.publishDate));
+  return dates.size === 1 && dates.has(leaderboardPublishDate) && probe.total === overallRowTotal;
+}
+
 export async function syncQualityScores(
-  options: { dryRun?: boolean; fetchImpl?: FetchLike } = {}
+  options: QualitySyncOptions = {}
 ): Promise<QualitySyncResult> {
   if (syncInProgress) {
     return {
@@ -422,11 +591,38 @@ export async function syncQualityScores(
   lastAttemptAt = new Date().toISOString();
   loadPersistedState();
   logIfLoudStale();
+  const pageOptions: PageFetchOptions = {
+    sleep: options.sleep,
+    now: options.now,
+    random: options.random,
+    deadlineAt: (options.now ?? Date.now)() + (options.deadlineMs ?? SYNC_DEADLINE_MS),
+  };
   try {
-    const snapshot = await fetchQualityLeaderboards(options.fetchImpl);
+    const stored = getModelIntelligenceSourceSummary(QUALITY_SOURCE);
+    if (!options.force && (await upstreamUnchanged(options.fetchImpl, pageOptions, stored.rows))) {
+      if (!options.dryRun) {
+        touchModelIntelligenceSource(QUALITY_SOURCE);
+        lastSuccessAt = new Date().toISOString();
+        lastError = null;
+        consecutiveFailures = 0;
+        persistState();
+      }
+      console.log(
+        `[QUALITY_SYNC] ${options.dryRun ? "would keep" : "verified unchanged, kept"} ${stored.rows} quality rows for ${stored.models} model keys (LMArena leaderboard ${leaderboardPublishDate})`
+      );
+      return {
+        success: true,
+        source: QUALITY_SOURCE,
+        modelCount: stored.models,
+        rowCount: stored.rows,
+        ...(leaderboardPublishDate && { leaderboardPublishDate }),
+        unchanged: true,
+      };
+    }
+    const snapshot = await fetchQualityLeaderboards(options.fetchImpl, pageOptions);
     const entries = transformQualitySnapshot(snapshot);
     if (entries.length === 0) throw new Error("LMArena snapshot produced no quality rows");
-    const current = getModelIntelligenceSourceSummary(QUALITY_SOURCE).rows;
+    const current = stored.rows;
     if (current > 0 && entries.length < current * (1 - MAX_SNAPSHOT_SHRINK)) {
       throw new Error(
         `LMArena snapshot has ${entries.length} rows, more than ${MAX_SNAPSHOT_SHRINK * 100}% below the stored ${current}; refusing it`
@@ -437,9 +633,11 @@ export async function syncQualityScores(
     if (!options.dryRun) {
       replaceModelIntelligenceBySource(QUALITY_SOURCE, entries);
       lastSuccessAt = new Date().toISOString();
+      lastFullSyncAt = lastSuccessAt;
       lastError = null;
       consecutiveFailures = 0;
       leaderboardPublishDate = publishDate;
+      overallRowTotal = snapshot[QUALITY_CATEGORY_PLAN[0].category]?.length ?? null;
       persistState();
     }
     console.log(
@@ -496,6 +694,9 @@ function loadPersistedState(): void {
     consecutiveFailures = Math.max(consecutiveFailures, state.consecutiveFailures);
     lastError = lastError ?? state.lastError;
     lastSuccessAt = lastSuccessAt ?? state.lastSuccessAt;
+    leaderboardPublishDate = leaderboardPublishDate ?? state.leaderboardPublishDate ?? null;
+    overallRowTotal = overallRowTotal ?? state.overallRowTotal ?? null;
+    lastFullSyncAt = lastFullSyncAt ?? state.lastFullSyncAt ?? null;
   } catch (error) {
     console.error(`[QUALITY_SYNC] could not read the persisted sync state: ${errorMessage(error)}`);
   }
@@ -508,7 +709,15 @@ export function _reloadPersistedForTest(): void {
 
 function persistState(): void {
   try {
-    writeQualitySyncState({ consecutiveFailures, lastError, lastAttemptAt, lastSuccessAt });
+    writeQualitySyncState({
+      consecutiveFailures,
+      lastError,
+      lastAttemptAt,
+      lastSuccessAt,
+      leaderboardPublishDate,
+      overallRowTotal,
+      lastFullSyncAt,
+    });
   } catch (error) {
     console.error(`[QUALITY_SYNC] could not persist the sync state: ${errorMessage(error)}`);
   }
@@ -538,17 +747,40 @@ export function isQualityScoreSyncInProgress(): boolean {
  * running, 200 on success, 502 on failure. Independent of the Arena feed.
  */
 export async function manualQualitySync(
-  options: { dryRun?: boolean; fetchImpl?: FetchLike } = {}
+  options: QualitySyncOptions = {}
 ): Promise<{ httpStatus: 200 | 409 | 502; result: QualitySyncResult | { inProgress: true } }> {
   if (syncInProgress) return { httpStatus: 409, result: { inProgress: true } };
   const result = await syncQualityScores(options);
   return { httpStatus: result.success ? 200 : 502, result };
 }
 
-/** Delay before the next attempt: retry quickly after failures, else the daily interval. */
+/**
+ * Delay before the next attempt: the daily interval after a success; after failures 5, 15 and
+ * 60 min, then (R2) every 6 h until a sync succeeds (never longer than the daily interval).
+ */
 export function nextQualitySyncDelayMs(failures = consecutiveFailures): number {
   if (failures <= 0) return SYNC_INTERVAL_MS;
-  return QUALITY_RETRY_DELAYS_MS[failures - 1] ?? SYNC_INTERVAL_MS;
+  return (
+    QUALITY_RETRY_DELAYS_MS[failures - 1] ?? Math.min(QUALITY_RETRY_STEADY_MS, SYNC_INTERVAL_MS)
+  );
+}
+
+/**
+ * R3: delay of the first sync after a (re)start. Within one interval of a persisted success, with
+ * no failure since and rows stored, wait for that success's next daily slot instead of fetching
+ * again on every restart. Otherwise (failing, never synced, no rows, unreadable state) sync now.
+ */
+export function initialQualitySyncDelayMs(now = Date.now()): number {
+  loadPersistedState();
+  if (consecutiveFailures > 0 || !lastSuccessAt) return 0;
+  const last = Date.parse(lastSuccessAt);
+  if (!Number.isFinite(last)) return 0;
+  try {
+    if (getModelIntelligenceSourceSummary(QUALITY_SOURCE).rows === 0) return 0;
+  } catch {
+    return 0;
+  }
+  return Math.max(0, Math.min(SYNC_INTERVAL_MS, last + SYNC_INTERVAL_MS - now));
 }
 
 function syncEnabled(): boolean {
@@ -596,10 +828,7 @@ export function getQualityScoreSyncStatus(now = Date.now()): QualitySyncStatus {
     lastError: summaryError ?? lastError,
     consecutiveFailures,
     intervalMs: SYNC_INTERVAL_MS,
-    nextSync:
-      syncTimer && lastAttemptAt
-        ? new Date(Date.parse(lastAttemptAt) + nextQualitySyncDelayMs()).toISOString()
-        : null,
+    nextSync: syncTimer ? nextSyncAt : null,
   };
 }
 
@@ -623,8 +852,13 @@ export async function initQualityScoreSync(): Promise<boolean> {
     return false;
   }
   if (syncTimer) return true;
-  // Self-rescheduling: after a failure retry in 5 min, 15 min, 60 min, then daily; after a
+  // Self-rescheduling: after a failure retry in 5 min, 15 min, 60 min, then every 6 h; after a
   // success, daily. The failure count survives restarts (key_value qualityScoreSync/state).
+  const schedule = (delayMs: number) => {
+    nextSyncAt = new Date(Date.now() + delayMs).toISOString();
+    syncTimer = setTimeout(run, delayMs);
+    (syncTimer as { unref?: () => void }).unref?.();
+  };
   const run = () => {
     syncQualityScores()
       .catch((error) => {
@@ -632,12 +866,16 @@ export async function initQualityScoreSync(): Promise<boolean> {
       })
       .finally(() => {
         if (!syncActive) return;
-        syncTimer = setTimeout(run, nextQualitySyncDelayMs());
-        (syncTimer as { unref?: () => void }).unref?.();
+        schedule(nextQualitySyncDelayMs());
       });
   };
   syncActive = true;
-  syncTimer = setTimeout(run, 0);
-  (syncTimer as { unref?: () => void }).unref?.();
+  const initialDelay = initialQualitySyncDelayMs();
+  if (initialDelay > 0) {
+    console.log(
+      `[QUALITY_SYNC] last success ${lastSuccessAt}; next sync in ${(initialDelay / 3_600_000).toFixed(1)} h (no sync on restart)`
+    );
+  }
+  schedule(initialDelay);
   return true;
 }

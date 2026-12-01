@@ -220,6 +220,7 @@ test("a failed sync keeps the last good rows, logs at error level and reports fa
   try {
     const result = await syncQualityScores({
       fetchImpl: fakeServer({ failCategory: "math" }).fetch,
+      force: true, // full fetch: the R3 one-page unchanged check would skip "math"
     });
     assert.equal(result.success, false);
     assert.match(result.error!, /"math" page 0 returned HTTP 404/);
