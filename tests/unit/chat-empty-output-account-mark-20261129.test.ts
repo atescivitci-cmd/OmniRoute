@@ -58,13 +58,14 @@ async function run(replies: Reply[], flag: boolean) {
     const which = auth.includes("sk-acct-first") ? 0 : 1;
     seen.push(names[which]);
     return replies[which] === "empty"
-      ? // finish_reason "length" passes the raw empty-content check, so the reply reaches the
-        // translated-output check (the branch the 11-27 incident took).
+      ? // finish_reason "tool_calls" with no tool call passes the raw empty-content check, so the
+        // reply reaches the translated-output check (the branch the 11-27 incident took). Since
+        // 13b (2026-12-01) "length" is a valid token-limit stop and no longer reaches it.
         Response.json({
           id: "empty",
           object: "chat.completion",
           choices: [
-            { index: 0, message: { role: "assistant", content: "" }, finish_reason: "length" },
+            { index: 0, message: { role: "assistant", content: "" }, finish_reason: "tool_calls" },
           ],
           usage: { prompt_tokens: 3, completion_tokens: 0, total_tokens: 3 },
         })

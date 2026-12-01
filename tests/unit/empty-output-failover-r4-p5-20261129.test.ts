@@ -204,9 +204,13 @@ async function chatCoreEmpty(): Promise<{ status: number; response: Response }> 
     response: Response.json({
       id: "empty",
       object: "chat.completion",
-      // finish_reason "length" passes the raw empty-content check, so the reply reaches the
-      // translated-output check, which is the branch the 11-27 incident took.
-      choices: [{ index: 0, message: { role: "assistant", content: "" }, finish_reason: "length" }],
+      // finish_reason "tool_calls" with no tool call passes the raw empty-content check, so the
+      // reply reaches the translated-output check, which is the branch the 11-27 incident took.
+      // ("length" no longer works here: since 13b, 2026-12-01, a reply that stopped at the token
+      // limit is a valid reply even when empty.)
+      choices: [
+        { index: 0, message: { role: "assistant", content: "" }, finish_reason: "tool_calls" },
+      ],
       usage: { prompt_tokens: 3, completion_tokens: 0, total_tokens: 3 },
     }),
     url: "https://fixture.invalid",

@@ -1334,8 +1334,8 @@ async function handleSingleModelChat(
   ) {
     let archive;
     try {
-      archive =
-        await import("file:///opt/homebrew/lib/node_modules/omniroute/open-sse/services/localArchiveContinuation.mjs");
+      // Relative, so the bundler includes it (an absolute file:// URL cannot load in the bundle).
+      archive = await import("../../../open-sse/services/localArchiveContinuation.mjs");
       const archiveRequest = prepareLocalArchiveRequest(body);
       const prepared = await archive.prepareResidentContinuation(
         archiveRequest.body,
