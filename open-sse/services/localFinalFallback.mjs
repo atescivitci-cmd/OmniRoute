@@ -6,6 +6,7 @@ import {
   assertNativeCapacity,
   assertArchiveEndpoint,
   assertSameCapacity,
+  withResidentModel,
   MAX_CONTEXT,
 } from "./localContext.mjs";
 export const LOCAL_MODEL = "qwen3.6:35b-a3b";
@@ -364,15 +365,17 @@ export async function executeNativeLocal(input, executor, fetcher = fetch) {
         )
       ).inferWithArchive(request, input, url, fetcher);
     else {
-      assertSameCapacity(
+      const live = assertSameCapacity(
         capacity,
         await readResidentCapacity(origin.origin, fetcher, input.signal)
       );
       assertNativeCapacity(request, capacity);
+      // Send under the name that is resident now (an alias of the pinned weights is the same
+      // model), so Ollama reuses the loaded runner instead of loading a second copy by name.
       response = await fetcher(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request),
+        body: JSON.stringify(withResidentModel(request, live)),
         signal: input.signal,
       });
     }

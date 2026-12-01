@@ -1,6 +1,12 @@
 // Capacity comes only from the configured loopback Ollama server's resident
 // model metadata. Never infer resource admission from a model's advertised max.
 export const LOCAL_MODEL = "qwen3.6:35b-a3b";
+// Manifest digest of the pinned weights (same value localTokenBudget.mjs trusts). An Ollama alias
+// with this digest (e.g. `ollama cp` to cammy-chat:latest) is the same model; sending the request
+// under the alias reuses the loaded runner instead of loading a second ~23 GB copy by name.
+export const LOCAL_MODEL_DIGEST =
+  "07d35212591fc27746f0a317c975a6d68754fb38e9053d82e25f06057af28522";
+const RESIDENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,127}$/;
 export const MAX_CONTEXT = 262144;
 export const CONTEXT_MARGIN = 8192;
 export const DEFAULT_LOCAL_ORIGIN = "http://127.0.0.1:11434";
@@ -51,6 +57,15 @@ export function validateCapacity(value, origin) {
     !/^[a-f0-9]{64}$/.test(value.digest ?? "")
   )
     throw capacityUnavailable("invalid_resident_metadata");
+  const alias = value.residentName !== undefined && value.residentName !== LOCAL_MODEL;
+  if (
+    alias &&
+    (typeof value.residentName !== "string" ||
+      !RESIDENT_NAME.test(value.residentName) ||
+      value.residentName.includes("..") ||
+      value.digest !== LOCAL_MODEL_DIGEST)
+  )
+    throw capacityUnavailable("invalid_resident_metadata");
   const safeOrigin = loopbackOrigin(value.origin);
   if (origin && safeOrigin !== loopbackOrigin(origin))
     throw capacityUnavailable("resident_endpoint_changed");
@@ -59,7 +74,15 @@ export function validateCapacity(value, origin) {
     context: value.context,
     digest: value.digest,
     origin: safeOrigin,
+    ...(alias ? { residentName: value.residentName } : {}),
   });
+}
+// The name to send to Ollama. Identity (capacity.model) stays LOCAL_MODEL everywhere else.
+export function residentModelName(capacity) {
+  return validateCapacity(capacity).residentName ?? LOCAL_MODEL;
+}
+export function withResidentModel(request, capacity) {
+  return { ...request, model: residentModelName(capacity) };
 }
 export async function readResidentCapacity(origin = DEFAULT_LOCAL_ORIGIN, fetcher = fetch, signal) {
   signal?.throwIfAborted();
@@ -86,7 +109,10 @@ export async function readResidentCapacity(origin = DEFAULT_LOCAL_ORIGIN, fetche
   signal?.throwIfAborted();
   if (!Array.isArray(data?.models)) throw capacityUnavailable("invalid_resident_metadata");
   const matches = data.models.filter(
-    (m) => m && typeof m === "object" && (m.name ?? m.model) === LOCAL_MODEL
+    (m) =>
+      m &&
+      typeof m === "object" &&
+      ((m.name ?? m.model) === LOCAL_MODEL || m.digest === LOCAL_MODEL_DIGEST)
   );
   if (matches.length === 0) throw capacityUnavailable("model_not_resident");
   if (matches.length > 1) throw capacityUnavailable("model_residency_ambiguous");
@@ -96,6 +122,7 @@ export async function readResidentCapacity(origin = DEFAULT_LOCAL_ORIGIN, fetche
     context: model.context_length,
     digest: model.digest,
     origin: safeOrigin,
+    residentName: model.name ?? model.model,
   });
 }
 

@@ -12,6 +12,7 @@ import {
   waitForResidentCapacity,
   validateCapacity,
   assertSameCapacity,
+  withResidentModel,
   loopbackOrigin,
   assertArchiveEndpoint,
   MAX_CONTEXT,
@@ -919,7 +920,8 @@ export async function inferWithArchive(
     const init = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(current),
+      // The resident name just verified (an alias of the pinned weights is the same model).
+      body: JSON.stringify(withResidentModel(current, live)),
       signal: input.signal,
     };
     const response = context.tokenized
