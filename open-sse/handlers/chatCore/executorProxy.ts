@@ -19,6 +19,24 @@ import {
   wrapExecutorWithCliproxyapiCredentials,
 } from "./cliproxyapiCredentials.ts";
 import { buildFixedFallbackExecute } from "./fallbackWrapperExecute.ts";
+import { hasRoutingTransportAttempt } from "../../services/routingTransportContext.ts";
+
+// Fallback-mode wrapper -> the native executor it wraps.
+const FALLBACK_WRAPPED_NATIVE = new WeakMap<object, object>();
+
+/**
+ * True when `executor` is the provider's own native executor, or its fallback-mode wrapper while a
+ * central routing attempt is active. Inside an attempt the wrapper runs ONLY the native executor
+ * (buildFixedFallbackExecute: `if (hasRoutingTransportAttempt()) return nativeExec.execute(input)`),
+ * so the reply is the native reply. Native-evidence rules still check host and redirect.
+ * Live gap (2026-12-01): `claude` runs in fallback mode, so `executor === native` was false and the
+ * exact Anthropic model-404 refusal was never marked (730d6fbe stopped after one attempt).
+ */
+export function isNativeExecutorForAttempt(executor: unknown, native: unknown): boolean {
+  if (!executor || !native) return false;
+  if (executor === native) return true;
+  return FALLBACK_WRAPPED_NATIVE.get(executor as object) === native && hasRoutingTransportAttempt();
+}
 
 type LoggerLike =
   | {
@@ -124,6 +142,7 @@ export async function resolveExecutorWithProxy(
   // buildFixedFallbackExecute preserves the primary outcome whenever the secondary retry
   // does not genuinely succeed.
   const wrapper = Object.create(nativeExec);
+  FALLBACK_WRAPPED_NATIVE.set(wrapper, nativeExec);
   wrapper.execute = buildFixedFallbackExecute(
     nativeExec as never,
     proxyExec as never,

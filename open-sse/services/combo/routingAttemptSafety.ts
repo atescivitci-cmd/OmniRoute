@@ -1083,6 +1083,18 @@ export function createRoutingAttemptGuard(options: {
             priorFailure = result;
             return result;
           }
+          // PAYLOAD_TOO_LARGE_ADVANCE_V1: a 413 is the upstream refusing the request entity before
+          // any generation (live: Groq "Request too large ... tokens per minute (TPM): Limit 8000",
+          // five Codex tool requests stopped 2026-12-01 11:49Z), so nothing ran and another target
+          // is safe for plain and tool requests. The model is not re-picked for this request: the
+          // same body would be refused again. Provider-bound state never reaches here.
+          if (result.status === 413) {
+            rejectedModels.add(model);
+            rejected.add(key);
+            emit({ event: "payload_too_large_advance", model: safeId(model), status: 413 });
+            priorFailure = result;
+            return result;
+          }
           if ([400, 401, 403, 422, 499].includes(result.status))
             return stop(result, "request_rejected");
           // A rejection status is affirmative nonexecution for ordinary text;
