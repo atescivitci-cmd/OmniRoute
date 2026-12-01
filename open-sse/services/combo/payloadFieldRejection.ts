@@ -16,10 +16,22 @@
 const PAYLOAD_FIELD_REJECTION_PATTERN =
   /\binvalid json payload received\.\s*unknown name\s+"[^"\n]{1,200}"[^\n]{0,600}?\bcannot find field\b/i;
 
+/**
+ * The same holds for a 400 that refuses a parameter COMBINATION in the payload at validation
+ * (live: Groq "json mode cannot be combined with tool/function calling", 2026-11-30 22:18Z and
+ * 2026-12-01 16:31Z, both stopping a Codex tool request): refused before generation or any tool
+ * run. Exact text only; no provider or model names.
+ */
+const PARAMETER_COMBINATION_REJECTION_PATTERN =
+  /\bjson mode cannot be combined with tool\/function calling\b/i;
+
 const MAX_SCANNED_CHARS = 2000;
 
 export function isPayloadFieldRejectionText(text: unknown): boolean {
   if (typeof text !== "string" || text.length === 0) return false;
   const scanned = text.length > MAX_SCANNED_CHARS ? text.slice(0, MAX_SCANNED_CHARS) : text;
-  return PAYLOAD_FIELD_REJECTION_PATTERN.test(scanned);
+  return (
+    PAYLOAD_FIELD_REJECTION_PATTERN.test(scanned) ||
+    PARAMETER_COMBINATION_REJECTION_PATTERN.test(scanned)
+  );
 }

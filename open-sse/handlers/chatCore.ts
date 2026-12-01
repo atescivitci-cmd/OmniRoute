@@ -282,7 +282,10 @@ import { wrapReadableStreamWithFinalize } from "./chatCore/streamFinalize.ts";
 import { buildCacheUsageLogMeta } from "./chatCore/cacheUsageMeta.ts";
 import { buildExecutorClientHeaders } from "./chatCore/executorClientHeaders.ts";
 import { resolveExecutionCredentials as resolveExecutionCredentialsFor } from "./chatCore/executionCredentials.ts";
-import { resolveExecutorWithProxy as resolveExecutorWithProxyFor } from "./chatCore/executorProxy.ts";
+import {
+  resolveExecutorWithProxy as resolveExecutorWithProxyFor,
+  isNativeExecutorForAttempt,
+} from "./chatCore/executorProxy.ts";
 import type { ClaudeMessage } from "./chatCore/claudeMessageTypes.ts";
 import { normalizeClaudeUpstreamMessages as normalizeClaudeUpstreamMessagesFor } from "./chatCore/claudeUpstreamMessages.ts";
 import {
@@ -4037,6 +4040,14 @@ async function handleChatCoreRequest({
       upstreamErrorCode || (error instanceof Error && error.name ? error.name : "upstream_error")
     );
     console.log(`${COLORS.red}[ERROR] ${failureMessage}${COLORS.reset}`);
+    // LOCAL_QUEUE_NONDISPATCH_V1: our own rate-limit queue refused the request before dispatch
+    // (queue wait budget exceeded, or queue full at admission), so nothing reached the provider
+    // and the routing owner may move on, for tool requests too. Live: two terminal-claude tool
+    // requests stopped on RATE_LIMIT_QUEUE_TIMEOUT 503 (2026-12-01 02:41Z). Not the wedged-queue
+    // reset or the execution timeout, which can follow a dispatch.
+    const localQueueNonDispatch =
+      !isRequestAborted &&
+      (errorCode === "RATE_LIMIT_QUEUE_TIMEOUT" || errorCode === "RATE_LIMIT_QUEUE_FULL");
     if (stream && upstreamErrorCode) {
       const result = createStreamingErrorResult(
         failureStatus,
@@ -4044,19 +4055,22 @@ async function handleChatCoreRequest({
         upstreamErrorCode,
         upstreamErrorType
       );
+      if (localQueueNonDispatch) markKnownNonDispatch(result.response);
       return {
         ...result,
         errorType: upstreamErrorType,
         errorCode: upstreamErrorCode,
       };
     }
-    return createErrorResult(
+    const failure = createErrorResult(
       failureStatus,
       failureMessage,
       null,
       upstreamErrorCode,
       upstreamErrorType
     );
+    if (localQueueNonDispatch) markKnownNonDispatch(failure.response);
+    return failure;
   }
   let upstreamErrorParsed = false;
   let parsedStatusCode = providerResponse.status;
@@ -4595,7 +4609,7 @@ async function handleChatCoreRequest({
       isModel404FailoverEnabled() &&
       isAnthropicModelNotFound({
         provider,
-        nativeExecutor: executor === getAccountNativeExecutor(provider),
+        nativeExecutor: isNativeExecutorForAttempt(executor, getAccountNativeExecutor(provider)),
         status: statusCode,
         endpoint: providerUrl,
         responseUrl: providerResponse.url,
