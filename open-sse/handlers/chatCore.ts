@@ -15,6 +15,11 @@ import {
   isEmptyOutputFailoverEnabled,
 } from "../services/combo/emptyOutputFailover.ts";
 import {
+  ANTHROPIC_MODEL_NOT_FOUND_CODE,
+  isAnthropicModelNotFound,
+  isModel404FailoverEnabled,
+} from "../services/combo/anthropicModelNotFound.ts";
+import {
   keyLimitTargetRefusal,
   type KeyUsageLimitMarker,
 } from "../services/keyLimitFallThrough.ts";
@@ -4575,6 +4580,45 @@ async function handleChatCoreRequest({
         "Selected account does not support this model.",
         null,
         ACCOUNT_MODEL_INELIGIBLE_CODE,
+        "invalid_request_error"
+      );
+      markDefiniteRejection(rejected.response);
+      return rejected;
+    }
+
+    // ROUTING_MODEL_404_FAILOVER (default off, combo/anthropicModelNotFound.ts): Anthropic's own
+    // exact "model: <id>" not_found_error is refused before any generation, so the attempt owner
+    // may move a tool request to the next target. Exact native evidence only; never derived from
+    // a client or relay error code.
+    if (
+      routingAttemptToken &&
+      isModel404FailoverEnabled() &&
+      isAnthropicModelNotFound({
+        provider,
+        nativeExecutor: executor === getAccountNativeExecutor(provider),
+        status: statusCode,
+        endpoint: providerUrl,
+        responseUrl: providerResponse.url,
+        redirected: providerResponse.redirected,
+        errorType: upstreamErrorType,
+        message,
+        model: currentModel,
+      })
+    ) {
+      persistAttemptLogs({
+        status: statusCode,
+        error: errMsg,
+        providerRequest: finalBody || translatedBody,
+        providerResponse: upstreamErrorBody,
+        clientResponse: buildErrorBody(statusCode, errMsg),
+        cacheSource: "upstream",
+      });
+      persistFailureUsage(statusCode, ANTHROPIC_MODEL_NOT_FOUND_CODE);
+      const rejected = createErrorResult(
+        404,
+        "The selected model is not available from this provider right now.",
+        null,
+        ANTHROPIC_MODEL_NOT_FOUND_CODE,
         "invalid_request_error"
       );
       markDefiniteRejection(rejected.response);
