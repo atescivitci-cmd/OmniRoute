@@ -317,21 +317,37 @@ export function getQualityScoreByKeys(
 /** Row count and sync-time range of one source; zero rows gives nulls. */
 export function getModelIntelligenceSourceSummary(source: string): {
   rows: number;
+  models: number;
   oldestSyncedAt: string | null;
   newestSyncedAt: string | null;
 } {
   const db = getDbInstance();
   const row = db
     .prepare(
-      `SELECT COUNT(*) AS n, MIN(synced_at) AS oldest, MAX(synced_at) AS newest
+      `SELECT COUNT(*) AS n, COUNT(DISTINCT model) AS models, MIN(synced_at) AS oldest,
+              MAX(synced_at) AS newest
        FROM model_intelligence WHERE source = ?`
     )
-    .get(source) as { n?: number; oldest?: string | null; newest?: string | null } | undefined;
+    .get(source) as
+    { n?: number; models?: number; oldest?: string | null; newest?: string | null } | undefined;
   return {
     rows: Number(row?.n ?? 0),
+    models: Number(row?.models ?? 0),
     oldestSyncedAt: row?.oldest ?? null,
     newestSyncedAt: row?.newest ?? null,
   };
+}
+
+/**
+ * Mark every row of `source` as verified against its upstream now (synced_at = now) without
+ * changing any score. Used when a sync proves the upstream snapshot is unchanged, so data age
+ * means "last verified", the same meaning a full replacement gives it. Returns rows touched.
+ */
+export function touchModelIntelligenceSource(source: string): number {
+  if (!source) throw new Error("MODEL_INTELLIGENCE_TOUCH_EMPTY_SOURCE");
+  return getDbInstance()
+    .prepare("UPDATE model_intelligence SET synced_at = datetime('now') WHERE source = ?")
+    .run(source).changes;
 }
 
 /**
@@ -373,6 +389,12 @@ export interface QualitySyncPersistedState {
   lastError: string | null;
   lastAttemptAt: string | null;
   lastSuccessAt: string | null;
+  /** Publish date of the last fully fetched and stored snapshot (YYYY-MM-DD). */
+  leaderboardPublishDate?: string | null;
+  /** num_rows_total of the "overall" category in that snapshot. */
+  overallRowTotal?: number | null;
+  /** When the last full fetch-and-replace succeeded (a verified-unchanged sync does not set it). */
+  lastFullSyncAt?: string | null;
 }
 
 /** Read the persisted quality-sync state; a missing or unreadable row gives null. */
@@ -389,6 +411,12 @@ export function readQualitySyncState(): QualitySyncPersistedState | null {
     lastError: typeof parsed.lastError === "string" ? parsed.lastError : null,
     lastAttemptAt: typeof parsed.lastAttemptAt === "string" ? parsed.lastAttemptAt : null,
     lastSuccessAt: typeof parsed.lastSuccessAt === "string" ? parsed.lastSuccessAt : null,
+    leaderboardPublishDate:
+      typeof parsed.leaderboardPublishDate === "string" ? parsed.leaderboardPublishDate : null,
+    overallRowTotal: Number.isSafeInteger(parsed.overallRowTotal)
+      ? Number(parsed.overallRowTotal)
+      : null,
+    lastFullSyncAt: typeof parsed.lastFullSyncAt === "string" ? parsed.lastFullSyncAt : null,
   };
 }
 
