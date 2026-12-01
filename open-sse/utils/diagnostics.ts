@@ -154,6 +154,28 @@ export function synthResponsesFailure(reason?: MalformedReason): string {
 }
 
 /**
+ * 13b (2026-12-01): the reply stopped because it reached the caller's token limit. That is the
+ * outcome the caller asked for, empty or not, so it is never malformed: Anthropic answers a
+ * max_tokens:1 request with content [] and stop_reason "max_tokens", OpenAI with content "" and
+ * finish_reason "length". Same rule as isEmptyContentResponse on the raw body. Live: Claude Code's
+ * max_tokens:1 probe got a 502 and the combo then tried every other model (2026-11-30 23:42Z).
+ */
+function stoppedAtTokenLimit(body: Record<string, unknown>): boolean {
+  if (body.object === "response") {
+    const details = body.incomplete_details as Record<string, unknown> | null | undefined;
+    return body.status === "incomplete" && details?.reason === "max_output_tokens";
+  }
+  if (body.type === "message") return body.stop_reason === "max_tokens";
+  return (
+    Array.isArray(body.choices) &&
+    body.choices.length > 0 &&
+    (body.choices as unknown[]).every(
+      (choice) => (choice as Record<string, unknown> | null)?.finish_reason === "length"
+    )
+  );
+}
+
+/**
  * Decide whether a *translated* non-streaming body is malformed for the client.
  *
  * Returns a reason string ("empty_choices" | "no_terminal") when the body is
@@ -172,11 +194,15 @@ export function synthResponsesFailure(reason?: MalformedReason): string {
  * - Claude Messages shape (type:"message" + content[]) is checked directly,
  *   since a Claude client receives the body in that shape (no
  *   `choices`/`object:"response"`).
+ * - A reply that stopped at the token limit is valid even when empty (see
+ *   stoppedAtTokenLimit).
  */
 export function detectMalformedNonStream(resp: unknown): MalformedReason | null {
   if (!resp || typeof resp !== "object") return "empty_choices";
 
   const body = resp as Record<string, unknown>;
+
+  if (stoppedAtTokenLimit(body)) return null;
 
   // ── Responses API shape ──
   if (body.object === "response") {

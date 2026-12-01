@@ -855,9 +855,9 @@ export class DefaultExecutor extends BaseExecutor {
 
   async execute(input: ExecuteInput) {
     if (this.provider === "ollama-local" && input.model === "qwen3.6:35b-a3b") {
-      return (
-        await import("file:///opt/homebrew/lib/node_modules/omniroute/open-sse/services/localFinalFallback.mjs")
-      ).executeNativeLocal(input, this);
+      // Relative, so the bundler includes it. An absolute file:// URL compiled into an external
+      // require() of the URL string and failed every call (13b, 2026-12-01).
+      return (await import("../services/localFinalFallback.mjs")).executeNativeLocal(input, this);
     }
     // #6846 Phase 1: per-connection concurrency cap for nvidia — no-op for every
     // other provider (returns null immediately, no semaphore key allocated).
