@@ -36,11 +36,42 @@ function sourceFiles(dir: string): string[] {
   return out;
 }
 
-test("no runtime source imports a module through an absolute file:// URL", () => {
+/**
+ * An absolute file:// dynamic import is only safe when the bundler leaves it alone
+ * (webpackIgnore): then Node's native import() loads the URL. Without the marker the bundler turns
+ * it into an external require() of the URL string, which can never resolve (the 13b bug).
+ * localFinalFallback.mjs keeps one deliberate webpackIgnore import of the archive module; its
+ * store is file-based (signing key and archives on disk), so a second module instance is safe.
+ */
+const FILE_URL_IMPORT = /(import|require)\(\s*((?:\/\*[\s\S]*?\*\/\s*)*)["'`]file:\/\//g;
+
+function bundledFileUrlImports(text: string): number {
+  let count = 0;
+  for (const match of text.matchAll(FILE_URL_IMPORT)) {
+    const native = match[1] === "import" && /webpackIgnore:\s*true/.test(match[2] ?? "");
+    if (!native) count += 1;
+  }
+  return count;
+}
+
+test("the rule catches the 13b form and allows a webpackIgnore native import", () => {
+  assert.equal(
+    bundledFileUrlImports('await import("file:///opt/x/localFinalFallback.mjs")'),
+    1,
+    "the pre-fix executor form"
+  );
+  assert.equal(bundledFileUrlImports('require("file:///opt/x/a.mjs")'), 1);
+  assert.equal(
+    bundledFileUrlImports('await import(\n  /* webpackIgnore: true */ "file:///opt/x/a.mjs"\n)'),
+    0
+  );
+  assert.equal(bundledFileUrlImports('await import("../services/a.mjs")'), 0);
+});
+
+test("no runtime source has a file:// import the bundler would turn into require()", () => {
   const offenders: string[] = [];
   for (const file of [...sourceFiles("open-sse"), ...sourceFiles("src")]) {
-    const text = fs.readFileSync(path.join(ROOT, file), "utf8");
-    if (/import\(\s*["'`]file:\/\//.test(text) || /require\(\s*["'`]file:\/\//.test(text)) {
+    if (bundledFileUrlImports(fs.readFileSync(path.join(ROOT, file), "utf8")) > 0) {
       offenders.push(file);
     }
   }
