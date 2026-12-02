@@ -816,11 +816,9 @@ export async function resolveAutoStrategyOrder(
               entry.factors.tiered?.expectedMs != null
                 ? ("measured" as const)
                 : entry.factors.tiered?.estimateMs != null
-                  ? entry.factors.tiered.speedSource === "provider_class_median"
-                    ? ("provider" as const)
-                    : entry.factors.tiered.speedSource === "own_any_class"
-                      ? ("model_any_class" as const)
-                      : ("pool" as const)
+                  ? entry.factors.tiered.speedSource === "own_any_class"
+                    ? ("model_any_class" as const)
+                    : ("pool" as const)
                   : null,
           })),
         };

@@ -925,13 +925,12 @@ test("an unmeasured model known slow in other classes is not given a fast estima
   setFlags({});
 });
 
-test("evidence floor: off by default; on, one slot per provider for its best-quality unmeasured model", async () => {
+test("evidence floor: off by default; on, every unmeasured model that clears the floor is an equal candidate, whatever its provider", async () => {
   clearRows();
   setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
-  speed(OPUS, 9_000, "c0s");
-  // Unmeasured: HAIKU and the codex model are proven and clear the floor; FLASH too.
-  const SOL: Pair = ["codex", "gpt-5.6-sol"];
-  const pool = [OPUS, HAIKU, SOL, FLASH];
+  // FLASH is measured. OPUS and HAIKU (same provider, both clear the floor) and GROQ are not.
+  speed(FLASH, 2_000, "c0s");
+  const pool = [FLASH, OPUS, HAIKU, GROQ];
   const off = await assembleAndRank(pool, SIMPLE, {
     tiered: { ...NO_EXPLORE, evidenceFloor: false, explorationShare: 1 },
     conversationKey: "conv-x",
@@ -941,21 +940,65 @@ test("evidence floor: off by default; on, one slot per provider for its best-qua
     "flag off"
   );
   const picked = new Map<string, number>();
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 90; i++) {
     const d = await assembleAndRank(pool, SIMPLE, {
       tiered: { ...NO_EXPLORE, explorationShare: 1 },
       conversationKey: `conv-${i}`,
     });
     const ex = d.ranked[0].factors.tiered!.exploration!;
     assert.ok(ex, "share 1: every fresh simple conversation explores");
-    assert.equal(ex.providers, 3, "claude, codex and gemini each hold one slot");
-    picked.set(
-      d.ranked[0].candidate.provider,
-      (picked.get(d.ranked[0].candidate.provider) ?? 0) + 1
-    );
+    assert.equal(ex.unmeasuredEligible, 3, "three unmeasured models, counted as models");
+    assert.equal("providers" in ex, false, "no provider grouping is recorded");
+    const winner = id([d.ranked[0].candidate.provider, d.ranked[0].candidate.model] as Pair);
+    picked.set(winner, (picked.get(winner) ?? 0) + 1);
   }
-  assert.deepEqual([...picked.keys()].sort(), ["claude", "codex", "gemini"]);
+  // Two unmeasured models of ONE provider are both drawn: the old rule only ever drew the better
+  // one (OPUS) for claude and never HAIKU. A measured model is never an exploration pick.
+  assert.deepEqual([...picked.keys()].sort(), [id(GROQ), id(HAIKU), id(OPUS)].sort());
+  for (const [model, n] of picked) assert.ok(n >= 12 && n <= 52, `${model} drawn ${n} of 90`);
+  // Same conversation key, same draw.
+  const again = await assembleAndRank(pool, SIMPLE, {
+    tiered: { ...NO_EXPLORE, explorationShare: 1 },
+    conversationKey: "conv-7",
+  });
+  const again2 = await assembleAndRank(pool, SIMPLE, {
+    tiered: { ...NO_EXPLORE, explorationShare: 1 },
+    conversationKey: "conv-7",
+  });
+  assert.equal(order(again)[0], order(again2)[0]);
   setFlags({});
+});
+
+test("an unmeasured model never takes its speed from its provider: it starts at the pool median", async () => {
+  clearRows();
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
+  const cls = deriveRequestClass(MEDIUM)!;
+  // OPUS (claude) is slow, FLASH (gemini) is fast. HAIKU (claude) has no record of its own.
+  speed(OPUS, 30_000, cls);
+  speed(FLASH, 1_500, cls);
+  const d = await assembleAndRank([OPUS, FLASH, HAIKU], MEDIUM, { tiered: NO_EXPLORE });
+  const o = factorsOf(d, OPUS).tiered!;
+  const f = factorsOf(d, FLASH).tiered!;
+  const h = factorsOf(d, HAIKU).tiered!;
+  assert.equal(h.speedScope, null);
+  assert.equal(h.speedSource, "pool_class_median", "not the claude sibling's record");
+  assert.ok(Math.abs(h.speedNorm - (o.speedNorm + f.speedNorm) / 2) < 0.002);
+  assert.notEqual(h.speedNorm, o.speedNorm, "a slow sibling does not slow the unmeasured model");
+  assert.ok(h.estimateMs! > o.expectedMs! === false, "its estimate is not the sibling's 30 s");
+  setFlags({});
+});
+
+test("speed evidence is one entry per provider/model, never pooled by provider", () => {
+  const now = Date.parse("2026-12-02T00:00:00Z");
+  const rows = [];
+  for (let i = 0; i < 12; i++) {
+    const timestamp = new Date(now - (i + 1) * 60_000).toISOString();
+    rows.push({ provider: "p", model: "fast", success: true, latencyMs: 1_000, timestamp });
+    rows.push({ provider: "p", model: "slow", success: true, latencyMs: 40_000, timestamp });
+  }
+  const ev = computeSpeedEvidence(rows, { now });
+  assert.deepEqual([...ev.keys()].sort(), ["p/fast", "p/slow"]);
+  assert.ok(ev.get("p/fast")!.p50Ms < ev.get("p/slow")!.p50Ms);
 });
 
 test("no quality key: ineligible with the reason under tiered, never an invented score", async () => {
