@@ -204,6 +204,29 @@ function collect(
 }
 
 /**
+ * Which speed scopes one outcome row counts toward for a request class (null = any class): its own
+ * class (24 h and 7 d) and its class tier (24 h and 7 d). Unclassified rows are evidence of no class.
+ */
+function classScopeBucket(
+  requestClass: string | null
+): (row: SpeedEvidenceRow, short: boolean) => SpeedScope[] {
+  const tier = requestClass ? requestClassTier(requestClass) : null;
+  return (row, short) => {
+    if (!requestClass) return short ? ["any_24h", "any_7d"] : ["any_7d"];
+    const rowClass =
+      typeof row.requestClass === "string" && row.requestClass ? row.requestClass : null;
+    if (!rowClass) return [];
+    const scopes: SpeedScope[] = [];
+    if (rowClass === requestClass)
+      scopes.push(...(short ? (["class_24h", "class_7d"] as const) : (["class_7d"] as const)));
+    if (tier && requestClassTier(rowClass) === tier) {
+      scopes.push(...(short ? (["tier_24h", "tier_7d"] as const) : (["tier_7d"] as const)));
+    }
+    return scopes;
+  };
+}
+
+/**
  * Speed evidence per `provider/model` for one request class (see the module comment). Only models
  * with at least `minSamples` real outcomes in one scope are returned. Unclassified rows are not
  * evidence of any class; routing-canary rows are skipped when asked (ROUTING_CANARY_NOT_EVIDENCE).
@@ -219,20 +242,7 @@ export function computeSpeedEvidence(
 ): Map<string, SpeedEvidence> {
   const minSamples = Math.max(1, options.minSamples ?? SPEED_MIN_SAMPLES);
   const requestClass = options.requestClass ?? null;
-  const tier = requestClass ? requestClassTier(requestClass) : null;
-  const cells = collect(rows, options, (row, short) => {
-    if (!requestClass) return short ? ["any_24h", "any_7d"] : ["any_7d"];
-    const rowClass =
-      typeof row.requestClass === "string" && row.requestClass ? row.requestClass : null;
-    if (!rowClass) return [];
-    const scopes: SpeedScope[] = [];
-    if (rowClass === requestClass)
-      scopes.push(...(short ? (["class_24h", "class_7d"] as const) : (["class_7d"] as const)));
-    if (tier && requestClassTier(rowClass) === tier) {
-      scopes.push(...(short ? (["tier_24h", "tier_7d"] as const) : (["tier_7d"] as const)));
-    }
-    return scopes;
-  });
+  const cells = collect(rows, options, classScopeBucket(requestClass));
   const order: SpeedScope[] = requestClass
     ? ["class_24h", "class_7d", "tier_24h", "tier_7d"]
     : ["any_24h", "any_7d"];
@@ -245,6 +255,25 @@ export function computeSpeedEvidence(
         break;
       }
     }
+  }
+  return result;
+}
+
+/**
+ * How far each model is from a speed record for one request class: its outcome count in the scope
+ * where it has the most (own class or class tier, 24 h or 7 d). A model counts as measured at
+ * `minSamples` in one scope (computeSpeedEvidence); this is the progress toward it. Used only to
+ * finish the model that is closest first, so a try-out lane completes records instead of spreading
+ * thin and never reaching the threshold inside the 7 day window.
+ */
+export function computeSpeedSampleCounts(
+  rows: Iterable<SpeedEvidenceRow>,
+  options: { requestClass?: string | null; now?: number; excludeRoutingCanary?: boolean } = {}
+): Map<string, number> {
+  const cells = collect(rows, options, classScopeBucket(options.requestClass ?? null));
+  const result = new Map<string, number>();
+  for (const [key, byScope] of cells) {
+    result.set(key, Math.max(0, ...Object.values(byScope).map((cell) => cell?.n ?? 0)));
   }
   return result;
 }

@@ -251,9 +251,11 @@ import {
   withTieredRoutingHeaders,
   type TieredRoutingSink,
 } from "./combo/tieredRoutingHeaders.ts";
+import { measurementSettings } from "./autoCombo/measurementLane.ts";
 import {
   computeSpeedEvidence,
   computeSpeedPriors,
+  computeSpeedSampleCounts,
   SPEED_LONG_WINDOW_MS,
   SPEED_PRIOR_MIN_SAMPLES,
   tieredSettings,
@@ -526,13 +528,18 @@ export async function buildAutoCandidates(
   // speed evidence can fall back from 24 h to 7 d. The two readers below window by timestamp
   // themselves, and rows come newest first, so their 24 h / 30 min rows are the same rows.
   const tieredActive = fairSettings.qualityFirst && tieredSettings().enabled;
+  // ROUTING_MODEL_MEASUREMENT reads the same per-model speed records (7 days) to know which models
+  // have none. It is independent of the weights: it changes no score, only who gets a try-out.
+  const measurementActive = fairSettings.qualityFirst && measurementSettings().enabled;
+  const speedRecordsActive = tieredActive || measurementActive;
   let speedEvidence: Map<string, SpeedEvidence> | null = null;
   let speedPriors: Map<string, number> | null = null;
   let anyClassSpeed: Map<string, SpeedEvidence> | null = null;
+  let sampleCounts: Map<string, number> | null = null;
   try {
     const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
     const evidenceRows = await getModelEvidenceRows(
-      tieredActive
+      speedRecordsActive
         ? {
             windowHours: SPEED_LONG_WINDOW_MS / 3_600_000,
             maxRows: 50000,
@@ -544,7 +551,7 @@ export async function buildAutoCandidates(
             emptyAnswerAsFailure: true,
           }
     );
-    if (tieredActive) {
+    if (speedRecordsActive) {
       speedEvidence = computeSpeedEvidence(evidenceRows, {
         requestClass: evidenceOptions.requestClass ?? null,
         excludeRoutingCanary: canaryNotEvidence,
@@ -556,6 +563,12 @@ export async function buildAutoCandidates(
         excludeRoutingCanary: canaryNotEvidence,
         minSamples: SPEED_PRIOR_MIN_SAMPLES,
       });
+      if (measurementActive) {
+        sampleCounts = computeSpeedSampleCounts(evidenceRows, {
+          requestClass: evidenceOptions.requestClass ?? null,
+          excludeRoutingCanary: canaryNotEvidence,
+        });
+      }
     }
     if (fairSettings.qualityFirst) {
       recentRealFailures = countRecentRealFailures(evidenceRows, {
@@ -827,6 +840,7 @@ export async function buildAutoCandidates(
         failureAvoidance: failureAvoidance.get(historicalKey) ?? null,
         ...(speedEvidence && { speedEvidence: speedEvidence.get(historicalKey) ?? null }),
         ...(speedPriors && { speedPriorMs: speedPriors.get(historicalKey) ?? null }),
+        ...(sampleCounts && { measurementSamples: sampleCounts.get(historicalKey) ?? 0 }),
         ...(anyClassSpeed && { anyClassSpeedEvidence: anyClassSpeed.get(historicalKey) ?? null }),
         ...(recentRealFailures && {
           brokenNow: brokenNowFor({
