@@ -802,6 +802,10 @@ export async function resolveAutoStrategyOrder(
       selectedModel = winner.candidate.model;
       selectedConnectionId = winner.candidate.connectionId ?? null;
       selectionReason = `fit-first-free score=${winner.factors.score.toFixed(3)} task=${fitFirstDecision.taskType} source=${fitFirstDecision.taskSource} level=${fitFirstDecision.taskLevel}`;
+      if (winner.factors.measurement) {
+        const m = winner.factors.measurement;
+        selectionReason += ` measurement=${m.bucket}<${m.share} unmeasured=${m.unmeasuredEligible} samples=${m.samples} displaced=${m.displaced}`;
+      }
       if (winner.factors.tiered) {
         const t = winner.factors.tiered;
         selectionReason += ` tier=${t.tier} expected_ms=${t.expectedMs ?? "unknown"}${t.exploration ? ` exploration=${t.exploration.bucket}<${t.exploration.share}` : ""}`;

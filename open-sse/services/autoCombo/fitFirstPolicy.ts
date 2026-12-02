@@ -56,6 +56,12 @@ import type { ProviderCandidate } from "./scoring.ts";
 import { quotaRankingFactor } from "./scoring.ts";
 import { tieredTaskTier } from "../taskAwareRouting.ts";
 import {
+  measurementSettings,
+  requestHasTools,
+  type MeasurementFactors,
+  type MeasurementSettings,
+} from "./measurementLane.ts";
+import {
   anchoredSpeed,
   effortVariant,
   pickEffortVariant,
@@ -118,6 +124,8 @@ export interface FitFirstCandidate extends ProviderCandidate {
   failureAvoidance?: FailureAvoidance | null;
   /** ROUTING_TIERED_WEIGHTS only, set by assembly: any-class expected time (exploration prior). */
   speedPriorMs?: number | null;
+  /** ROUTING_MODEL_MEASUREMENT only, set by assembly: outcomes toward a speed record (0 = none yet). */
+  measurementSamples?: number | null;
   /** ROUTING_TIERED_WEIGHTS only, set by assembly: this model's own any-class speed, or null. */
   anyClassSpeedEvidence?: SpeedEvidence | null;
   /** ROUTING_TIERED_WEIGHTS only, set by the ranker: other effort variants folded into this one. */
@@ -247,6 +255,8 @@ export interface FitFirstFactors {
    * wq * qualityNorm + ws * speedNorm for the request's tier (tieredSelection.ts).
    */
   tiered?: TieredFactors;
+  /** ROUTING_MODEL_MEASUREMENT: set on the model a measurement draw put first (measurementLane.ts). */
+  measurement?: MeasurementFactors;
 }
 
 export interface RankedFitFirstCandidate {
@@ -1092,6 +1102,75 @@ function collapseEffortVariants(
 }
 
 /**
+ * ROUTING_MODEL_MEASUREMENT (measurementLane.ts): for a deterministic share of fresh conversations,
+ * serve first ONE model drawn uniformly from the eligible models that have no speed record for this
+ * request class, whatever their provider. Everything else keeps the ranking's order, so a failed
+ * try-out falls back to the normal winner. Returns without touching `ranked` unless every gate holds.
+ */
+function applyMeasurementLane(
+  ranked: RankedFitFirstCandidate[],
+  options: {
+    settings: MeasurementSettings;
+    key: string;
+    body: Record<string, unknown>;
+    priorModel: string | null;
+    localTier: (provider: string) => number;
+    unproven: (entry: RankedFitFirstCandidate) => number;
+  }
+): void {
+  const { settings, localTier, unproven } = options;
+  if (!settings.enabled || settings.share <= 0 || ranked.length < 2 || options.priorModel) return;
+  // Fresh simple or medium ask only; no tools unless explicitly allowed (a failed try-out can end a
+  // tool request, a plain request falls back to the next model).
+  const ask = tieredTaskTier(options.body);
+  if (ask.continuation || ask.tier === "complex") return;
+  if (!settings.allowTools && requestHasTools(deriveRequestClass(options.body))) return;
+  const bucket = explorationBucket(`measure\0${options.key}`);
+  if (!(bucket < settings.share)) return;
+  const topTier = localTier(ranked[0].candidate.provider);
+  const neutralMs = neutralSpeedMs();
+  const pool = ranked
+    .filter((entry) => {
+      const candidate = entry.candidate;
+      return (
+        // No speed record of its own (null: the evidence was read and is thin; undefined: unknown,
+        // so never drawn).
+        candidate.speedEvidence === null &&
+        localTier(candidate.provider) === topTier &&
+        failureAvoidanceTier(candidate) === 0 &&
+        !unproven(entry) &&
+        (entry.factors.qualityScore ?? 0) >= settings.qualityFloor - 1e-9 &&
+        !(typeof candidate.speedPriorMs === "number" && candidate.speedPriorMs > neutralMs)
+      );
+    })
+    .sort((a, b) =>
+      candidateModelString(a.candidate).localeCompare(candidateModelString(b.candidate))
+    );
+  if (pool.length === 0) return;
+  // Finish what is started: only the models closest to a record (most outcomes toward it) are
+  // drawn from, uniformly. A model needs 10 outcomes inside 7 days; spreading the draws thinly
+  // over every unmeasured model would never get any of them there.
+  const progress = (entry: RankedFitFirstCandidate) => entry.candidate.measurementSamples ?? 0;
+  const furthest = Math.max(...pool.map(progress));
+  const closest = pool.filter((entry) => progress(entry) === furthest);
+  const chosen = closest[explorationPick(`measure\0${options.key}`, closest.length)];
+  const displaced = ranked[0];
+  if (chosen !== displaced)
+    ranked.splice(0, ranked.length, chosen, ...ranked.filter((entry) => entry !== chosen));
+  chosen.factors.measurement = {
+    share: settings.share,
+    bucket: Math.round(bucket * 10_000) / 10_000,
+    unmeasuredEligible: pool.length,
+    samples: furthest,
+    closest: closest.length,
+    displaced:
+      chosen === displaced
+        ? "none"
+        : `${displaced.candidate.provider}/${displaced.candidate.model}`,
+  };
+}
+
+/**
  * ROUTING_TIERED_WEIGHTS, simple tier only, after the band (tieredSelection.ts):
  *  1. exploration: when the CONVERSATION's key falls inside `share`, an eligible candidate of the
  *     head group (top local tier, not failure-demoted, clears the quality floor, proven quality)
@@ -1207,6 +1286,8 @@ export function rankFitFirstFreeCandidates(args: {
   priorModel?: string | null;
   /** ROUTING_TIERED_WEIGHTS settings; read from the process environment when absent. */
   tiered?: TieredSettings;
+  /** ROUTING_MODEL_MEASUREMENT settings; read from the process environment when absent. */
+  measurement?: MeasurementSettings;
 }): FitFirstDecision {
   const task = classifyTask(args.body);
   const { profile: _taskProfileProposal, ...taskIntent } = inferFitFirstIntent(args.body);
@@ -1786,6 +1867,19 @@ export function rankFitFirstFreeCandidates(args: {
   }
   // No band or tie reordering may lift a demoted candidate back above a healthy one.
   demoteAvoidedCandidates(ranked, localTierOf);
+
+  // Independent of the weights: only on the quality-first ranking, never together with tiered
+  // selection (which has its own exploration).
+  if (qualityRanking && !tiered) {
+    applyMeasurementLane(ranked, {
+      settings: args.measurement ?? measurementSettings(),
+      key: fingerprint,
+      body: args.body,
+      priorModel: args.priorModel ?? null,
+      localTier: localTierOf,
+      unproven,
+    });
+  }
 
   return {
     taskIntent,
