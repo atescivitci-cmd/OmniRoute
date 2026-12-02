@@ -105,9 +105,17 @@ test("#2331 codex.ts still prioritizes modelEffort first in rawEffort chain", ()
 
   const chain = match![1].replace(/\s+/g, " ").trim();
   const firstToken = chain.split("||")[0].trim();
+  // The suffix still leads the chain. It is now `effectiveModelEffort`, which is the suffix itself
+  // except for a router-picked suffix under an explicit lower client effort (see
+  // codex-routed-suffix-effort-cap-20261202.test.ts).
   assert.equal(
     firstToken,
-    "modelEffort",
-    `rawEffort priority chain must start with modelEffort, got: ${chain}`
+    "effectiveModelEffort",
+    `rawEffort priority chain must start with the suffix effort, got: ${chain}`
+  );
+  assert.match(
+    src.replace(/\s+/g, " "),
+    /const effectiveModelEffort = modelEffort && clientEffort && hasRoutingTransportAttempt\(\) \? lowerEffort\(modelEffort, clientEffort\) : modelEffort;/,
+    "effectiveModelEffort must fall back to the suffix outside a routing attempt"
   );
 });

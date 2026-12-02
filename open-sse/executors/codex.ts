@@ -49,6 +49,7 @@ import { CORS_HEADERS } from "../utils/cors.ts";
 import { errorResponse } from "../utils/error.ts";
 import { normalizeCodexResponsesInput } from "../utils/responsesInputNormalization.ts";
 import * as prl from "../utils/providerRequestLogging.ts";
+import { hasRoutingTransportAttempt } from "../services/routingTransportContext.ts";
 import { createRequire } from "module";
 // Quota parsing/scheduling extracted to a pure leaf; re-exported for external
 // importers (handlers/chatCore/codexQuota.ts + tests).
@@ -453,6 +454,15 @@ function clampEffort(model: string, requested: string): string {
 
 const CODEX_REASONING_ENCRYPTED_CONTENT_INCLUDE = "reasoning.encrypted_content";
 const CODEX_DEFAULT_REASONING_SUMMARY = "auto";
+
+// The lower of two efforts. An effort this table does not know is never used to lower the
+// suffix, so an unrecognised client value cannot change what the router chose.
+function lowerEffort(suffixEffort: string, clientEffort: string): string {
+  const suffixIdx = EFFORT_ORDER.indexOf(suffixEffort as EffortLevel);
+  const clientIdx = EFFORT_ORDER.indexOf(clientEffort as EffortLevel);
+  if (suffixIdx < 0 || clientIdx < 0) return suffixEffort;
+  return clientIdx < suffixIdx ? clientEffort : suffixEffort;
+}
 
 function normalizeEffortValue(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -1522,8 +1532,22 @@ export class CodexExecutor extends BaseExecutor {
     // Issue #2331: model suffix aliases (for example gpt-5.5-xhigh) represent an
     // explicit model selection, so they must override client-injected defaults such
     // as OpenCode's automatic reasoning.effort=medium for GPT-5-family requests.
+    //
+    // That only holds when the CLIENT named the suffixed model. When the router picked it
+    // (this attempt runs inside a routing transport attempt, which only trusted combo code
+    // creates), the suffix is the selector's choice, not the user's: an explicit client effort
+    // is then a ceiling, so a request that asked for "low" is not run at "max" because the
+    // ranking happened to pick gpt-5.6-terra-max.
+    const clientEffort = explicitReasoning || requestReasoningEffort;
+    const effectiveModelEffort =
+      modelEffort && clientEffort && hasRoutingTransportAttempt()
+        ? lowerEffort(modelEffort, clientEffort)
+        : modelEffort;
     const rawEffort =
-      modelEffort || explicitReasoning || requestReasoningEffort || fallbackReasoningEffort;
+      effectiveModelEffort ||
+      explicitReasoning ||
+      requestReasoningEffort ||
+      fallbackReasoningEffort;
 
     if (rawEffort) {
       const clampedEffort = clampEffort(cleanModel, rawEffort);
