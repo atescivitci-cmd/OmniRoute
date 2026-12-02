@@ -53,3 +53,36 @@ test("routed model with no suffix still honours the client effort", async () => 
   const out = await inRoutingAttempt(() => run("gpt-5.5", { reasoning_effort: "low" }));
   assert.equal(out.reasoning?.effort, "low");
 });
+
+// The wire effort is not in any stored row, so the capped decision logs one line (app.log) that
+// names the model, the suffix, the client's effort and the effort actually sent.
+const captureInfo = async (fn: () => unknown): Promise<string[]> => {
+  const lines: string[] = [];
+  const original = console.info;
+  console.info = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+  try {
+    await fn();
+  } finally {
+    console.info = original;
+  }
+  return lines;
+};
+
+test("a routed suffix model under an explicit client effort logs the effort actually sent", async () => {
+  const lines = await captureInfo(() =>
+    inRoutingAttempt(() => run("gpt-5.6-terra-max", { reasoning_effort: "low" }))
+  );
+  const line = lines.find((l) => l.includes("[Codex] routed-suffix-effort"));
+  assert.ok(line, `no effort line in: ${JSON.stringify(lines)}`);
+  assert.match(line!, /model=gpt-5\.6-terra/);
+  assert.match(line!, /suffix=max/);
+  assert.match(line!, /client=low/);
+  assert.match(line!, /sent=low/);
+});
+
+test("no effort line for a direct suffixed request or a request with no client effort", async () => {
+  const direct = await captureInfo(() => run("gpt-5.6-terra-max", { reasoning_effort: "low" }));
+  const noClient = await captureInfo(() => inRoutingAttempt(() => run("gpt-5.6-terra-max", {})));
+  assert.equal(direct.filter((l) => l.includes("routed-suffix-effort")).length, 0);
+  assert.equal(noClient.filter((l) => l.includes("routed-suffix-effort")).length, 0);
+});
