@@ -1551,11 +1551,19 @@ export class CodexExecutor extends BaseExecutor {
 
     if (rawEffort) {
       const clampedEffort = clampEffort(cleanModel, rawEffort);
+      const wireEffort = clampedEffort === "ultra" ? "max" : clampedEffort;
       body.reasoning = {
         ...(reasoningRecord || {}),
         // Ultra coordinates delegation in Codex clients; the upstream wire effort is Max.
-        effort: clampedEffort === "ultra" ? "max" : clampedEffort,
+        effort: wireEffort,
       };
+      // No stored row keeps the effort that actually went upstream. Log it only for the case the
+      // cap decides (a router-picked suffix under an explicit client effort), so it stays rare.
+      if (modelEffort && clientEffort && hasRoutingTransportAttempt()) {
+        console.info(
+          `[Codex] routed-suffix-effort model=${cleanModel} suffix=${modelEffort} client=${clientEffort} sent=${wireEffort}`
+        );
+      }
     }
     ensureCodexReasoningSummary(body);
     if (isCompactRequest) {
