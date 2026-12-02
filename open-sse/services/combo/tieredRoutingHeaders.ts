@@ -18,8 +18,8 @@ import { inheritRoutingResponseState } from "./routingAttemptSafety.ts";
 export const TASK_TIER_HEADER = "X-OmniRoute-Task-Tier";
 export const EXPECTED_MS_HEADER = "X-OmniRoute-Expected-Ms";
 /**
- * measured (this model, this class) | provider (its provider's class median) | pool (the pool
- * median) | model_any_class (this model's record over every class).
+ * measured (this model, this class) | pool (the median of the measured models in the pool) |
+ * model_any_class (this model's record over every class). Never a provider.
  */
 export const EXPECTED_BASIS_HEADER = "X-OmniRoute-Expected-Basis";
 
@@ -29,7 +29,7 @@ export interface TieredRoutingHint {
     provider: string;
     model: string;
     expectedMs: number | null;
-    basis?: "measured" | "provider" | "pool" | "model_any_class" | null;
+    basis?: "measured" | "pool" | "model_any_class" | null;
   }>;
   /** provider/model of the first target after the whole target pipeline. */
   planned?: { provider: string; model: string } | null;

@@ -118,8 +118,6 @@ export interface FitFirstCandidate extends ProviderCandidate {
   failureAvoidance?: FailureAvoidance | null;
   /** ROUTING_TIERED_WEIGHTS only, set by assembly: any-class expected time (exploration prior). */
   speedPriorMs?: number | null;
-  /** ROUTING_TIERED_WEIGHTS only, set by assembly: this provider's pooled class speed, or null. */
-  providerSpeedEvidence?: SpeedEvidence | null;
   /** ROUTING_TIERED_WEIGHTS only, set by assembly: this model's own any-class speed, or null. */
   anyClassSpeedEvidence?: SpeedEvidence | null;
   /** ROUTING_TIERED_WEIGHTS only, set by the ranker: other effort variants folded into this one. */
@@ -1137,10 +1135,10 @@ function applySimpleTierExplorationAndEscalation(
       (entry) =>
         headEligible(entry) && candidateModelString(entry.candidate).toLowerCase() === prior
     );
-  // Evidence floor (ROUTING_TIERED_EVIDENCE_FLOOR): one slot per PROVIDER, held by that
-  // provider's best-quality unmeasured candidate, so exploration spreads evidence across providers
-  // instead of exploring the provider with the most models. A bound conversation (it already has a
-  // prior model) never explores.
+  // Evidence floor (ROUTING_TIERED_EVIDENCE_FLOOR): every unmeasured MODEL that clears the floor is
+  // an equal candidate for the draw, whatever its provider: a model earns its own speed record, and
+  // a provider with many models gets no more (or fewer) draws per model than one with a single
+  // model. A bound conversation (it already has a prior model) never explores.
   if (options.explore && options.share > 0 && !priorStillEligible && !options.priorModel) {
     const bucket = explorationBucket(options.key);
     const unmeasured = ranked.filter(
@@ -1152,23 +1150,10 @@ function applySimpleTierExplorationAndEscalation(
           entry.factors.tiered.priorMs > options.explorePriorMaxMs
         )
     );
-    const bestByProvider = new Map<string, RankedFitFirstCandidate>();
-    for (const entry of unmeasured) {
-      const provider = entry.candidate.provider;
-      const best = bestByProvider.get(provider);
-      const quality = entry.factors.qualityScore ?? 0;
-      const bestQuality = best?.factors.qualityScore ?? 0;
-      if (
-        !best ||
-        quality > bestQuality + 1e-12 ||
-        (Math.abs(quality - bestQuality) <= 1e-12 &&
-          entry.tieBreaker.localeCompare(best.tieBreaker) < 0)
-      ) {
-        bestByProvider.set(provider, entry);
-      }
-    }
-    const providers = [...bestByProvider.keys()].sort();
-    const pool = providers.map((provider) => bestByProvider.get(provider)!);
+    // A stable order (provider/model id) so the same conversation key always draws the same model.
+    const pool = [...unmeasured].sort((a, b) =>
+      candidateModelString(a.candidate).localeCompare(candidateModelString(b.candidate))
+    );
     if (bucket < options.share && pool.length > 0) {
       const chosen = pool[explorationPick(options.key, pool.length)];
       const displaced = ranked[0];
@@ -1179,7 +1164,6 @@ function applySimpleTierExplorationAndEscalation(
         bucket: Math.round(bucket * 10_000) / 10_000,
         key: "conversation",
         unmeasuredEligible: unmeasured.length,
-        providers: providers.length,
         displaced:
           chosen === displaced
             ? "none"
@@ -1514,22 +1498,16 @@ export function rankFitFirstFreeCandidates(args: {
       const quality = qualityByCandidate.get(candidate)!;
       const qualityNorm = normalizeQuality(quality.score, measuredBest);
       const speed = candidate.speedEvidence ?? null;
-      const providerSpeed = candidate.providerSpeedEvidence ?? null;
-      // Unmeasured: the provider's class median (>= min samples), else the median of the measured
-      // candidates of this pool, else neutral. Never the ~11 s anchor midpoint while the pool has
-      // measured candidates: that made the most-measured incumbent win by default.
+      // Every model competes on its OWN speed record; a provider never lends or lowers a model's
+      // speed. Unmeasured: the median of the measured candidates of this pool (the same starting
+      // point for every unmeasured model), else neutral. Never the ~11 s anchor midpoint while the
+      // pool has measured candidates: that made the most-measured incumbent win by default.
       let speedSource: TieredFactors["speedSource"] = speed
         ? "measured"
-        : providerSpeed
-          ? "provider_class_median"
-          : poolSpeed !== null
-            ? "pool_class_median"
-            : "neutral";
-      let speedNorm = speed
-        ? measuredSpeed(speed)
-        : providerSpeed
-          ? measuredSpeed(providerSpeed)
-          : (poolSpeed ?? 0.5);
+        : poolSpeed !== null
+          ? "pool_class_median"
+          : "neutral";
+      let speedNorm = speed ? measuredSpeed(speed) : (poolSpeed ?? 0.5);
       // An unmeasured model already known to be slower in other classes never gets a faster
       // estimate than its own record (a 13 s tool-turn model is not assumed fast for a greeting).
       const ownAnyClass = speed ? null : (candidate.anyClassSpeedEvidence ?? null);
@@ -1544,9 +1522,7 @@ export function rankFitFirstFreeCandidates(args: {
         ? null
         : speedSource === "own_any_class"
           ? finiteOrNull(ownAnyClass!.expectedMs)
-          : providerSpeed
-            ? finiteOrNull(providerSpeed.expectedMs)
-            : finiteOrNull(poolEstimate);
+          : finiteOrNull(poolEstimate);
       const factors: TieredFactors = {
         tier,
         ...(tierInfo && { tierReasons: tierInfo.reasons }),

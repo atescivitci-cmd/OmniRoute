@@ -170,7 +170,7 @@ function evidenceOf(cell: Cell, scope: SpeedScope): SpeedEvidence {
 
 function collect(
   rows: Iterable<SpeedEvidenceRow>,
-  options: { now?: number; excludeRoutingCanary?: boolean; byProvider?: boolean },
+  options: { now?: number; excludeRoutingCanary?: boolean },
   bucket: (row: SpeedEvidenceRow, short: boolean) => SpeedScope[]
 ): Map<string, Partial<Record<SpeedScope, Cell>>> {
   const now = options.now ?? Date.now();
@@ -184,7 +184,7 @@ function collect(
     if (!outcome) continue;
     const scopes = bucket(row, now - at <= SPEED_SHORT_WINDOW_MS);
     if (scopes.length === 0) continue;
-    const key = options.byProvider ? row.provider : `${row.provider}/${row.model}`;
+    const key = `${row.provider}/${row.model}`;
     let byScope = cells.get(key);
     if (!byScope) {
       byScope = {};
@@ -215,8 +215,6 @@ export function computeSpeedEvidence(
     now?: number;
     minSamples?: number;
     excludeRoutingCanary?: boolean;
-    /** Pool every model of one provider together (key = provider). */
-    byProvider?: boolean;
   } = {}
 ): Map<string, SpeedEvidence> {
   const minSamples = Math.max(1, options.minSamples ?? SPEED_MIN_SAMPLES);
@@ -483,11 +481,10 @@ export interface TieredFactors {
   /** Any-class expected time (exploration prior only), when known. */
   priorMs?: number | null;
   /**
-   * Where the speed value came from: the model's own class evidence, its provider's class median,
-   * the median of the measured candidates of this pool, or neutral.
+   * Where the speed value came from: the model's own class evidence, the median of the measured
+   * candidates of this pool, the model's own any-class record, or neutral. Never the provider.
    */
-  speedSource?:
-    "measured" | "provider_class_median" | "pool_class_median" | "own_any_class" | "neutral";
+  speedSource?: "measured" | "pool_class_median" | "own_any_class" | "neutral";
   /** For an unmeasured model: the estimate the source above gives (raw ms to a successful answer). */
   estimateMs?: number | null;
   /** Effort variants of this base model that were folded into this candidate. */
@@ -504,7 +501,5 @@ export interface TieredFactors {
     key: "conversation";
     unmeasuredEligible: number;
     displaced: string;
-    /** Providers that had an unmeasured best-quality candidate (one slot each). */
-    providers?: number;
   };
 }

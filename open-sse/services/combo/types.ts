@@ -167,8 +167,6 @@ export type AutoProviderCandidate = ProviderCandidate & {
   speedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
   /** ROUTING_TIERED_WEIGHTS only: any-class expected time, the exploration prior. */
   speedPriorMs?: number | null;
-  /** ROUTING_TIERED_WEIGHTS only: this provider's pooled class speed (unmeasured-model prior). */
-  providerSpeedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
   /** ROUTING_TIERED_WEIGHTS only: this model's own any-class speed (caps an unmeasured estimate). */
   anyClassSpeedEvidence?: import("../autoCombo/tieredSelection.ts").SpeedEvidence | null;
   successfulLatencySampleCount?: number;
