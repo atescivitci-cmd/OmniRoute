@@ -164,8 +164,11 @@ export function applyReviewFamilyFilter(
   reviewOf: ReviewFamily | null,
   log?: { info?: (...args: unknown[]) => void }
 ): ReviewFilterResult {
-  if (!reviewOf || targets.length === 0) {
+  if (!reviewOf) {
     return { targets, unmet: false, filteredFamily: null };
+  }
+  if (targets.length === 0) {
+    return { targets, unmet: true, filteredFamily: reviewOf };
   }
   const keep: ResolvedComboTarget[] = [];
   for (const t of targets) {
@@ -213,7 +216,17 @@ export function withReviewDiversityHeader(
   sink: ReviewFamilySink | undefined
 ): Response {
   if (!response || !sink || !sink.requested) return response;
-  const value = sink.unmet ? "unmet" : "satisfied";
+  // Verify against the actually-served model when available, not just the
+  // pre-filter intent. The response's x-omniroute-model header tells us which
+  // model actually served the request.
+  let value: string;
+  if (sink.unmet) {
+    value = "unmet";
+  } else {
+    const servedModel = response.headers?.get?.("x-omniroute-model") ?? null;
+    const servedFamily = modelFamily(servedModel);
+    value = servedFamily !== sink.requested ? "satisfied" : "unmet";
+  }
   try {
     response.headers.set(UNMET_HEADER, value);
     return response;

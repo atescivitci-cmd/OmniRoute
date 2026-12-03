@@ -71,6 +71,12 @@ import {
 } from "./promptCacheAffinity.ts";
 import type { ResetWindowConfig } from "./quotaScoring.ts";
 import {
+  applyReviewFamilyFilter,
+  modelFamily,
+  type ReviewFamily,
+  type ReviewFilterResult,
+} from "./reviewFamilyFilter.ts";
+import {
   _registerExecutionCandidates,
   expandAutoComboCandidatePool,
   extractPromptForIntent,
@@ -122,6 +128,8 @@ export interface ResolveAutoStrategyDeps {
     budgetCap?: number | null;
     /** Per-request X-OmniRoute-Budget-Fallback value ("cheapest" | "strict") — #3470. */
     budgetFallback?: "cheapest" | "strict" | null;
+    /** Item 12: family of the model whose work is under review. */
+    reviewOfFamily?: string | null;
   } | null;
   resilienceSettings: ResilienceSettings;
   log: ComboLogger;
@@ -144,6 +152,10 @@ export type ResolveAutoStrategyResult =
        * Present means the fit-first order (including the simple-tier escalation tail) must be kept.
        */
       tieredRouting?: TieredRoutingHint;
+      /** Item 12: true when review-family filter could not be satisfied. */
+      reviewDiversityUnmet?: boolean;
+      /** Item 12: the family that was filtered, or null. */
+      reviewFilteredFamily?: ReviewFamily | null;
     };
 
 function targetForCandidate(
@@ -240,6 +252,19 @@ export async function resolveAutoStrategyOrder(
   // Claude Code request carrying tools to fail with a false capability_mismatch
   // before a provider/model candidate was even considered.
   eligibleTargets = await expandAutoCandidatePool(eligibleTargets, combo);
+
+  // Item 12: different-family review filter. Applied here (after catalog expansion)
+  // because model-free auto combos expand their real candidate pool from the catalog
+  // inside expandAutoCandidatePool — filtering pre-expansion misses those candidates.
+  const reviewOfRaw = relayOptions?.reviewOfFamily;
+  const reviewOf: ReviewFamily | null =
+    typeof reviewOfRaw === "string" && reviewOfRaw.trim().length > 0
+      ? (reviewOfRaw.trim().toLowerCase() as ReviewFamily)
+      : null;
+  const reviewFilter = applyReviewFamilyFilter(eligibleTargets, reviewOf, log);
+  eligibleTargets = reviewFilter.targets;
+  const reviewDiversityUnmet = reviewFilter.unmet;
+  const reviewFilteredFamily = reviewFilter.filteredFamily;
 
   const expandedTargets = eligibleTargets;
 
@@ -1111,5 +1136,11 @@ export async function resolveAutoStrategyOrder(
   }
 
   deps.signal?.throwIfAborted();
-  return { orderedTargets, autoUsedExplicitRouter, ...(tieredRouting && { tieredRouting }) };
+  return {
+    orderedTargets,
+    autoUsedExplicitRouter,
+    ...(tieredRouting && { tieredRouting }),
+    reviewDiversityUnmet,
+    reviewFilteredFamily,
+  };
 }
