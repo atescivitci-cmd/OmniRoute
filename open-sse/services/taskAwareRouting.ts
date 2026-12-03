@@ -997,6 +997,79 @@ export function isTierKeywordGuardEnabled(): boolean {
   return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 }
 
+export const TIER_ASK_PROSE_FLAG = "ROUTING_TIER_ASK_PROSE";
+/** A balanced JSON object/array at least this long is pasted data, not instruction. */
+export const PROSE_JSON_BLOB_MIN_CHARS = 500;
+const PROSE_MAX_BLOB_ATTEMPTS = 50;
+
+export function isTierAskProseEnabled(): boolean {
+  const raw = String(process.env[TIER_ASK_PROSE_FLAG] ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+/** End index (inclusive) of the balanced JSON value starting at `start`, or -1. Linear, no regex. */
+function balancedJsonEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The part of an ask that is instruction: the ask without fenced code blocks, large balanced JSON
+ * blobs (pasted retrieved or structured data) and lines that are only a wrapper tag. Used by the
+ * tier rules (length, keywords, operation cue) when ROUTING_TIER_ASK_PROSE is on, so a long
+ * scraped page or JSON payload cannot make a short question complex. Client-agnostic: it reads the
+ * shape of the text, never a client or tag name. Bounded: at most PROSE_MAX_BLOB_ATTEMPTS failed
+ * blob scans, so unbalanced braces cannot make it quadratic.
+ */
+export function askProse(ask: string): string {
+  let text = ask;
+  // fenced code blocks
+  for (let at = text.indexOf("```"); at !== -1; at = text.indexOf("```")) {
+    const close = text.indexOf("```", at + 3);
+    if (close === -1) break;
+    text = text.slice(0, at) + "\n" + text.slice(close + 3);
+  }
+  // large balanced JSON blobs
+  let out = "";
+  let failed = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if ((ch === "{" || ch === "[") && failed < PROSE_MAX_BLOB_ATTEMPTS) {
+      const end = balancedJsonEnd(text, i);
+      if (end === -1) failed++;
+      else if (end - i + 1 >= PROSE_JSON_BLOB_MIN_CHARS) {
+        out += "\n";
+        i = end;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out
+    .split("\n")
+    .filter((line) => !/^\s*<\/?[A-Za-z][\w-]*>\s*$/.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /** Characters kept on each side of a matched keyword in a tier reason (logging only). */
 const KEYWORD_CONTEXT_CHARS = 30;
 
@@ -1027,7 +1100,11 @@ function keywordContext(ask: string, index: number, length: number): string {
 export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
   const safe = body ?? {};
   const s = getTaskSignals(safe);
-  const { ask } = extractCurrentAsk(safe);
+  const { ask: fullAsk } = extractCurrentAsk(safe);
+  // ROUTING_TIER_ASK_PROSE (default off): measure the instruction, not pasted data.
+  const proseOnly = isTierAskProseEnabled();
+  const ask = proseOnly ? askProse(fullAsk) : fullAsk;
+  const proseNote = proseOnly && ask.length !== fullAsk.length ? [`prose_chars:${ask.length}`] : [];
   const continuation = classifyToolContinuation(safe).continuation;
   const heavy = HEAVY_TASK_RE.exec(ask);
   const critical = CRITICAL_TASK_RE.exec(ask);
@@ -1042,7 +1119,7 @@ export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
   if (complex) {
     // Detail only: which rule(s) made the ask complex, so a logged row can be explained
     // without replaying a body the call log may have truncated. "complex_ask" stays first.
-    const reasons = ["complex_ask"];
+    const reasons = ["complex_ask", ...proseNote];
     if (ask.length >= COMPLEX_ASK_MIN_CHARS) reasons.push(`ask_length:${ask.length}`);
     if (heavy && keywordCounts) {
       reasons.push(`heavy_keyword:${heavy[0].toLowerCase()}`);
@@ -1060,10 +1137,14 @@ export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
     keywordHit && guarded ? [`keyword_guarded:${(heavy ?? critical)![0].toLowerCase()}`] : [];
   if (isSimpleConversationalAsk(safe, s)) {
     return continuation
-      ? { tier: "medium", continuation, reasons: ["simple_ask", "tool_loop_floor", ...heldBack] }
-      : { tier: "simple", continuation, reasons: ["simple_ask", ...heldBack] };
+      ? {
+          tier: "medium",
+          continuation,
+          reasons: ["simple_ask", "tool_loop_floor", ...proseNote, ...heldBack],
+        }
+      : { tier: "simple", continuation, reasons: ["simple_ask", ...proseNote, ...heldBack] };
   }
-  return { tier: "medium", continuation, reasons: ["medium_ask", ...heldBack] };
+  return { tier: "medium", continuation, reasons: ["medium_ask", ...proseNote, ...heldBack] };
 }
 
 // ── Model power scoring ───────────────────────────────────────────────────────

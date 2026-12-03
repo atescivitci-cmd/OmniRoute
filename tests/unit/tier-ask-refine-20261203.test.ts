@@ -77,3 +77,88 @@ test("C on: scraped-page words alone (security, tenant) in a mid-size ask do not
     assert.ok(t.reasons.some((r) => r.startsWith("keyword_guarded:")));
   });
 });
+
+// ── B: measure the instruction, not pasted data ──────────────────────────────
+
+// Shape of the Busola extraction ask seen in call_logs (2026-12-03): a data fence holding a JSON
+// payload full of scraped page text, then an instruction fence, then a trailer line.
+function factsAsk(jsonChars: number, instruction: string): string {
+  const scraped = {
+    trip: { destination: "Istanbul" },
+    pages: [{ text: `Security Get the KAYAK app tenant ${"x".repeat(jsonChars)}` }],
+  };
+  return [
+    "<facts-aaaa1111>",
+    "PUBLIC SOURCE DATA",
+    "",
+    JSON.stringify(scraped),
+    "</facts-aaaa1111>",
+    "",
+    "<facts-bbbb2222>",
+    instruction,
+    "</facts-bbbb2222>",
+    "",
+    "Return only valid JSON matching complete system output contract.",
+  ].join("\n");
+}
+
+test("B off (default): a big data block makes the ask complex by length", async () => {
+  const { tieredTaskTier } = await mod();
+  await withFlags({}, () => {
+    assert.equal(
+      tieredTaskTier(body(factsAsk(6000, "List the fares you can see."))).tier,
+      "complex"
+    );
+  });
+});
+
+test("B on: pasted JSON and wrapper tags do not count; the short instruction decides", async () => {
+  const { tieredTaskTier, askProse } = await mod();
+  await withFlags({ ROUTING_TIER_ASK_PROSE: "1" }, () => {
+    const ask = factsAsk(6000, "List the fares you can see.");
+    const prose = askProse(ask);
+    assert.ok(prose.length < 300, `prose ${prose.length}`);
+    assert.ok(!prose.includes("KAYAK") && !prose.includes("<facts-"));
+    assert.ok(prose.includes("List the fares you can see."));
+    const t = tieredTaskTier(body(ask));
+    assert.equal(t.tier, "medium");
+    assert.ok(t.reasons.some((r) => r.startsWith("prose_chars:")));
+  });
+});
+
+test("B on: an instruction that is itself heavy stays complex, with its own keyword as the reason", async () => {
+  const { tieredTaskTier } = await mod();
+  await withFlags({ ROUTING_TIER_ASK_PROSE: "1" }, () => {
+    const instruction = `Analyze these retrieved stay product pages for this traveler. ${"Interpret published rates in their source context and keep every material qualifier. ".repeat(14)}`;
+    const t = tieredTaskTier(body(factsAsk(6000, instruction)));
+    assert.equal(t.tier, "complex");
+    assert.ok(t.reasons.includes("heavy_keyword:analyze"));
+    assert.ok(
+      !t.reasons.some((r) => r.startsWith("critical_keyword")),
+      "scraped words are excluded"
+    );
+  });
+});
+
+test("B on: small braces, unbalanced braces and code fences are handled and stay bounded", async () => {
+  const { askProse } = await mod();
+  await withFlags({ ROUTING_TIER_ASK_PROSE: "1" }, () => {
+    assert.equal(askProse('use {"a":1} here'), 'use {"a":1} here', "a small JSON value is prose");
+    const fenced = askProse("before\n```json\n" + "x".repeat(900) + "\n```\nafter");
+    assert.ok(fenced.includes("before") && fenced.includes("after") && !fenced.includes("xxxx"));
+    const started = Date.now();
+    const hostile = askProse("{ ".repeat(200_000) + "the real question");
+    assert.ok(Date.now() - started < 1500, `took ${Date.now() - started} ms`);
+    assert.ok(hostile.includes("the real question"));
+    assert.equal(askProse(""), "");
+  });
+});
+
+test("B and C together: pasted data and a bare keyword in a short instruction decide nothing", async () => {
+  const { tieredTaskTier } = await mod();
+  await withFlags({ ROUTING_TIER_ASK_PROSE: "1", ROUTING_TIER_KEYWORD_GUARD: "1" }, () => {
+    const t = tieredTaskTier(body(factsAsk(6000, "Compare the two fares you can see.")));
+    assert.equal(t.tier, "medium");
+    assert.ok(t.reasons.includes("keyword_guarded:compare"));
+  });
+});
