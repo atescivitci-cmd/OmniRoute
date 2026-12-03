@@ -463,6 +463,8 @@ async function orderByStrategy(
       orderedTargets: autoResult.orderedTargets,
       autoUsedExplicitRouter: autoResult.autoUsedExplicitRouter,
       ...(autoResult.tieredRouting && { tieredRouting: autoResult.tieredRouting }),
+      reviewDiversityUnmet: autoResult.reviewDiversityUnmet,
+      reviewFilteredFamily: autoResult.reviewFilteredFamily,
     };
   }
   const orderedTargets = await applyStrategyOrdering(strategy, initialOrderedTargets, {

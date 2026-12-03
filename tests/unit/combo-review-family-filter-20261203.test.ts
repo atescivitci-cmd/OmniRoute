@@ -114,14 +114,30 @@ test("applyReviewFamilyFilter preserves ranking for survivors", () => {
   );
 });
 
-test("withReviewDiversityHeader stamps 'satisfied' when filter honored", () => {
-  const res = new Response("ok", { status: 200 });
+test("withReviewDiversityHeader stamps 'satisfied' when served model is different family", () => {
+  const res = new Response("ok", {
+    status: 200,
+    headers: { "x-omniroute-model": "openai/gpt-5.6-sol-high" },
+  });
   const out = withReviewDiversityHeader(res, {
     requested: "anthropic",
     unmet: false,
     filtered: "anthropic",
   });
   assert.equal(out.headers.get(UNMET_HEADER), "satisfied");
+});
+
+test("withReviewDiversityHeader stamps 'unmet' when served model is same family despite filter pass", () => {
+  const res = new Response("ok", {
+    status: 200,
+    headers: { "x-omniroute-model": "anthropic/claude-opus-5" },
+  });
+  const out = withReviewDiversityHeader(res, {
+    requested: "anthropic",
+    unmet: false,
+    filtered: "anthropic",
+  });
+  assert.equal(out.headers.get(UNMET_HEADER), "unmet");
 });
 
 test("withReviewDiversityHeader stamps 'unmet' when fallback fired", () => {
@@ -138,4 +154,23 @@ test("withReviewDiversityHeader is a no-op when request was not a review", () =>
   const res = new Response("ok", { status: 200 });
   const out = withReviewDiversityHeader(res, { requested: null });
   assert.equal(out.headers.get(UNMET_HEADER), null);
+});
+
+test("applyReviewFamilyFilter returns unmet when pool is empty and reviewOf is set", () => {
+  const result = applyReviewFamilyFilter([], "anthropic");
+  assert.equal(result.unmet, true);
+  assert.equal(result.filteredFamily, "anthropic");
+  assert.equal(result.targets.length, 0);
+});
+
+test("withReviewDiversityHeader stamps 'satisfied' when no served model header but filter says not unmet", () => {
+  // Fallback: no x-omniroute-model header → cannot verify → trust the filter result
+  const res = new Response("ok", { status: 200 });
+  const out = withReviewDiversityHeader(res, {
+    requested: "anthropic",
+    unmet: false,
+    filtered: "anthropic",
+  });
+  // modelFamily(null) → "other" ≠ "anthropic" → "satisfied"
+  assert.equal(out.headers.get(UNMET_HEADER), "satisfied");
 });
