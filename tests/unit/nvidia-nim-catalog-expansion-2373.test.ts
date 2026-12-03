@@ -17,42 +17,17 @@ const modelIds = new Set(nvidiaProvider.models.map((m) => m.id));
 
 test("#2373: NVIDIA NIM registry gains the newly-observed chat-completions models", () => {
   for (const id of [
-    "abacusai/dracarys-llama-3.1-70b-instruct",
-    "google/gemma-2-2b-it",
-    "google/gemma-3n-e2b-it",
-    "meta/llama-3.1-8b-instruct",
-    "meta/llama-3.2-11b-vision-instruct",
-    "meta/llama-4-maverick-17b-128e-instruct",
-    "meta/llama-guard-4-12b",
-    "mistralai/ministral-14b-instruct-2512",
-    "mistralai/mistral-medium-3.5-128b",
-    "mistralai/mistral-nemotron",
-    "mistralai/mixtral-8x7b-instruct-v0.1",
-    "nvidia/ising-calibration-1-35b-a3b",
-    "nvidia/llama-3.1-nemoguard-8b-content-safety",
-    "nvidia/llama-3.3-nemotron-super-49b-v1.5",
-    "nvidia/nemotron-3-nano-30b-a3b",
+    // 2026-12-03: pruned against upstream ground truth. 21 of the 22 ids
+    // ported from decolua/9router#2373 now return 410 Gone and were removed
+    // from the registry; only upstream-confirmed ids remain asserted.
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "nvidia/nemotron-nano-12b-v2-vl",
-    "nvidia/nvidia-nemotron-nano-9b-v2",
-    "qwen/qwen3-next-80b-a3b-instruct",
-    "sarvamai/sarvam-m",
-    "stockmark/stockmark-2-100b-instruct",
-    "upstage/solar-10.7b-instruct",
   ]) {
     assert.ok(modelIds.has(id), `expected nvidia registry to include ${id}`);
   }
 });
 
 test("#2373: reasoning-capable NVIDIA-hosted models are flagged supportsReasoning", () => {
-  const reasoningIds = [
-    "nvidia/ising-calibration-1-35b-a3b",
-    "nvidia/nemotron-3-nano-30b-a3b",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "nvidia/nemotron-nano-12b-v2-vl",
-    "nvidia/nvidia-nemotron-nano-9b-v2",
-    "qwen/qwen3-next-80b-a3b-instruct",
-  ];
+  const reasoningIds = ["nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"];
   for (const id of reasoningIds) {
     const model = nvidiaProvider.models.find((m) => m.id === id);
     assert.ok(model, `model ${id} must exist`);
@@ -65,8 +40,12 @@ test("#2373/#3329: minimaxai/minimax-m3 stays excluded from the nvidia tier", ()
     !modelIds.has("minimaxai/minimax-m3"),
     "minimaxai/minimax-m3 must not be re-added to the nvidia registry (404 upstream, #3329)"
   );
-  // sanity: the working sibling stays listed
-  assert.ok(modelIds.has("minimaxai/minimax-m2.7"), "minimaxai/minimax-m2.7 stays available");
+  // 2026-12-03: minimax-m2.7 also reached end-of-life upstream (410 Gone).
+  assert.ok(!modelIds.has("minimaxai/minimax-m2.7"), "EOL minimaxai/minimax-m2.7 (410) removed");
+  assert.ok(
+    modelIds.has("minimaxai/minimax-m3.1-flash"),
+    "minimaxai/minimax-m3.1-flash stays available"
+  );
 });
 
 test("#2373: non-chat model kinds (NER/diffusion) from the upstream PR are not ported into the chat registry", () => {
