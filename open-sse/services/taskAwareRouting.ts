@@ -976,7 +976,11 @@ export interface TieredTaskTier {
   tier: TaskTier;
   /** The newest message is a tool result: this turn is inside a tool loop. */
   continuation: boolean;
-  /** Why: "simple_ask", "complex_ask", "medium_ask", plus "tool_loop_floor" when it applied. */
+  /**
+   * Why: "simple_ask", "complex_ask", "medium_ask", plus "tool_loop_floor" when it applied. A complex
+   * tier also lists every rule that fired after "complex_ask": ask_length:<chars>,
+   * heavy_keyword:<word>, critical_keyword:<word>, operation_cue:<word> (logging detail only).
+   */
   reasons: string[];
 }
 
@@ -1003,7 +1007,19 @@ export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
     HEAVY_TASK_RE.test(ask) ||
     CRITICAL_TASK_RE.test(ask) ||
     COMPLEX_OPERATION_CUE_RE.test(ask);
-  if (complex) return { tier: "complex", continuation, reasons: ["complex_ask"] };
+  if (complex) {
+    // Detail only: which rule(s) made the ask complex, so a logged row can be explained
+    // without replaying a body the call log may have truncated. "complex_ask" stays first.
+    const reasons = ["complex_ask"];
+    if (ask.length >= COMPLEX_ASK_MIN_CHARS) reasons.push(`ask_length:${ask.length}`);
+    const heavy = HEAVY_TASK_RE.exec(ask);
+    if (heavy) reasons.push(`heavy_keyword:${heavy[0].toLowerCase()}`);
+    const critical = CRITICAL_TASK_RE.exec(ask);
+    if (critical) reasons.push(`critical_keyword:${critical[0].toLowerCase()}`);
+    const cue = COMPLEX_OPERATION_CUE_RE.exec(ask);
+    if (cue) reasons.push(`operation_cue:${cue[0].trim().toLowerCase()}`);
+    return { tier: "complex", continuation, reasons };
+  }
   if (isSimpleConversationalAsk(safe, s)) {
     return continuation
       ? { tier: "medium", continuation, reasons: ["simple_ask", "tool_loop_floor"] }
