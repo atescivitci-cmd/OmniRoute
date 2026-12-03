@@ -775,15 +775,27 @@ export async function resolveComboTargetPipeline(
   // the reviewer is guaranteed to come from a different family. Falls back to
   // the unfiltered pool with `reviewDiversityUnmet=true` (chat.ts stamps the
   // `x-cammy-review-diversity: unmet` response header).
+  // Item 12: for `auto` strategy, the review-family filter is applied inside
+  // resolveAutoStrategy.ts after expandAutoCandidatePool. For other strategies,
+  // apply it here. The auto path threads results back via orderByStrategy's return.
   const reviewOfRaw = deps.relayOptions?.reviewOfFamily;
   const reviewOf =
     typeof reviewOfRaw === "string" && reviewOfRaw.trim().length > 0
       ? (reviewOfRaw as ReviewFamily)
       : null;
-  const reviewFilter = applyReviewFamilyFilter(orderedTargets, reviewOf, log);
-  orderedTargets = reviewFilter.targets;
-  const reviewDiversityUnmet = reviewFilter.unmet;
-  const reviewFilteredFamily = reviewFilter.filteredFamily;
+  let reviewDiversityUnmet: boolean;
+  let reviewFilteredFamily: ReviewFamily | null;
+  if (strategy === "auto") {
+    // Auto strategy applies the filter inside resolveAutoStrategy.ts after catalog
+    // expansion. Skip the pre-expansion filter here to avoid false unmet on empty pool.
+    reviewDiversityUnmet = false;
+    reviewFilteredFamily = null;
+  } else {
+    const reviewFilter = applyReviewFamilyFilter(orderedTargets, reviewOf, log);
+    orderedTargets = reviewFilter.targets;
+    reviewDiversityUnmet = reviewFilter.unmet;
+    reviewFilteredFamily = reviewFilter.filteredFamily;
+  }
 
   const overflow = getKnownContextOverflow(orderedTargets, body);
   if (overflow) {
@@ -805,6 +817,14 @@ export async function resolveComboTargetPipeline(
     return ordering;
   }
   const { autoUsedExplicitRouter } = ordering;
+
+  // Item 12: for auto strategy, the real review-family filter results come from
+  // resolveAutoStrategy.ts (via orderByStrategy return). Override the locals that
+  // were initialized to (false, null) above.
+  if (strategy === "auto" && "reviewDiversityUnmet" in ordering) {
+    reviewDiversityUnmet = Boolean(ordering.reviewDiversityUnmet);
+    reviewFilteredFamily = (ordering.reviewFilteredFamily as ReviewFamily) ?? null;
+  }
 
   const continuity = await applyContinuityFilters(deps, ordering.orderedTargets);
   if ("earlyResponse" in continuity) {
