@@ -251,6 +251,11 @@ import {
   withTieredRoutingHeaders,
   type TieredRoutingSink,
 } from "./combo/tieredRoutingHeaders.ts";
+import {
+  REVIEW_FAMILY_SINK_KEY,
+  withReviewDiversityHeader,
+  type ReviewFamilySink,
+} from "./combo/reviewFamilyFilter.ts";
 import { measurementSettings } from "./autoCombo/measurementLane.ts";
 import {
   computeSpeedEvidence,
@@ -947,6 +952,10 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
   const existingSink = options.relayOptions?.[TIERED_ROUTING_SINK_KEY] as
     TieredRoutingSink | undefined;
   const tieredSink: TieredRoutingSink = existingSink ?? {};
+  // Item 12: parallel review-family sink (same owner pattern as tieredSink).
+  const existingReviewSink = options.relayOptions?.[REVIEW_FAMILY_SINK_KEY] as
+    ReviewFamilySink | undefined;
+  const reviewFamilySink: ReviewFamilySink = existingReviewSink ?? {};
   options = {
     ...options,
     correlationId: requestId,
@@ -960,6 +969,7 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
       ...options.relayOptions,
       routingRequestId: requestId,
       [TIERED_ROUTING_SINK_KEY]: tieredSink,
+      [REVIEW_FAMILY_SINK_KEY]: reviewFamilySink,
     },
   };
   // All admitted providers, including local Ollama, use the same ordered pool.
@@ -975,7 +985,12 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
       handleComboChatRemote({ ...options, signal: target?.modelAbortSignal }),
   })(options.body, options.combo.name);
   // Only the call that created the sink stamps it, so a nested combo is stamped once.
-  return existingSink ? response : withTieredRoutingHeaders(response, tieredSink.hint);
+  const tieredResponse = existingSink
+    ? response
+    : withTieredRoutingHeaders(response, tieredSink.hint);
+  return existingReviewSink
+    ? tieredResponse
+    : withReviewDiversityHeader(tieredResponse, reviewFamilySink);
 }
 
 async function handleComboChatRemote({
@@ -1185,6 +1200,19 @@ async function handleComboChatRemote({
   const tieredSink = relayOptions?.[TIERED_ROUTING_SINK_KEY] as TieredRoutingSink | undefined;
   if (targetResolution.tieredRouting && tieredSink && typeof tieredSink === "object") {
     tieredSink.hint = targetResolution.tieredRouting;
+  }
+  // Item 12: expose review-family filter outcome to the outer call (chat.ts
+  // stamps `x-cammy-review-diversity: satisfied|unmet` on the response).
+  const reviewFamilySink = relayOptions?.[REVIEW_FAMILY_SINK_KEY] as ReviewFamilySink | undefined;
+  if (reviewFamilySink && typeof reviewFamilySink === "object") {
+    const requestedRaw = relayOptions?.reviewOfFamily;
+    reviewFamilySink.requested =
+      typeof requestedRaw === "string" && requestedRaw.length > 0
+        ? (requestedRaw as ReviewFamilySink["requested"])
+        : null;
+    reviewFamilySink.unmet = Boolean(targetResolution.reviewDiversityUnmet);
+    reviewFamilySink.filtered = (targetResolution.reviewFilteredFamily ??
+      null) as ReviewFamilySink["filtered"];
   }
   const _sticky = targetResolution.sticky;
   let orderedTargets = targetResolution.orderedTargets;

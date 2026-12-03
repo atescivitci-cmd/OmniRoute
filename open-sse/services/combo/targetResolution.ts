@@ -91,6 +91,7 @@ import {
   type ApplyStickinessResult,
 } from "./sessionStickiness.ts";
 import { applyRequestTagRouting } from "./autoStrategy.ts";
+import { applyReviewFamilyFilter, type ReviewFamily } from "./reviewFamilyFilter.ts";
 import type {
   ComboCollectionLike,
   ComboLike,
@@ -142,6 +143,10 @@ export interface ResolvedComboTargetPipeline {
   /** Session-stickiness result — the attempt loop reads `.messageHash` on success/failure. */
   sticky: ApplyStickinessResult;
   preScreenMap: Map<string, PreScreenResult>;
+  /** Item 12: `true` when review-family filter emptied the pool and fell back. */
+  reviewDiversityUnmet?: boolean;
+  /** Item 12: the family that was filtered out (or null when not a review). */
+  reviewFilteredFamily?: ReviewFamily | null;
   /** ROUTING_TIERED_WEIGHTS only: tier and measured speeds for the response headers. */
   tieredRouting?: TieredRoutingHint;
 }
@@ -763,6 +768,20 @@ export async function resolveComboTargetPipeline(
         );
 
   orderedTargets = await applyRequestTagRouting(orderedTargets, body, log);
+  // Item 12: different-family review rule. When `x-cammy-review-of` was set on
+  // the incoming request, drop candidates in the same family BEFORE scoring so
+  // the reviewer is guaranteed to come from a different family. Falls back to
+  // the unfiltered pool with `reviewDiversityUnmet=true` (chat.ts stamps the
+  // `x-cammy-review-diversity: unmet` response header).
+  const reviewOfRaw = deps.relayOptions?.reviewOfFamily;
+  const reviewOf =
+    typeof reviewOfRaw === "string" && reviewOfRaw.trim().length > 0
+      ? (reviewOfRaw as ReviewFamily)
+      : null;
+  const reviewFilter = applyReviewFamilyFilter(orderedTargets, reviewOf, log);
+  orderedTargets = reviewFilter.targets;
+  const reviewDiversityUnmet = reviewFilter.unmet;
+  const reviewFilteredFamily = reviewFilter.filteredFamily;
 
   const overflow = getKnownContextOverflow(orderedTargets, body);
   if (overflow) {
@@ -848,6 +867,8 @@ export async function resolveComboTargetPipeline(
     getWeightedStepKeyForTarget,
     sticky: continuity.sticky,
     preScreenMap,
+    reviewDiversityUnmet,
+    reviewFilteredFamily,
     ...(tieredRouting && {
       tieredRouting: {
         ...tieredRouting,
