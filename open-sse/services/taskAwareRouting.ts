@@ -979,9 +979,24 @@ export interface TieredTaskTier {
   /**
    * Why: "simple_ask", "complex_ask", "medium_ask", plus "tool_loop_floor" when it applied. A complex
    * tier also lists every rule that fired after "complex_ask": ask_length:<chars>,
-   * heavy_keyword:<word>, critical_keyword:<word>, operation_cue:<word> (logging detail only).
+   * heavy_keyword:<word>, heavy_context:<snippet>, critical_keyword:<word>,
+   * critical_context:<snippet>, operation_cue:<word> (logging detail only).
    */
   reasons: string[];
+}
+
+/** Characters kept on each side of a matched keyword in a tier reason (logging only). */
+const KEYWORD_CONTEXT_CHARS = 30;
+
+/**
+ * A short, single-line window of the ask around the word that made it complex, so a logged row
+ * can be explained even when the call log truncated the body. Whitespace is collapsed; the
+ * snippet is capped at KEYWORD_CONTEXT_CHARS each side and stays inside the local database.
+ */
+function keywordContext(ask: string, index: number, length: number): string {
+  const from = Math.max(0, index - KEYWORD_CONTEXT_CHARS);
+  const to = Math.min(ask.length, index + length + KEYWORD_CONTEXT_CHARS);
+  return `${from > 0 ? "…" : ""}${ask.slice(from, to).replace(/\s+/g, " ").trim()}${to < ask.length ? "…" : ""}`;
 }
 
 /**
@@ -1013,9 +1028,15 @@ export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
     const reasons = ["complex_ask"];
     if (ask.length >= COMPLEX_ASK_MIN_CHARS) reasons.push(`ask_length:${ask.length}`);
     const heavy = HEAVY_TASK_RE.exec(ask);
-    if (heavy) reasons.push(`heavy_keyword:${heavy[0].toLowerCase()}`);
+    if (heavy) {
+      reasons.push(`heavy_keyword:${heavy[0].toLowerCase()}`);
+      reasons.push(`heavy_context:${keywordContext(ask, heavy.index, heavy[0].length)}`);
+    }
     const critical = CRITICAL_TASK_RE.exec(ask);
-    if (critical) reasons.push(`critical_keyword:${critical[0].toLowerCase()}`);
+    if (critical) {
+      reasons.push(`critical_keyword:${critical[0].toLowerCase()}`);
+      reasons.push(`critical_context:${keywordContext(ask, critical.index, critical[0].length)}`);
+    }
     const cue = COMPLEX_OPERATION_CUE_RE.exec(ask);
     if (cue) reasons.push(`operation_cue:${cue[0].trim().toLowerCase()}`);
     return { tier: "complex", continuation, reasons };
