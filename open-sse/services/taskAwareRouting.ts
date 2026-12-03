@@ -985,6 +985,18 @@ export interface TieredTaskTier {
   reasons: string[];
 }
 
+export const TIER_KEYWORD_GUARD_FLAG = "ROUTING_TIER_KEYWORD_GUARD";
+/** With the guard on, a heavy/critical keyword counts only in an ask at least this long. A judgment
+ *  constant, not fitted to traffic; deliberately a quarter of COMPLEX_ASK_MIN_CHARS. */
+export const KEYWORD_MIN_ASK_CHARS = 1000;
+
+export function isTierKeywordGuardEnabled(): boolean {
+  const raw = String(process.env[TIER_KEYWORD_GUARD_FLAG] ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
 /** Characters kept on each side of a matched keyword in a tier reason (logging only). */
 const KEYWORD_CONTEXT_CHARS = 30;
 
@@ -1017,36 +1029,41 @@ export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
   const s = getTaskSignals(safe);
   const { ask } = extractCurrentAsk(safe);
   const continuation = classifyToolContinuation(safe).continuation;
-  const complex =
-    ask.length >= COMPLEX_ASK_MIN_CHARS ||
-    HEAVY_TASK_RE.test(ask) ||
-    CRITICAL_TASK_RE.test(ask) ||
-    COMPLEX_OPERATION_CUE_RE.test(ask);
+  const heavy = HEAVY_TASK_RE.exec(ask);
+  const critical = CRITICAL_TASK_RE.exec(ask);
+  const cue = COMPLEX_OPERATION_CUE_RE.exec(ask);
+  // ROUTING_TIER_KEYWORD_GUARD (default off): a bare heavy/critical keyword no longer makes an
+  // ask complex by itself. It counts only in an ask long enough to be real work
+  // (KEYWORD_MIN_ASK_CHARS). A leading operation cue and the length rule are unchanged.
+  const keywordHit = Boolean(heavy || critical);
+  const guarded = isTierKeywordGuardEnabled();
+  const keywordCounts = guarded ? keywordHit && ask.length >= KEYWORD_MIN_ASK_CHARS : keywordHit;
+  const complex = ask.length >= COMPLEX_ASK_MIN_CHARS || keywordCounts || Boolean(cue);
   if (complex) {
     // Detail only: which rule(s) made the ask complex, so a logged row can be explained
     // without replaying a body the call log may have truncated. "complex_ask" stays first.
     const reasons = ["complex_ask"];
     if (ask.length >= COMPLEX_ASK_MIN_CHARS) reasons.push(`ask_length:${ask.length}`);
-    const heavy = HEAVY_TASK_RE.exec(ask);
-    if (heavy) {
+    if (heavy && keywordCounts) {
       reasons.push(`heavy_keyword:${heavy[0].toLowerCase()}`);
       reasons.push(`heavy_context:${keywordContext(ask, heavy.index, heavy[0].length)}`);
     }
-    const critical = CRITICAL_TASK_RE.exec(ask);
-    if (critical) {
+    if (critical && keywordCounts) {
       reasons.push(`critical_keyword:${critical[0].toLowerCase()}`);
       reasons.push(`critical_context:${keywordContext(ask, critical.index, critical[0].length)}`);
     }
-    const cue = COMPLEX_OPERATION_CUE_RE.exec(ask);
     if (cue) reasons.push(`operation_cue:${cue[0].trim().toLowerCase()}`);
     return { tier: "complex", continuation, reasons };
   }
+  // The guard held back a keyword that would have made this complex: say so in the reasons.
+  const heldBack =
+    keywordHit && guarded ? [`keyword_guarded:${(heavy ?? critical)![0].toLowerCase()}`] : [];
   if (isSimpleConversationalAsk(safe, s)) {
     return continuation
-      ? { tier: "medium", continuation, reasons: ["simple_ask", "tool_loop_floor"] }
-      : { tier: "simple", continuation, reasons: ["simple_ask"] };
+      ? { tier: "medium", continuation, reasons: ["simple_ask", "tool_loop_floor", ...heldBack] }
+      : { tier: "simple", continuation, reasons: ["simple_ask", ...heldBack] };
   }
-  return { tier: "medium", continuation, reasons: ["medium_ask"] };
+  return { tier: "medium", continuation, reasons: ["medium_ask", ...heldBack] };
 }
 
 // ── Model power scoring ───────────────────────────────────────────────────────
