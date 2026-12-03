@@ -70,6 +70,10 @@ import {
   resolveProviderAlias,
 } from "@omniroute/open-sse/services/model.ts";
 import { applyRequestTagRouting } from "@omniroute/open-sse/services/combo/autoStrategy.ts";
+import {
+  parseReviewOfFamily,
+  UNMET_HEADER as REVIEW_UNMET_HEADER,
+} from "@omniroute/open-sse/services/combo/reviewFamilyFilter.ts";
 import { errorResponse } from "@omniroute/open-sse/utils/error.ts";
 import { getImageModelEntry } from "@omniroute/open-sse/config/imageRegistry.ts";
 import { acceptHeaderForcesStream } from "@omniroute/open-sse/utils/aiSdkCompat.ts";
@@ -839,6 +843,12 @@ export async function handleChat(
     // TRACKER44_SESSION_PLUMBING_V1: same-terminal continuity is a priority
     // combo. Carry the AUTH-resolved key explicitly; otherwise combo.ts derives
     // an input hash, treats the terminal id as absent, and removes every gh lane.
+    // Item 12: pre-scoring review-family filter is driven by the
+    // `x-cammy-review-of` client header. Thread the normalized family slug
+    // into relayOptions so targetResolution.ts can drop same-family candidates.
+    const reviewOfFamily = parseReviewOfFamily(
+      (clientRawRequest?.headers ?? null) as Record<string, unknown> | null
+    );
     const relayOptions = {
       ...buildComboRelayOptions({
         combo,
@@ -849,6 +859,7 @@ export async function handleChat(
         perRequestAutoControls,
       }),
       qualityOwnerId: apiKeyInfo?.id ?? null,
+      reviewOfFamily,
     };
     telemetry.endPhase();
 

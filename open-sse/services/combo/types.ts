@@ -85,6 +85,8 @@ export type ComboRelayOptions = {
   budgetCap?: number | null;
   /** Per-request X-OmniRoute-Budget-Fallback value ("cheapest" | "strict") — #3470. */
   budgetFallback?: "cheapest" | "strict" | null;
+  /** Item 12: x-cammy-review-of header value (normalized family). Review-diversity filter. */
+  reviewOfFamily?: string | null;
   [key: string]: unknown;
 };
 
