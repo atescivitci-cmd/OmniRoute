@@ -1,4 +1,5 @@
 import { FORMATS } from "../../translator/formats.ts";
+import { extractUsage } from "../../utils/usageTracking.ts";
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -141,13 +142,25 @@ export function normalizeClaudeSafeguardsInitialSystem(body: UnknownRecord): Unk
  */
 export function relayClaudeServerSafeguardsResponse(
   response: Response,
-  onFinalize: () => void
+  onFinalize: (meta?: { usage: unknown; responseBody: unknown }) => void
 ): Response {
+  // SAFEGUARDS_USAGE_TEE_V1 (local patch, not upstream): the native Claude
+  // server-safeguards relay forwards upstream bytes byte-for-byte and never
+  // parsed usage, so these requests logged tokens=0 and has_response_body=0 —
+  // invisible to local cost/quota accounting. This tee parses a COPY of the SSE
+  // bytes to recover Claude message_start/message_delta usage while enqueuing
+  // the ORIGINAL bytes unchanged; safeguards byte semantics are untouched. The
+  // merge mirrors stream.ts createStreamTransformer (never overwrite >0 with 0).
   let finalized = false;
+  let usage: Record<string, number> | null = null;
   const finalize = () => {
     if (finalized) return;
     finalized = true;
-    onFinalize();
+    onFinalize(
+      usage
+        ? { usage, responseBody: { usage, _nativeClaudeServerSafeguards: true, _streamed: true } }
+        : undefined
+    );
   };
   if (!response.body) {
     finalize();
@@ -158,15 +171,58 @@ export function relayClaudeServerSafeguardsResponse(
     });
   }
 
+  const decoder = new TextDecoder();
+  let lineBuffer = "";
+  const LINE_CAP = 1 << 20;
+  const mergeUsage = (extracted: unknown) => {
+    if (!extracted || typeof extracted !== "object") return;
+    if (!usage) usage = {};
+    const u = usage as Record<string, number>;
+    const eu = extracted as Record<string, number>;
+    if (eu.prompt_tokens > 0) u.prompt_tokens = eu.prompt_tokens;
+    if (eu.completion_tokens > 0) u.completion_tokens = eu.completion_tokens;
+    if (eu.total_tokens > 0) u.total_tokens = eu.total_tokens;
+    if (eu.cache_read_input_tokens) u.cache_read_input_tokens = eu.cache_read_input_tokens;
+    if (eu.cache_creation_input_tokens)
+      u.cache_creation_input_tokens = eu.cache_creation_input_tokens;
+  };
+  const scanForUsage = (text: string) => {
+    lineBuffer += text;
+    if (lineBuffer.length > LINE_CAP) lineBuffer = lineBuffer.slice(-LINE_CAP);
+    let nl: number;
+    while ((nl = lineBuffer.indexOf("\n")) !== -1) {
+      const line = lineBuffer.slice(0, nl).trim();
+      lineBuffer = lineBuffer.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      try {
+        mergeUsage(extractUsage(JSON.parse(payload)));
+      } catch {
+        // non-JSON keepalive or partial line: bytes already forwarded, ignore
+      }
+    }
+  };
+
   const reader = response.body.getReader();
   const relayedBody = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
         if (done) {
+          try {
+            scanForUsage(decoder.decode());
+          } catch {
+            /* ignore decode flush errors */
+          }
           finalize();
           controller.close();
           return;
+        }
+        try {
+          scanForUsage(decoder.decode(value, { stream: true }));
+        } catch {
+          /* usage tee must never affect byte forwarding */
         }
         controller.enqueue(value);
       } catch (error) {

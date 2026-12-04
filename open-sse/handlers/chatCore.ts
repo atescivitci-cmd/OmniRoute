@@ -4935,7 +4935,8 @@ async function handleChatCoreRequest({
     stripStaleForwardingHeaders(relayHeaders);
     stripNextMiddlewareControlHeaders(relayHeaders);
     const responseStatus = providerResponse.status;
-    const finalizeRelay = () => {
+    const finalizeRelay = (meta?: { usage?: unknown; responseBody?: unknown }) => {
+      // SAFEGUARDS_USAGE_TEE_V1: forward usage/body recovered by the relay tee.
       finalizePendingScope(pendingScope, {
         status: responseStatus,
         providerResponse: { _nativeClaudeServerSafeguards: true },
@@ -4951,6 +4952,8 @@ async function handleChatCoreRequest({
         status: responseStatus,
         providerRequest: finalBody || translatedBody,
         cacheSource: "upstream",
+        tokens: meta?.usage,
+        responseBody: meta?.responseBody,
       });
     };
 
