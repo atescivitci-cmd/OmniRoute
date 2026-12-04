@@ -33,6 +33,7 @@ import {
   summarizeProviderRanks,
 } from "../autoCombo/failureEvidence.ts";
 import { localFallbackTier } from "../autoCombo/localFallbackPolicy.ts";
+import { applyServerSafeguardsFilter } from "./safeguardsFilter.ts";
 import type { TieredRoutingHint } from "./tieredRoutingHeaders.ts";
 import {
   resolveRequestModePack,
@@ -553,10 +554,27 @@ export async function resolveAutoStrategyOrder(
     candidate.cacheAffinity = cacheAffinityScores.get(promptCacheTargetIdentity(candidate)) ?? 0;
   }
   demoteAllCredentialCooledCandidates(candidates);
-  const routableCandidates = candidates.filter(
+  const quotaRoutableCandidates = candidates.filter(
     (candidate) => candidate.quotaCutoffBlocked !== true
   );
-  const quotaBlockedCount = candidates.length - routableCandidates.length;
+  // B1: a request carrying server safeguards prefers targets that can carry them. Eligibility
+  // filter on the routable (quota-healthy) set; unmet (no qualifying candidate) filters nothing.
+  const safeguardsFilter = applyServerSafeguardsFilter(quotaRoutableCandidates, body, {
+    healthy: (candidate) => candidate.circuitBreakerState !== "OPEN",
+  });
+  const routableCandidates = safeguardsFilter.kept;
+  if (safeguardsFilter.outcome.required) {
+    log.info(
+      "COMBO",
+      JSON.stringify({
+        event: safeguardsFilter.outcome.met ? "prefilter_drop" : "prefilter_unmet",
+        stage: "server_safeguards",
+        combo: combo.name,
+        dropped: safeguardsFilter.dropped.map((c) => `${c.provider}/${c.model}`),
+      })
+    );
+  }
+  const quotaBlockedCount = candidates.length - quotaRoutableCandidates.length;
   if (quotaBlockedCount > 0) {
     log.info(
       "COMBO",
@@ -565,7 +583,7 @@ export async function resolveAutoStrategyOrder(
   }
   // G2: Register candidates so chatCore can mark quotaSoftPenalty via setCandidateQuotaSoftPenalty.
   _registerExecutionCandidates(routableCandidates);
-  if (candidates.length > 0 && routableCandidates.length === 0) {
+  if (candidates.length > 0 && quotaRoutableCandidates.length === 0) {
     return {
       earlyResponse: unavailableResponse(
         429,
@@ -1054,8 +1072,14 @@ export async function resolveAutoStrategyOrder(
     // appended because buildAutoCandidates is the visibility/connection
     // admission gate; appending the raw pool re-admitted hidden models.
     const fallbackTail = fitFirstDecision ? rankedTargets : candidateBackedTargets;
+    // B1: when the safeguards filter applied, the candidates it dropped go last, so a request
+    // does not fail outright when every Claude attempt fails at runtime (the cost is the
+    // client-classifier fallback in that rare case).
+    const safeguardsTail = safeguardsFilter.dropped
+      .map((candidate) => targetForCandidate(candidate, eligibleTargets))
+      .filter((target): target is ResolvedComboTarget => target !== null);
     orderedTargets = dedupeTargetsByExecutionKey(
-      [selectedTarget, ...rankedTargets, ...fallbackTail].filter(
+      [selectedTarget, ...rankedTargets, ...fallbackTail, ...safeguardsTail].filter(
         (entry): entry is ResolvedComboTarget => entry !== undefined && entry !== null
       )
     );
@@ -1075,6 +1099,7 @@ export async function resolveAutoStrategyOrder(
         factors: {
           policy: "fit-first-free",
           ...(winner.factors.rankingPolicy && { rankingPolicy: winner.factors.rankingPolicy }),
+          ...(safeguardsFilter.outcome.required && { serverSafeguards: safeguardsFilter.outcome }),
           costAdmissionMode: captureConfiguredAccountPolicy().enabled
             ? "configured-accounts"
             : "zero-cost",

@@ -23,6 +23,8 @@ import { getCircuitBreaker } from "../../../src/shared/utils/circuitBreaker";
 import { fisherYatesShuffle, getNextFromDeck } from "../../../src/shared/utils/shuffleDeck";
 import { handleFusionChat, type FusionTuning } from "../fusion.ts";
 import { parseModel } from "../model.ts";
+import { hasServerSafeguards } from "../../handlers/chatCore/claudeServerSafeguards.ts";
+import { providerCarriesServerSafeguards } from "./safeguardsFilter.ts";
 import { handlePipelineChat, type PipelineStep } from "../pipeline.ts";
 import {
   classifyToolContinuation,
@@ -432,6 +434,16 @@ export async function tryPinnedModelDispatch(args: {
   // pin instead and let the strategy pick a compatible target. The probe reads only the
   // request shape and the target's catalog data; no provider or model is named here.
   const pinParsed = parseModel(pinnedModel);
+  // B1: a pin bypasses ranking, so it must not carry a safeguards request to a target that
+  // cannot honour them. Drop it and let the strategy reselect (it prefers a Claude target).
+  if (
+    pinParsed.provider &&
+    !providerCarriesServerSafeguards(pinParsed.provider) &&
+    hasServerSafeguards(body)
+  ) {
+    receipt("server_safeguards_target_required", { pinEligible: false });
+    return null;
+  }
   if (pinParsed.provider && pinParsed.model) {
     const compatibility = probeRequestCompatibility(
       body,
