@@ -57,6 +57,38 @@ function getCacheState() {
   return globalThis.__omnirouteCredentialCache;
 }
 
+// ── Transition logging (CREDENTIAL_GATE_LOG_V1) ───────────────────────────
+//
+// The credential gate skips every target of a connection whose cached status is "error",
+// and until now nothing recorded WHY a connection entered or left that state (the
+// terminal_state_retained path wrote no log at all). One line per CHANGE of (status, error
+// type) makes a gating incident explainable from app.log. Repeated identical results are
+// not logged, so a connection that stays bad does not log every sweep.
+
+const LOG_PREFIX = "[CredentialHealth]";
+const LOG_ERROR_MAX = 160;
+
+/** @internal exported for tests: shorten and scrub an error string before it is logged. */
+export function sanitizeHealthError(message: string | undefined): string {
+  if (!message) return "";
+  return message
+    .replace(/\s+/g, " ")
+    .replace(/[A-Za-z0-9_\-.+/=]{40,}/g, "[redacted]")
+    .slice(0, LOG_ERROR_MAX);
+}
+
+function shortId(connectionId: string): string {
+  return connectionId.slice(0, 8);
+}
+
+function logGateTransition(line: string): void {
+  try {
+    console.log(LOG_PREFIX, line);
+  } catch {
+    // logging must never affect the gate
+  }
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 /**
@@ -71,6 +103,12 @@ export function getCredentialHealth(connectionId: string): CredentialHealthStatu
   if (Date.now() > entry.expiresAt) {
     // Expired — remove and return undefined
     state.cache.delete(connectionId);
+    if (entry.status.status === "error") {
+      logGateTransition(
+        `gate lifted by expiry: ${entry.status.provider}/${shortId(connectionId)} was error` +
+          ` (${entry.status.lastErrorType || "unknown"}), entry aged out; untested until next sweep`
+      );
+    }
     return undefined;
   }
 
@@ -132,6 +170,23 @@ export function setCredentialHealth(
       : status === "active"
         ? 0
         : (prev?.status.consecutiveFailures ?? 0);
+
+  const prevStatus = prev?.status.status;
+  const prevType = prev?.status.lastErrorType;
+  if (prevStatus !== status || (status === "error" && prevType !== lastErrorType)) {
+    if (status === "error") {
+      logGateTransition(
+        `gate ON: ${provider}/${shortId(connectionId)} ${prevStatus ?? "none"} -> error` +
+          ` type=${lastErrorType || "unknown"} source=${lastErrorSource || "unknown"}` +
+          ` failures=${consecutiveFailures} error="${sanitizeHealthError(lastError)}"`
+      );
+    } else if (prevStatus === "error") {
+      logGateTransition(
+        `gate OFF: ${provider}/${shortId(connectionId)} error -> ${status}` +
+          ` after ${prev?.status.consecutiveFailures ?? 0} failure(s)`
+      );
+    }
+  }
 
   state.cache.set(connectionId, {
     status: {
