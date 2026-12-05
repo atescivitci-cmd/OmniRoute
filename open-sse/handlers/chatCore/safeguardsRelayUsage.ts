@@ -45,6 +45,8 @@ export type SafeguardsRelayUsageContext = {
   endpoint?: string | null | undefined;
   /** USAGE_CONTENT_TIMING_V1 fields from the relay tee; absent = not observed. */
   contentTiming?: UsageContentTimingFields;
+  /** USAGE_MAX_TOKENS_V1: the output cap the client requested; absent/null = none stated. */
+  maxTokens?: number | null;
   cashClass?: CashClass;
   costProvider?: string | null;
   calculateCost: CostResolver;
@@ -89,6 +91,7 @@ export function recordSafeguardsRelayUsage(
       comboStrategy: ctx.comboStrategy,
       endpoint: ctx.endpoint,
       contentTiming: ctx.contentTiming,
+      maxTokens: ctx.maxTokens,
     });
 
     recorders.recordCost({

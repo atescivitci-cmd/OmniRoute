@@ -30,6 +30,8 @@ export function buildFailureUsageRecord(opts: {
   tokens?: object | null;
   /** Content timing observed on the stream before it failed; absent when no stream was observed. */
   contentTiming?: UsageContentTimingFields;
+  /** USAGE_MAX_TOKENS_V1: the output cap the client requested; absent/null = none stated. */
+  maxTokens?: number | null;
 }) {
   return {
     provider: opts.provider || "unknown",
@@ -51,5 +53,6 @@ export function buildFailureUsageRecord(opts: {
     comboStrategy: opts.isCombo ? opts.comboStrategy || undefined : undefined,
     endpoint: opts.endpoint || undefined,
     ...(opts.contentTiming && opts.contentTiming),
+    ...(opts.maxTokens != null && { maxTokens: opts.maxTokens }),
   };
 }

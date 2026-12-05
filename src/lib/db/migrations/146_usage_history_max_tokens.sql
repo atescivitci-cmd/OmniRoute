@@ -1,0 +1,14 @@
+-- Migration 146: requested output cap on usage_history (USAGE_MAX_TOKENS_V1, observation only)
+-- Latency normalised by output length and an output that stopped with stop_reason max_tokens both
+-- need the cap the client asked for, and usage_history never stored it. One new nullable column:
+--   max_tokens  the integer output cap in the request body the client sent (max_tokens,
+--               max_completion_tokens, max_output_tokens or Gemini generationConfig.maxOutputTokens,
+--               first finite positive integer wins). Only the integer is stored.
+-- NULL = the client stated no usable cap, the row was written before this column existed, or
+-- USAGE_MAX_TOKENS_V1 was switched off. Nullable and idempotent. No index. Nothing routes on it.
+--
+-- NOTE: the runner applies this migration in code (applyMaxTokensMigration in migrationRunner.ts)
+-- so a column that already exists is not an error. This file is the readable record of the change
+-- and is not executed as-is.
+--   ALTER TABLE usage_history ADD COLUMN max_tokens INTEGER DEFAULT NULL;
+SELECT 1;

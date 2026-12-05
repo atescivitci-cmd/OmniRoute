@@ -638,6 +638,11 @@ export interface UsageEntry {
   firstTextDeltaMs?: number | null;
   /** True when the stream closed with no content-bearing event; null/absent = no stream observed. */
   endedWithoutContent?: boolean | null;
+  /**
+   * The output cap the client requested (USAGE_MAX_TOKENS_V1): the integer from max_tokens,
+   * max_completion_tokens, max_output_tokens or Gemini maxOutputTokens. Null/absent = none stated.
+   */
+  maxTokens?: number | null;
 }
 
 /**
@@ -838,6 +843,18 @@ export async function saveRequestUsage(entry: UsageEntry) {
         db.prepare(
           "UPDATE usage_history SET ended_without_content = ? WHERE id = last_insert_rowid()"
         ).run(entry.endedWithoutContent ? 1 : 0);
+      }
+      // USAGE_MAX_TOKENS_V1: only a finite positive integer is stored; anything else stays NULL.
+      const maxTokens = entry.maxTokens;
+      if (
+        typeof maxTokens === "number" &&
+        Number.isSafeInteger(maxTokens) &&
+        maxTokens > 0 &&
+        hasUsageColumn(db, "max_tokens")
+      ) {
+        db.prepare("UPDATE usage_history SET max_tokens = ? WHERE id = last_insert_rowid()").run(
+          maxTokens
+        );
       }
     })();
 

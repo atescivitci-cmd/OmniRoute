@@ -28,6 +28,8 @@ export type RecordNonStreamingUsageStatsContext = {
   isCombo: boolean;
   comboStrategy: string | null | undefined;
   endpoint?: string | null | undefined;
+  /** USAGE_MAX_TOKENS_V1: the output cap the client requested; absent/null = none stated. */
+  maxTokens?: number | null;
   /**
    * When the provider's answer arrived. The usage row is timed from it, so a row written after the
    * response was translated and validated still records the provider latency. Default: now.
@@ -69,6 +71,7 @@ function persistUsageRow(usage: object, ctx: RecordNonStreamingUsageStatsContext
     serviceTier: effectiveServiceTier,
     comboStrategy: ctx.isCombo ? ctx.comboStrategy || undefined : undefined,
     endpoint: ctx.endpoint || undefined,
+    ...(ctx.maxTokens != null && { maxTokens: ctx.maxTokens }),
   }).catch((err) => {
     console.error("Failed to save usage stats:", err.message);
   });
