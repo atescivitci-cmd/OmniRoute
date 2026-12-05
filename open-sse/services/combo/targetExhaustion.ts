@@ -21,6 +21,7 @@ import {
   isProviderExhaustedReason,
 } from "../accountFallback.ts";
 import { RateLimitReason } from "../../config/constants.ts";
+import { failureScopeSettings } from "../failureScope.ts";
 import { isComboRequestScopedFailure, isProviderCircuitOpenResult } from "./comboPredicates.ts";
 import type { ComboLogger, ResolvedComboTarget } from "./types.ts";
 
@@ -88,7 +89,7 @@ export function applyComboTargetExhaustion(
   }
 
   // #1731: full provider quota exhausted → skip remaining same-provider targets this request.
-  const providerExhausted = isProviderQuotaExhausted(provider, opts);
+  const providerExhausted = isProviderQuotaExhausted(provider, opts, result.status);
   if (providerExhausted) {
     markProviderQuotaExhaustion(provider as string, opts);
   } else {
@@ -109,9 +110,15 @@ function isProviderQuotaExhausted(
   opts: Pick<
     ApplyComboTargetExhaustionOptions,
     "rawModel" | "fallbackResult" | "structuredError" | "errorText" | "allAccountsRateLimited"
-  >
+  >,
+  status?: number
 ): boolean {
   const { rawModel, fallbackResult, structuredError, errorText, allAccountsRateLimited } = opts;
+  // ROUTING_413_REQUEST_SCOPED: a 413 refuses THIS request body (live: Groq "Request too large ...
+  // tokens per minute (TPM): Limit 8000" reads as quota text), so it must not retire the provider
+  // for the rest of the request. The request advances to the next target (PAYLOAD_TOO_LARGE_ADVANCE_V1
+  // in routingAttemptSafety.ts), which may be another model of the same provider.
+  if (status === 413 && failureScopeSettings().request413Scoped) return false;
   return (
     Boolean(provider && provider !== "unknown") &&
     !hasPerModelQuota(provider as string, rawModel) &&

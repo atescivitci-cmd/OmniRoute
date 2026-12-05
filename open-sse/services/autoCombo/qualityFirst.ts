@@ -17,6 +17,12 @@
  * in time. With ROUTING_CANARY_NOT_EVIDENCE on, routing-canary rows are not read at all.
  */
 import { USAGE_SOURCE_ROUTING_CANARY } from "../../../src/shared/constants/usageSource.ts";
+import {
+  failureScopeSettings,
+  isCapacityOutcome,
+  isPayloadTooLargeOutcome,
+  type FailureScopeSettings,
+} from "../failureScope.ts";
 
 export const BROKEN_NOW_WINDOW_MS = 30 * 60_000;
 export const BROKEN_NOW_MIN_FAILURES = 3;
@@ -38,10 +44,21 @@ export interface RecentOutcomeRow {
   timestamp: string;
 }
 
-export function isRealModelFailure(row: RecentOutcomeRow): boolean {
+/**
+ * `scope` carries ROUTING_413_REQUEST_SCOPED and ROUTING_CAPACITY_NOT_MODEL_FAILURE (failureScope.ts,
+ * both off by default, read from the environment when not given): with the first on a 413 is the
+ * request's fault, with the second on a 429, 503, 529 or RATE_LIMIT_QUEUE_* says nothing about the
+ * model. Neither counts toward broken-now. Both off: exactly the rule above.
+ */
+export function isRealModelFailure(
+  row: RecentOutcomeRow,
+  scope: FailureScopeSettings = failureScopeSettings()
+): boolean {
   if (row.success) return false;
   if (row.errorCode && NOT_A_MODEL_FAILURE_CODES.has(row.errorCode)) return false;
   if (String(row.status ?? "") === "499") return false;
+  if (scope.request413Scoped && isPayloadTooLargeOutcome(row)) return false;
+  if (scope.capacityNotModelFailure && isCapacityOutcome(row)) return false;
   return true;
 }
 
@@ -53,11 +70,12 @@ export function countRecentRealFailures(
   const now = options.now ?? Date.now();
   const since = now - (options.windowMs ?? BROKEN_NOW_WINDOW_MS);
   const counts = new Map<string, number>();
+  const scope = failureScopeSettings();
   for (const row of rows) {
     if (options.excludeRoutingCanary && row.source === USAGE_SOURCE_ROUTING_CANARY) continue;
     const at = Date.parse(row.timestamp);
     if (!Number.isFinite(at) || at < since || at > now) continue;
-    if (!isRealModelFailure(row)) continue;
+    if (!isRealModelFailure(row, scope)) continue;
     const key = `${row.provider}/${row.model}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }

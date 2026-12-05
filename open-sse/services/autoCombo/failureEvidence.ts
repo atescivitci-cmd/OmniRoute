@@ -34,6 +34,11 @@
 import { USAGE_SOURCE_ROUTING_CANARY } from "../../../src/shared/constants/usageSource.ts";
 import { isClientAbandon } from "../../../src/lib/usage/usageHistory/helpers.ts";
 import { NOT_A_MODEL_FAILURE_CODES } from "./qualityFirst.ts";
+import {
+  failureScopeSettings,
+  isCapacityOutcome,
+  type FailureScopeSettings,
+} from "../failureScope.ts";
 
 /** How long a stall or an empty answer keeps a model demoted for the same request class. */
 export const RECENT_FAILURE_AVOID_WINDOW_MS = 15 * 60_000;
@@ -118,13 +123,22 @@ function sameClass(row: FailureEvidenceRow, requestClass: string | null): boolea
   return cls === null || cls === requestClass;
 }
 
-/** Outcome of one row as model evidence: true/false, or null when it says nothing about the model. */
-export function modelOutcome(row: FailureEvidenceRow): boolean | null {
+/**
+ * Outcome of one row as model evidence: true/false, or null when it says nothing about the model.
+ * With ROUTING_CAPACITY_NOT_MODEL_FAILURE on (`scope`, read from the environment when not given) a
+ * 429, 503, 529 or RATE_LIMIT_QUEUE_* row says nothing either. A 413 stays a failure here on
+ * purpose: the evidence is per request class and the class carries the input-size bucket.
+ */
+export function modelOutcome(
+  row: FailureEvidenceRow,
+  scope: FailureScopeSettings = failureScopeSettings()
+): boolean | null {
   if (row.success) return true;
   // The client left (499 or a quick close) or the gateway itself failed: not the model.
   if (row.errorCode && NOT_A_MODEL_FAILURE_CODES.has(row.errorCode)) return null;
   if (String(row.status ?? "") === "499") return null;
   if (isClientAbandon(row.errorCode, row.latencyMs)) return null;
+  if (scope.capacityNotModelFailure && isCapacityOutcome(row)) return null;
   return false;
 }
 
@@ -159,6 +173,7 @@ export function computeFailureAvoidance(
   const recentWindowMs = options.recentWindowMs ?? RECENT_FAILURE_AVOID_WINDOW_MS;
   const classWindowMs = options.classWindowMs ?? CLASS_EVIDENCE_WINDOW_MS;
   const classStaller = options.classStallerDemotion === true;
+  const scope = failureScopeSettings();
   const recent = new Map<string, { kind: FailureAvoidanceReason; code: string; at: number }>();
   const counts = new Map<string, { n: number; ok: number; stalls: number }>();
   for (const row of rows) {
@@ -175,7 +190,7 @@ export function computeFailureAvoidance(
     }
     // The class verdict needs a class: without one it would mix every kind of request again.
     if (!requestClass || now - at > classWindowMs) continue;
-    const outcome = modelOutcome(row);
+    const outcome = modelOutcome(row, scope);
     if (outcome === null) continue;
     const cell = counts.get(key) ?? { n: 0, ok: 0, stalls: 0 };
     cell.n += 1;
