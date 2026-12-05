@@ -51,6 +51,7 @@ import { createHash } from "node:crypto";
 import { USAGE_SOURCE_ROUTING_CANARY } from "../../../src/shared/constants/usageSource.ts";
 import { requestClassTier } from "./requestClass.ts";
 import { modelOutcome } from "./failureEvidence.ts";
+import { failureScopeSettings, type FailureScopeSettings } from "../failureScope.ts";
 
 export type TaskTier = "simple" | "medium" | "complex";
 
@@ -137,16 +138,22 @@ function sizeNormalized(latency: number, tokensOutput: number | null | undefined
 }
 
 /** Outcome of one row as speed evidence: "ok" with a latency, "fail", or null (says nothing). */
-function speedOutcome(row: SpeedEvidenceRow): { ok: boolean; latency: number } | null {
-  const outcome = modelOutcome({
-    provider: row.provider,
-    model: row.model,
-    success: row.success,
-    errorCode: row.errorCode ?? null,
-    status: row.status ?? null,
-    latencyMs: row.latencyMs ?? null,
-    timestamp: row.timestamp,
-  });
+function speedOutcome(
+  row: SpeedEvidenceRow,
+  scope: FailureScopeSettings
+): { ok: boolean; latency: number } | null {
+  const outcome = modelOutcome(
+    {
+      provider: row.provider,
+      model: row.model,
+      success: row.success,
+      errorCode: row.errorCode ?? null,
+      status: row.status ?? null,
+      latencyMs: row.latencyMs ?? null,
+      timestamp: row.timestamp,
+    },
+    scope
+  );
   if (outcome === null) return null;
   const latency = Number(row.latencyMs);
   if (outcome && (!Number.isFinite(latency) || latency <= 0)) return null;
@@ -175,12 +182,13 @@ function collect(
 ): Map<string, Partial<Record<SpeedScope, Cell>>> {
   const now = options.now ?? Date.now();
   const cells = new Map<string, Partial<Record<SpeedScope, Cell>>>();
+  const failureScope = failureScopeSettings();
   for (const row of rows) {
     if (!row.provider || !row.model) continue;
     if (options.excludeRoutingCanary && row.source === USAGE_SOURCE_ROUTING_CANARY) continue;
     const at = Date.parse(row.timestamp);
     if (!Number.isFinite(at) || at > now || now - at > SPEED_LONG_WINDOW_MS) continue;
-    const outcome = speedOutcome(row);
+    const outcome = speedOutcome(row, failureScope);
     if (!outcome) continue;
     const scopes = bucket(row, now - at <= SPEED_SHORT_WINDOW_MS);
     if (scopes.length === 0) continue;
