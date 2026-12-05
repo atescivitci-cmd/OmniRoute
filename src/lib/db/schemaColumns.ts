@@ -156,6 +156,10 @@ export function ensureUsageHistoryColumns(db: SqliteDatabase) {
         console.log(`[DB] Added usage_history.${column} column`);
       }
     }
+    if (!columnNames.has("max_tokens")) {
+      db.exec("ALTER TABLE usage_history ADD COLUMN max_tokens INTEGER DEFAULT NULL");
+      console.log("[DB] Added usage_history.max_tokens column");
+    }
     if (!columnNames.has("account_key")) {
       db.exec("ALTER TABLE usage_history ADD COLUMN account_key TEXT");
       console.log("[DB] Added usage_history.account_key column");

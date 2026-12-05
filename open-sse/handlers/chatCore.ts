@@ -107,6 +107,7 @@ import {
   toUsageContentTimingFields,
   type StreamContentTimer,
 } from "./chatCore/streamContentTiming.ts";
+import { resolveRequestedMaxTokens } from "./chatCore/requestedMaxTokens.ts";
 import { sanitizeChatRequestBody } from "./chatCore/sanitization.ts";
 import {
   getHeaderValueCaseInsensitive,
@@ -594,6 +595,9 @@ async function handleChatCoreRequest({
   );
   const isModelScope = () => isModelScopeProvider(provider, credentials?.providerSpecificData);
   const startTime = Date.now();
+  // USAGE_MAX_TOKENS_V1: the output cap the client asked for, read from the body as received (before
+  // any system-prompt injection, plugin rewrite, translation or cap adjustment). Integer or null.
+  const requestedMaxTokens = resolveRequestedMaxTokens(body);
   // Per-request trace id + checkpoint helper. Lets us see exactly which await
   // a hung request was sitting on in `[STAGE_TRACE]` log lines. Uses crypto RNG
   // (not Math.random) purely to satisfy CodeQL js/insecure-randomness — this id
@@ -704,6 +708,7 @@ async function handleChatCoreRequest({
     saveRequestUsage(
       buildFailureUsageRecord({
         contentTiming: toUsageContentTimingFields(contentTimer),
+        maxTokens: requestedMaxTokens,
         provider,
         model,
         connectionId: getCurrentConnectionId(),
@@ -4983,6 +4988,7 @@ async function handleChatCoreRequest({
         comboStrategy,
         endpoint: endpointPath,
         contentTiming: toUsageContentTimingFields(relayContentTimer),
+        maxTokens: requestedMaxTokens,
         cashClass: resolveCashClass(credentials?.providerSpecificData),
         costProvider: credentials?.provider,
         calculateCost,
@@ -5290,6 +5296,7 @@ async function handleChatCoreRequest({
       isCombo,
       comboStrategy,
       endpoint: endpointPath,
+      maxTokens: requestedMaxTokens,
       endTime: Date.now(),
     };
     // The usage ROW waits until the translated response is known to be usable: a 200 that turns
@@ -6005,6 +6012,7 @@ async function handleChatCoreRequest({
       ttft,
       firstEventMs: upstreamFirstEventMs,
       contentTiming: toUsageContentTimingFields(contentTimer),
+      maxTokens: requestedMaxTokens,
       streamErrorCode,
       connectionId: streamConnectionId,
       apiKeyInfo,

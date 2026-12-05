@@ -33,6 +33,8 @@ export type RecordStreamingUsageStatsContext = {
   firstEventMs?: number | null;
   /** Content timing (USAGE_CONTENT_TIMING_V1); absent = not observed. */
   contentTiming?: UsageContentTimingFields;
+  /** USAGE_MAX_TOKENS_V1: the output cap the client requested; absent/null = none stated. */
+  maxTokens?: number | null;
 };
 
 function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsContext): void {
@@ -55,6 +57,7 @@ function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsC
     endpoint: ctx.endpoint || undefined,
     firstEventMs: ctx.firstEventMs ?? null,
     ...(ctx.contentTiming && ctx.contentTiming),
+    ...(ctx.maxTokens != null && { maxTokens: ctx.maxTokens }),
   }).catch((err) => {
     console.error("Failed to save usage stats:", err.message);
   });

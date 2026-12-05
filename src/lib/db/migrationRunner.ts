@@ -426,6 +426,8 @@ function isSchemaAlreadyApplied(
         hasColumn(db, "usage_history", "first_text_delta_ms") &&
         hasColumn(db, "usage_history", "ended_without_content")
       );
+    case "146":
+      return hasColumn(db, "usage_history", "max_tokens");
     case "141":
       return (
         hasColumn(db, "domain_cost_history", "cash_cost") &&
@@ -555,6 +557,16 @@ function applyContentTimingMigration(db: SqliteAdapter): void {
       `ALTER TABLE usage_history ADD COLUMN ${column} INTEGER DEFAULT NULL`
     );
   }
+}
+
+// Migration 146: requested output cap on usage_history (see 146_usage_history_max_tokens.sql).
+function applyMaxTokensMigration(db: SqliteAdapter): void {
+  ensureColumn(
+    db,
+    "usage_history",
+    "max_tokens",
+    "ALTER TABLE usage_history ADD COLUMN max_tokens INTEGER DEFAULT NULL"
+  );
 }
 
 // Migration 141: cash cost per cost entry and cost basis per budget
@@ -1090,6 +1102,8 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
         applyFirstEventMsMigration(db);
       } else if (migration.version === "145" && migration.name === "usage_history_content_timing") {
         applyContentTimingMigration(db);
+      } else if (migration.version === "146" && migration.name === "usage_history_max_tokens") {
+        applyMaxTokensMigration(db);
       } else if (migration.version === "141" && migration.name === "budget_cash_cost_basis") {
         applyBudgetCashCostMigration(db);
       } else if (
