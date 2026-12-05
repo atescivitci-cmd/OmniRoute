@@ -14,16 +14,27 @@
  */
 
 import {
+  getCredentialHealth,
   isCredentialHealthy,
   isCredentialStale,
   getCredentialHealthSummary,
+  noteGateEngaged,
+  noteGateSuppressed,
 } from "@/lib/credentialHealth/cache";
+import { decideGate, readGateFlags } from "@/lib/credentialHealth/gateDecision";
+import { getLastConnectionSuccessMs } from "@/lib/credentialHealth/recentSuccess";
 
 export interface CredentialGateResult {
   /** true = healthy, false = skip (bad), undefined = unknown */
   allowed: boolean | undefined;
   /** Human-readable reason if skipped */
   reason?: string;
+  /**
+   * Set when the cached status is "error" but ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES (f2)
+   * or ROUTING_CREDENTIAL_GATE_AUTHORITATIVE_ONLY (f3) kept the gate off. allowed is then
+   * undefined (treated as unknown, the target is dispatched).
+   */
+  suppressedBy?: "f2" | "f3";
 }
 
 /**
@@ -46,6 +57,26 @@ export function checkCredentialGate(
   const healthy = isCredentialHealthy(connectionId);
 
   if (healthy === false) {
+    // F2/F3 (both default OFF): with both flags unset this block is skipped and the gate
+    // behaves exactly as before, any cached "error" skips the target.
+    const flags = readGateFlags();
+    if (flags.confirmFailures || flags.authoritativeOnly) {
+      const entry = getCredentialHealth(connectionId);
+      if (entry) {
+        const decision = decideGate(
+          entry,
+          { nowMs: Date.now(), lastSuccessMs: getLastConnectionSuccessMs(connectionId) },
+          flags
+        );
+        if (decision.suppressedBy) {
+          noteGateSuppressed(entry, decision);
+          return { allowed: undefined, suppressedBy: decision.suppressedBy };
+        }
+        // Gating now. If an earlier read or write had been suppressed (for example the F2
+        // recent-success window elapsed), log that once and forget the suppression.
+        noteGateEngaged(entry, decision);
+      }
+    }
     return {
       allowed: false,
       reason: `Credential gate: ${modelStr} — connection ${connectionId} has known-bad credentials (skipping)`,

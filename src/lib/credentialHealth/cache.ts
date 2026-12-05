@@ -9,6 +9,9 @@
  * configurable TTL. Auto-expiry on read for stale entries.
  */
 
+import { decideGate, readGateFlags, type GateDecision } from "./gateDecision";
+import { getLastConnectionSuccessMs } from "./recentSuccess";
+
 export interface CredentialHealthStatus {
   connectionId: string;
   provider: string;
@@ -89,6 +92,69 @@ function logGateTransition(line: string): void {
   }
 }
 
+// ── Suppression logging (F2 / F3) ─────────────────────────────────────────
+//
+// When ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES or ROUTING_CREDENTIAL_GATE_AUTHORITATIVE_ONLY
+// keeps an "error" entry from gating, the F1 "gate ON" line would be false. One line per
+// CHANGE of (suppressedBy, error type) is logged instead, and the memo below remembers the
+// last one so later sweeps and per-request gate reads stay silent. The memo is dropped when
+// the connection is no longer suppressed (gate ON, recovery, expiry, removal).
+
+const suppressionMemo = new Map<string, string>();
+
+/** @internal exported for tests. */
+export function clearSuppressionMemoForTests(): void {
+  suppressionMemo.clear();
+}
+
+/** Drop the memo for a connection. Cheap no-op when nothing is suppressed anywhere. */
+export function forgetGateSuppression(connectionId: string): boolean {
+  return suppressionMemo.size > 0 && suppressionMemo.delete(connectionId);
+}
+
+/**
+ * Log a suppressed gate once per change. Returns true when the line was written.
+ * Used by the write path (setCredentialHealth) and the read path (credentialGate).
+ */
+export function noteGateSuppressed(
+  status: Pick<
+    CredentialHealthStatus,
+    "provider" | "connectionId" | "lastErrorType" | "consecutiveFailures" | "lastError"
+  >,
+  decision: GateDecision
+): boolean {
+  if (!decision.suppressedBy) return false;
+  const key = `${decision.suppressedBy}:${status.lastErrorType || "unknown"}`;
+  if (suppressionMemo.get(status.connectionId) === key) return false;
+  suppressionMemo.set(status.connectionId, key);
+  logGateTransition(
+    `gate suppressed_by_${decision.suppressedBy}: ${status.provider}/${shortId(status.connectionId)}` +
+      ` error type=${status.lastErrorType || "unknown"} failures=${status.consecutiveFailures}` +
+      ` basis=${decision.basis} error="${sanitizeHealthError(status.lastError)}"`
+  );
+  return true;
+}
+
+/**
+ * Read path: the gate is now ON for an entry that was previously suppressed (for example
+ * the F2 recent-success window elapsed). Logs once, then forgets the suppression.
+ */
+export function noteGateEngaged(
+  status: Pick<
+    CredentialHealthStatus,
+    "provider" | "connectionId" | "lastErrorType" | "consecutiveFailures"
+  >,
+  decision: GateDecision
+): boolean {
+  if (!forgetGateSuppression(status.connectionId)) return false;
+  logGateTransition(
+    `gate ON after suppression: ${status.provider}/${shortId(status.connectionId)}` +
+      ` type=${status.lastErrorType || "unknown"} failures=${status.consecutiveFailures}` +
+      ` basis=${decision.basis}`
+  );
+  return true;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 /**
@@ -103,7 +169,13 @@ export function getCredentialHealth(connectionId: string): CredentialHealthStatu
   if (Date.now() > entry.expiresAt) {
     // Expired — remove and return undefined
     state.cache.delete(connectionId);
-    if (entry.status.status === "error") {
+    if (entry.status.status === "error" && forgetGateSuppression(connectionId)) {
+      // The gate was suppressed by F2/F3, so it was never on and nothing was lifted.
+      logGateTransition(
+        `suppressed gate expired: ${entry.status.provider}/${shortId(connectionId)} error` +
+          ` (${entry.status.lastErrorType || "unknown"}) aged out; untested until next sweep`
+      );
+    } else if (entry.status.status === "error") {
       logGateTransition(
         `gate lifted by expiry: ${entry.status.provider}/${shortId(connectionId)} was error` +
           ` (${entry.status.lastErrorType || "unknown"}), entry aged out; untested until next sweep`
@@ -153,7 +225,14 @@ export function setCredentialHealth(
   lastError?: string,
   lastErrorType?: string,
   lastErrorSource?: string,
-  responseTimeMs?: number
+  responseTimeMs?: number,
+  /**
+   * Durable failure count from the scheduler. Passed only when
+   * ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES is on: the cache's own counter restarts at 1
+   * whenever an entry aged out (TTL 5 min) between probes, which is always the case at the
+   * 10 minute re-probe spacing, so it could never reach 2.
+   */
+  consecutiveFailuresOverride?: number
 ): void {
   const state = getCacheState();
 
@@ -165,26 +244,63 @@ export function setCredentialHealth(
 
   const prev = state.cache.get(connectionId);
   const consecutiveFailures =
-    status === "error"
-      ? (prev?.status.consecutiveFailures ?? 0) + 1
-      : status === "active"
-        ? 0
-        : (prev?.status.consecutiveFailures ?? 0);
+    status === "error" && consecutiveFailuresOverride !== undefined
+      ? consecutiveFailuresOverride
+      : status === "error"
+        ? (prev?.status.consecutiveFailures ?? 0) + 1
+        : status === "active"
+          ? 0
+          : (prev?.status.consecutiveFailures ?? 0);
 
   const prevStatus = prev?.status.status;
   const prevType = prev?.status.lastErrorType;
-  if (prevStatus !== status || (status === "error" && prevType !== lastErrorType)) {
-    if (status === "error") {
-      logGateTransition(
-        `gate ON: ${provider}/${shortId(connectionId)} ${prevStatus ?? "none"} -> error` +
-          ` type=${lastErrorType || "unknown"} source=${lastErrorSource || "unknown"}` +
-          ` failures=${consecutiveFailures} error="${sanitizeHealthError(lastError)}"`
-      );
-    } else if (prevStatus === "error") {
-      logGateTransition(
-        `gate OFF: ${provider}/${shortId(connectionId)} error -> ${status}` +
-          ` after ${prev?.status.consecutiveFailures ?? 0} failure(s)`
-      );
+  const flags = readGateFlags();
+  const flagsOn = flags.confirmFailures || flags.authoritativeOnly;
+  // Decision as it stands at write time. Only consulted when an F2/F3 flag is on; with both
+  // off this block is exactly the F1 behaviour.
+  const decision: GateDecision | null =
+    flagsOn && status === "error"
+      ? decideGate(
+          { status, lastErrorType, consecutiveFailures },
+          { nowMs: Date.now(), lastSuccessMs: getLastConnectionSuccessMs(connectionId) },
+          flags
+        )
+      : null;
+  const entryView = {
+    connectionId,
+    provider,
+    lastErrorType,
+    consecutiveFailures,
+    lastError,
+  };
+
+  if (decision?.suppressedBy) {
+    noteGateSuppressed(entryView, decision);
+  } else {
+    const wasSuppressed = forgetGateSuppression(connectionId);
+    if (
+      prevStatus !== status ||
+      (status === "error" && prevType !== lastErrorType) ||
+      wasSuppressed
+    ) {
+      if (status === "error") {
+        logGateTransition(
+          `gate ON: ${provider}/${shortId(connectionId)} ${prevStatus ?? "none"} -> error` +
+            ` type=${lastErrorType || "unknown"} source=${lastErrorSource || "unknown"}` +
+            ` failures=${consecutiveFailures} error="${sanitizeHealthError(lastError)}"` +
+            (decision ? ` basis=${decision.basis}` : "")
+        );
+      } else if (wasSuppressed) {
+        logGateTransition(
+          `suppressed gate cleared: ${provider}/${shortId(connectionId)} error -> ${status}` +
+            ` after ${prev?.status.consecutiveFailures ?? 0} failure(s); the gate was never on`
+        );
+      } else if (prevStatus === "error") {
+        logGateTransition(
+          `gate OFF: ${provider}/${shortId(connectionId)} error -> ${status}` +
+            ` after ${prev?.status.consecutiveFailures ?? 0} failure(s)`
+        );
+      }
     }
   }
 
@@ -208,6 +324,7 @@ export function setCredentialHealth(
  * Remove a connection from the cache (e.g., connection deleted).
  */
 export function removeCredentialHealth(connectionId: string): void {
+  forgetGateSuppression(connectionId);
   const state = getCacheState();
   state.cache.delete(connectionId);
 }
