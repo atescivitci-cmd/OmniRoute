@@ -21,3 +21,52 @@ export function isClaudeManualLowEffortNoThinkingEnabled(
   const raw = (env[ROUTING_CLAUDE_MANUAL_LOW_EFFORT_NO_THINKING_ENV] ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "on" || raw === "yes";
 }
+
+/**
+ * ROUTING_CLAUDE_MANUAL_LOW_EFFORT_REQUEST_OPTIN (default off): request-scoped variant of the
+ * flag above. When on, a caller may ask for the same "no thinking carrier for `low` on a
+ * manual-budget Claude model" behaviour on ONE request, without changing it for any other client.
+ *
+ *   - flag off  -> the header is ignored and nothing here has any effect.
+ *   - flag on   -> the request header `X-OmniRoute-Claude-Low-Effort: no-thinking` (exact value,
+ *                  case-insensitive, trimmed) sets a transient internal credentials marker that
+ *                  only the openai->claude translator reads.
+ *
+ * The header is read AFTER the model is chosen (at the translate step in chatCore). It is not a
+ * routing, admission or selection input and it never reads request body fields or process.env
+ * inside the translator. Leaf module: imports nothing.
+ */
+export const ROUTING_CLAUDE_MANUAL_LOW_EFFORT_REQUEST_OPTIN_ENV =
+  "ROUTING_CLAUDE_MANUAL_LOW_EFFORT_REQUEST_OPTIN";
+export const CLAUDE_LOW_EFFORT_REQUEST_HEADER = "x-omniroute-claude-low-effort";
+export const CLAUDE_LOW_EFFORT_REQUEST_HEADER_VALUE = "no-thinking";
+/** Transient credentials key set by the translate step; never read from client input. */
+export const CLAUDE_LOW_EFFORT_CREDENTIALS_KEY = "_claudeLowEffortNoThinking";
+
+export function isClaudeManualLowEffortRequestOptinEnabled(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const raw = (env[ROUTING_CLAUDE_MANUAL_LOW_EFFORT_REQUEST_OPTIN_ENV] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "on" || raw === "yes";
+}
+
+/** True only when the feature flag is on AND the header carries exactly the opt-in value. */
+export function requestOptsIntoClaudeLowEffortNoThinking(
+  headerValue: string | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  if (!isClaudeManualLowEffortRequestOptinEnabled(env)) return false;
+  return (
+    typeof headerValue === "string" &&
+    headerValue.trim().toLowerCase() === CLAUDE_LOW_EFFORT_REQUEST_HEADER_VALUE
+  );
+}
+
+/** Translator-side check: the transient marker is set only by requestOptsInto...() upstream. */
+export function credentialsOptIntoClaudeLowEffortNoThinking(credentials: unknown): boolean {
+  return (
+    !!credentials &&
+    typeof credentials === "object" &&
+    (credentials as Record<string, unknown>)[CLAUDE_LOW_EFFORT_CREDENTIALS_KEY] === true
+  );
+}
