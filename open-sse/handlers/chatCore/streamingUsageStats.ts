@@ -15,6 +15,10 @@ import { recordTokenUsage } from "../../services/tokenLimitCounter.ts";
 import { computeBillableTokens } from "./upstreamTimeouts.ts";
 import { type EffectiveServiceTier } from "./serviceTier.ts";
 import type { UsageContentTimingFields } from "./streamContentTiming.ts";
+import {
+  isStreamIncompleteMarkerEnabled,
+  STREAM_INCOMPLETE_CODE,
+} from "../../utils/streamIncompleteMarker.ts";
 
 export type RecordStreamingUsageStatsContext = {
   provider: string | null | undefined;
@@ -23,6 +27,8 @@ export type RecordStreamingUsageStatsContext = {
   startTime: number;
   ttft: number;
   streamErrorCode: string | null | undefined;
+  /** USAGE_STREAM_INCOMPLETE_V1: clean close after content, no terminal marker (label only). */
+  streamIncomplete?: boolean;
   connectionId: string | null | undefined;
   apiKeyInfo: { id?: string | null; name?: string | null } | null | undefined;
   effectiveServiceTier: EffectiveServiceTier;
@@ -47,7 +53,12 @@ function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsC
     success: streamStatus === 200,
     latencyMs: Date.now() - startTime,
     timeToFirstTokenMs: ttft,
-    errorCode: streamStatus === 200 ? null : streamErrorCode || String(streamStatus),
+    errorCode:
+      streamStatus === 200
+        ? ctx.streamIncomplete === true && isStreamIncompleteMarkerEnabled()
+          ? STREAM_INCOMPLETE_CODE
+          : null
+        : streamErrorCode || String(streamStatus),
     timestamp: new Date().toISOString(),
     connectionId: ctx.connectionId || undefined,
     apiKeyId: ctx.apiKeyInfo?.id || undefined,

@@ -63,6 +63,10 @@ import {
   hasUnsupportedReasoningSignal,
 } from "./reasoningFields.ts";
 import { applyThinkTag, flushThink, initThinkState } from "./thinkTagParser.ts";
+import {
+  createStreamCompletionTracker,
+  isStreamIncompleteMarkerEnabled,
+} from "./streamIncompleteMarker.ts";
 
 /**
  * Race a response body read against a timeout.
@@ -112,6 +116,11 @@ type StreamCompletePayload = {
   error?: string | null;
   errorCode?: string | null;
   ttft?: number | null;
+  /**
+   * USAGE_STREAM_INCOMPLETE_V1 (default off): the stream closed cleanly after real model content
+   * but the provider's terminal marker never arrived. Bookkeeping only; absent when false.
+   */
+  incomplete?: boolean;
 };
 
 type StreamFailurePayload = {
@@ -820,9 +829,24 @@ export function createSSEStream(options: StreamOptions = {}) {
 
   // Guard against duplicate [DONE] events — ensures exactly one per stream
   let doneSent = false;
-  const providerPayloadCollector = createStructuredSSECollector({
+  const rawProviderPayloadCollector = createStructuredSSECollector({
     stage: "provider_response",
   });
+  // USAGE_STREAM_INCOMPLETE_V1: observe every parsed provider payload (passthrough and translate
+  // both push here) without touching the bytes. Null (and zero cost) while the flag is off.
+  const streamCompletionTracker = isStreamIncompleteMarkerEnabled()
+    ? createStreamCompletionTracker()
+    : null;
+  const providerPayloadCollector = streamCompletionTracker
+    ? {
+        push: (payload: unknown, explicitEvent?: string) => {
+          streamCompletionTracker.observe(payload);
+          return rawProviderPayloadCollector.push(payload, explicitEvent);
+        },
+        build: rawProviderPayloadCollector.build.bind(rawProviderPayloadCollector),
+        getEvents: rawProviderPayloadCollector.getEvents.bind(rawProviderPayloadCollector),
+      }
+    : rawProviderPayloadCollector;
   const clientPayloadCollector = createStructuredSSECollector({
     stage: "client_response",
   });
@@ -2516,6 +2540,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                   clientPayload: clientPayloadCollector.build(responseBody, {
                     includeEvents: false,
                   }),
+                  ...(streamCompletionTracker?.isIncomplete() ? { incomplete: true } : {}),
                 });
               } catch (e) {
                 console.debug(`[STREAM] onComplete callback error (${model || "unknown"}):`, e);
@@ -2791,6 +2816,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                 clientPayload: clientPayloadCollector.build(responseBody, {
                   includeEvents: false,
                 }),
+                ...(streamCompletionTracker?.isIncomplete() ? { incomplete: true } : {}),
               });
             } catch (e) {
               console.debug(

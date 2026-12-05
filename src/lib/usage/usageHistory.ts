@@ -21,6 +21,8 @@ import {
   EMPTY_ANSWER_CODE,
   isClientAbandon,
   isEmptyAnswerRow,
+  isStreamCutAsFailureEnabled,
+  isStreamCutRow,
   normalizeServiceTier,
   resolvePositiveOption,
   toNumber,
@@ -1028,6 +1030,7 @@ export async function getModelLatencyStats(
     .all(queryParams) as LatencyRow[];
 
   const grouped = new Map<string, ReturnType<typeof createLatencyBucket>>();
+  const streamCutAsFailure = isStreamCutAsFailureEnabled();
 
   for (const row of rows) {
     const provider = toStringOrNull(row.provider);
@@ -1045,6 +1048,11 @@ export async function getModelLatencyStats(
     if (!bucket) continue;
 
     bucket.totalRequests += 1;
+    // ROUTING_STREAM_CUT_AS_FAILURE: a stream cut after content counts as a failed request, and
+    // its time is not a latency or speed sample (it is the time to the cut, not to an answer).
+    if (streamCutAsFailure && isStreamCutRow({ success: row.success, errorCode: row.error_code })) {
+      continue;
+    }
     const isSuccess =
       toNumber(row.success) !== 0 &&
       !(
@@ -1141,14 +1149,17 @@ export async function getModelOutcomeRows(
        LIMIT ${Math.floor(maxRows)}`
     )
     .all(params) as Array<Record<string, unknown>>;
+  const streamCutAsFailure = isStreamCutAsFailureEnabled();
   return rows.map((row) => {
     const empty = options.emptyAnswerAsFailure === true && isEmptyAnswerFromDbRow(row);
+    const cut =
+      streamCutAsFailure && isStreamCutRow({ success: row.success, errorCode: row.error_code });
     return {
       provider: String(row.provider),
       model: String(row.model),
-      success: Number(row.success) !== 0 && !empty,
+      success: Number(row.success) !== 0 && !empty && !cut,
       errorCode: empty ? EMPTY_ANSWER_CODE : toStringOrNull(row.error_code),
-      latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
+      latencyMs: row.latency_ms == null || cut ? null : Number(row.latency_ms),
       tokensOutput: row.tokens_output == null ? null : Number(row.tokens_output),
       source: toStringOrNull(row.source),
       requestClass: toStringOrNull(row.request_class),
@@ -1200,14 +1211,17 @@ export async function getModelEvidenceRows(
        LIMIT ${Math.floor(maxRows)}`
     )
     .all({ sinceIso }) as Array<Record<string, unknown>>;
+  const streamCutAsFailure = isStreamCutAsFailureEnabled();
   return rows.map((row) => {
     const empty = options.emptyAnswerAsFailure === true && isEmptyAnswerFromDbRow(row);
+    const cut =
+      streamCutAsFailure && isStreamCutRow({ success: row.success, errorCode: row.error_code });
     return {
       provider: String(row.provider),
       model: String(row.model),
-      success: Number(row.success) !== 0 && !empty,
-      latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
-      ttftMs: row.ttft_ms == null ? null : Number(row.ttft_ms),
+      success: Number(row.success) !== 0 && !empty && !cut,
+      latencyMs: row.latency_ms == null || cut ? null : Number(row.latency_ms),
+      ttftMs: row.ttft_ms == null || cut ? null : Number(row.ttft_ms),
       tokensOutput: row.tokens_output == null ? null : Number(row.tokens_output),
       errorCode: empty ? EMPTY_ANSWER_CODE : toStringOrNull(row.error_code),
       source: toStringOrNull(row.source),

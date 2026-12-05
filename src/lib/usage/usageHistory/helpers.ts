@@ -139,6 +139,32 @@ export function isEmptyAnswerRow(row: {
   return Number(row.tokensInput ?? 0) > 0 || Number(row.tokensReasoning ?? 0) > 0;
 }
 
+/**
+ * Error code written (observation only, USAGE_STREAM_INCOMPLETE_V1) on a usage row whose stream
+ * ended cleanly after real model content but without the provider's terminal marker. The row keeps
+ * status 200 and success 1: the code is a label, not a failure.
+ */
+export const STREAM_INCOMPLETE_CODE = "stream_incomplete";
+
+/**
+ * ROUTING_STREAM_CUT_AS_FAILURE (default OFF; on = 1, true, yes, on). When on, the evidence readers
+ * (getModelOutcomeRows, getModelEvidenceRows, getModelLatencyStats) read a success row labelled
+ * stream_incomplete as a failure and leave it out of the latency and speed samples. Read at call
+ * time so a flip needs no restart of the reader code path. The stored row is never modified.
+ */
+export function isStreamCutAsFailureEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = String(env.ROUTING_STREAM_CUT_AS_FAILURE ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+/** A row recorded as a success that carries the stream_incomplete label. */
+export function isStreamCutRow(row: { success: unknown; errorCode: unknown }): boolean {
+  if (Number(row.success) === 0 || row.success === false) return false;
+  return row.errorCode === STREAM_INCOMPLETE_CODE;
+}
+
 /** True for a stream a client closed within seconds of starting it (see CLIENT_ABANDON_MAX_MS). */
 export function isClientAbandon(errorCode: unknown, latencyMs: unknown): boolean {
   if (errorCode !== "client_disconnected") return false;
