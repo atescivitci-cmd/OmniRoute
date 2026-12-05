@@ -980,7 +980,10 @@ export interface TieredTaskTier {
    * Why: "simple_ask", "complex_ask", "medium_ask", plus "tool_loop_floor" when it applied. A complex
    * tier also lists every rule that fired after "complex_ask": ask_length:<chars>,
    * heavy_keyword:<word>, heavy_context:<snippet>, critical_keyword:<word>,
-   * critical_context:<snippet>, operation_cue:<word> (logging detail only).
+   * critical_context:<snippet>, operation_cue:<word> (logging detail only). A non-complex tier
+   * lists keyword_guarded:<word> when ROUTING_TIER_KEYWORD_GUARD held a keyword back, and
+   * output_contract_guard:<word> when ROUTING_TIER_OUTPUT_CONTRACT_GUARD turned a heavy word
+   * from complex into not-complex.
    */
   reasons: string[];
 }
@@ -1070,6 +1073,42 @@ export function askProse(ask: string): string {
     .trim();
 }
 
+export const TIER_OUTPUT_CONTRACT_GUARD_FLAG = "ROUTING_TIER_OUTPUT_CONTRACT_GUARD";
+/** The ask must carry at least this many characters of pasted data (askProse removed them). A
+ *  judgment constant, the same size askProse uses to call a JSON blob data. */
+export const CONTRACT_MIN_PASTE_CHARS = 500;
+
+export function isTierOutputContractGuardEnabled(): boolean {
+  const raw = String(process.env[TIER_OUTPUT_CONTRACT_GUARD_FLAG] ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+// ReDoS-safe: every gap is a bounded, lazy run of non-sentence characters between fixed word
+// literals under \b anchors; no nested or overlapping quantifiers.
+/**
+ * A machine-only JSON output demand: "return only valid JSON", "respond with only a JSON object",
+ * "JSON only", or an emit/output/respond/return of strict, compact, raw or valid JSON.
+ */
+const MACHINE_JSON_CONTRACT_RE =
+  /\b(?:(?:return|emit|output|respond|reply|answer|produce)\b[^.\n]{0,40}?\b(?:only|just|exclusively)\b[^.\n]{0,30}?\bjson\b|json\b[^.\n]{0,20}?\b(?:only|exclusively)\b|(?:emit|output|respond with|reply with|return)\s+(?:(?:a|an|the)\s+)?(?:(?:valid|strict|raw|bare|pure|minified|compact|single[- ]line|one[- ]line)\s+){1,3}json\b)/i;
+/** "no prose", "without commentary", "nothing else": counts only next to a JSON mention. */
+const NO_PROSE_CUE_RE =
+  /\b(?:no\s+(?:prose|commentary|explanations?|markdown|preamble|extra\s+text|other\s+text)|without\s+(?:any\s+)?(?:prose|commentary|explanations?|markdown|preamble)|nothing\s+else)\b/i;
+
+/**
+ * True when the instruction demands machine-only output: the reader is a program, so the answer is
+ * extraction into a fixed shape, not reasoning for a person. Generic: reads the wording of the
+ * demand, never a client, tag or product name. Run it on askProse output so a phrase inside
+ * pasted data cannot count.
+ */
+export function hasMachineOutputContract(prose: string): boolean {
+  return (
+    MACHINE_JSON_CONTRACT_RE.test(prose) || (/\bjson\b/i.test(prose) && NO_PROSE_CUE_RE.test(prose))
+  );
+}
+
 /** Characters kept on each side of a matched keyword in a tier reason (logging only). */
 const KEYWORD_CONTEXT_CHARS = 30;
 
@@ -1114,7 +1153,21 @@ export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
   // (KEYWORD_MIN_ASK_CHARS). A leading operation cue and the length rule are unchanged.
   const keywordHit = Boolean(heavy || critical);
   const guarded = isTierKeywordGuardEnabled();
-  const keywordCounts = guarded ? keywordHit && ask.length >= KEYWORD_MIN_ASK_CHARS : keywordHit;
+  const baseKeywordCounts = guarded
+    ? keywordHit && ask.length >= KEYWORD_MIN_ASK_CHARS
+    : keywordHit;
+  // ROUTING_TIER_OUTPUT_CONTRACT_GUARD (default off): a heavy word does not count when the ask
+  // demands machine-only output AND carries at least CONTRACT_MIN_PASTE_CHARS of pasted data. The
+  // work is then extraction into a fixed shape, not open reasoning. A critical word always counts.
+  // Known tradeoff: a genuine "analyze this codebase, return only JSON" with a big paste is
+  // classified the same way (medium).
+  let contractExempt = false;
+  if (isTierOutputContractGuardEnabled() && heavy && !critical) {
+    const prose = proseOnly ? ask : askProse(fullAsk);
+    contractExempt =
+      fullAsk.length - prose.length >= CONTRACT_MIN_PASTE_CHARS && hasMachineOutputContract(prose);
+  }
+  const keywordCounts = baseKeywordCounts && !contractExempt;
   const complex = ask.length >= COMPLEX_ASK_MIN_CHARS || keywordCounts || Boolean(cue);
   if (complex) {
     // Detail only: which rule(s) made the ask complex, so a logged row can be explained
@@ -1134,17 +1187,30 @@ export function tieredTaskTier(body: Record<string, unknown>): TieredTaskTier {
   }
   // The guard held back a keyword that would have made this complex: say so in the reasons.
   const heldBack =
-    keywordHit && guarded ? [`keyword_guarded:${(heavy ?? critical)![0].toLowerCase()}`] : [];
+    keywordHit && guarded && !baseKeywordCounts
+      ? [`keyword_guarded:${(heavy ?? critical)![0].toLowerCase()}`]
+      : [];
+  // Only when the contract rule changed the tier (the keyword would have made this complex).
+  const contractNote =
+    contractExempt && baseKeywordCounts ? [`output_contract_guard:${heavy![0].toLowerCase()}`] : [];
   if (isSimpleConversationalAsk(safe, s)) {
     return continuation
       ? {
           tier: "medium",
           continuation,
-          reasons: ["simple_ask", "tool_loop_floor", ...proseNote, ...heldBack],
+          reasons: ["simple_ask", "tool_loop_floor", ...proseNote, ...heldBack, ...contractNote],
         }
-      : { tier: "simple", continuation, reasons: ["simple_ask", ...proseNote, ...heldBack] };
+      : {
+          tier: "simple",
+          continuation,
+          reasons: ["simple_ask", ...proseNote, ...heldBack, ...contractNote],
+        };
   }
-  return { tier: "medium", continuation, reasons: ["medium_ask", ...proseNote, ...heldBack] };
+  return {
+    tier: "medium",
+    continuation,
+    reasons: ["medium_ask", ...proseNote, ...heldBack, ...contractNote],
+  };
 }
 
 // ── Model power scoring ───────────────────────────────────────────────────────
