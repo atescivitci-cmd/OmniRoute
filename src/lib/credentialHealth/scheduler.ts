@@ -26,6 +26,7 @@ import {
 import { emit } from "@/lib/events/eventBus";
 import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
 import { shouldSkipAutomatedCredentialProbe } from "@/lib/credentialHealth/terminalPolicy";
+import { readGateFlags } from "@/lib/credentialHealth/gateDecision";
 
 // ── Config ────────────────────────────────────────────────────────────────
 
@@ -87,6 +88,31 @@ function getNextBackoff(connectionId: string): number {
   const state = getSchedulerState();
   const failures = state.failureCounts.get(connectionId) ?? 0;
   return BACKOFF_SCHEDULE[Math.min(failures, BACKOFF_SCHEDULE.length - 1)];
+}
+
+/**
+ * Is a connection due for a probe this sweep?
+ *
+ * Existing rule: never failed this session, or the backoff is no longer than the sweep
+ * interval. Because failureCounts only grows until a success and a failed connection is
+ * never probed again by that rule (backoff after one failure is 600 s, above the 300 s
+ * default interval), a connection that failed once was never re-tested and its error entry
+ * simply aged out after the 5 minute TTL.
+ *
+ * With ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES on, failed connections ARE re-probed on
+ * every sweep. Sweep spacing already follows the backoff schedule
+ * (see scheduleSweep), so this is the confirmation probe F2 waits for, and it also lets a
+ * recovered credential clear its own failure count.
+ *
+ * @internal exported for tests
+ */
+export function isProbeDue(
+  hasFailureCount: boolean,
+  effectiveIntervalMs: number,
+  sweepIntervalMs: number,
+  confirmFailures: boolean
+): boolean {
+  return !hasFailureCount || effectiveIntervalMs <= sweepIntervalMs || confirmFailures;
 }
 
 function getMaxFailuresAcrossConnections(): number {
@@ -173,7 +199,9 @@ async function testConnection(
         result.error || "Unknown error",
         diagnosis?.type || "unknown",
         diagnosis?.source || "unknown",
-        latencyMs
+        latencyMs,
+        // F2 only: hand the cache the durable count (see setCredentialHealth).
+        readGateFlags().confirmFailures ? currentFailures : undefined
       );
       emit("credential.health.changed", {
         connectionId,
@@ -201,7 +229,16 @@ async function testConnection(
     const currentFailures = (state.failureCounts.get(connectionId) ?? 0) + 1;
     state.failureCounts.set(connectionId, currentFailures);
 
-    setCredentialHealth(connectionId, provider, "error", message);
+    setCredentialHealth(
+      connectionId,
+      provider,
+      "error",
+      message,
+      undefined,
+      undefined,
+      undefined,
+      readGateFlags().confirmFailures ? currentFailures : undefined
+    );
 
     if (currentFailures <= 2) {
       console.log(
@@ -249,6 +286,7 @@ export async function sweep(): Promise<void> {
     // Compute backoff per connection — skip connections that aren't due yet
     const now = Date.now();
     const interval = getSweepInterval();
+    const gateFlags = readGateFlags();
 
     const eligibleConnections = connections.filter(
       (conn) => !shouldSkipAutomatedCredentialProbe(conn)
@@ -260,7 +298,12 @@ export async function sweep(): Promise<void> {
       const effectiveInterval = Math.max(connInterval, backoff);
       // If we don't have a failure count, it hasn't been tested this session
       const state_ = getSchedulerState();
-      return !state_.failureCounts.has(conn.id) || effectiveInterval <= interval;
+      return isProbeDue(
+        state_.failureCounts.has(conn.id),
+        effectiveInterval,
+        interval,
+        gateFlags.confirmFailures
+      );
     });
 
     if (dueConnections.length === 0) return;

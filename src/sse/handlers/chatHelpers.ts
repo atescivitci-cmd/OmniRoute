@@ -6,6 +6,7 @@ import {
 import { inheritRoutingResponseState } from "../../../open-sse/services/combo/routingAttemptSafety.ts";
 import { getModelInfo, getComboForModel } from "../services/model";
 import { clearAccountError, markAccountUnavailable } from "../services/auth";
+import { recordConnectionSuccess } from "@/lib/credentialHealth/recentSuccess";
 import { connectionHasExtraKeys } from "@omniroute/open-sse/services/apiKeyRotator.ts";
 import { createBuiltinAutoCombo } from "@omniroute/open-sse/services/autoCombo/builtinCatalog.ts";
 import * as log from "../utils/logger";
@@ -66,7 +67,8 @@ const CODEX_NATIVE_RESPONSES_MODELS = new Set(["gpt-5.5"]);
 type TrafficType = "production" | "shadow";
 
 type ExecuteChatWithBreakerOptions = {
-  routingAttemptToken?: import("../../../open-sse/services/combo/routingAttemptSafety.ts").RoutingAttemptToken | null;
+  routingAttemptToken?:
+    import("../../../open-sse/services/combo/routingAttemptSafety.ts").RoutingAttemptToken | null;
   trafficType?: TrafficType;
   [key: string]: any;
 };
@@ -463,6 +465,12 @@ export async function executeChatWithBreaker({
               });
             },
             onRequestSuccess: async () => {
+              // Real-traffic success evidence for the credential gate (F2). Memory only.
+              try {
+                recordConnectionSuccess(credentials.connectionId);
+              } catch {
+                /* evidence must never affect the request */
+              }
               if (isShadowTraffic) return;
               await clearAccountError(credentials.connectionId, credentials);
             },
