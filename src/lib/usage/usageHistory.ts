@@ -628,6 +628,16 @@ export interface UsageEntry {
    * Stored in its own column (first_event_ms) because ttft_ms feeds the speed ranking.
    */
   firstEventMs?: number | null;
+  /**
+   * Content timing (USAGE_CONTENT_TIMING_V1): ms from request start to the first content-bearing
+   * stream event of any kind. NOT time to first token; ttft_ms is total time and must not be cited
+   * as TTFT either. Null/absent = not observed.
+   */
+  firstContentMs?: number | null;
+  /** ms to the first NON-EMPTY visible text delta. NOT time to first token. */
+  firstTextDeltaMs?: number | null;
+  /** True when the stream closed with no content-bearing event; null/absent = no stream observed. */
+  endedWithoutContent?: boolean | null;
 }
 
 /**
@@ -808,6 +818,26 @@ export async function saveRequestUsage(entry: UsageEntry) {
         db.prepare(
           "UPDATE usage_history SET first_event_ms = ? WHERE id = last_insert_rowid()"
         ).run(Math.round(firstEventMs));
+      }
+      for (const [field, column] of [
+        ["firstContentMs", "first_content_ms"],
+        ["firstTextDeltaMs", "first_text_delta_ms"],
+      ] as const) {
+        const raw = entry[field];
+        const value = Number(raw);
+        if (raw != null && Number.isFinite(value) && value >= 0 && hasUsageColumn(db, column)) {
+          db.prepare(`UPDATE usage_history SET ${column} = ? WHERE id = last_insert_rowid()`).run(
+            Math.round(value)
+          );
+        }
+      }
+      if (
+        typeof entry.endedWithoutContent === "boolean" &&
+        hasUsageColumn(db, "ended_without_content")
+      ) {
+        db.prepare(
+          "UPDATE usage_history SET ended_without_content = ? WHERE id = last_insert_rowid()"
+        ).run(entry.endedWithoutContent ? 1 : 0);
       }
     })();
 

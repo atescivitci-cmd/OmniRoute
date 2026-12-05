@@ -14,6 +14,7 @@ import { saveRequestUsage } from "@/lib/usageDb";
 import { recordTokenUsage } from "../../services/tokenLimitCounter.ts";
 import { computeBillableTokens } from "./upstreamTimeouts.ts";
 import { type EffectiveServiceTier } from "./serviceTier.ts";
+import type { UsageContentTimingFields } from "./streamContentTiming.ts";
 
 export type RecordStreamingUsageStatsContext = {
   provider: string | null | undefined;
@@ -30,6 +31,8 @@ export type RecordStreamingUsageStatsContext = {
   endpoint?: string | null | undefined;
   /** True ms from request start to the first upstream event (stage A baseline); null if unknown. */
   firstEventMs?: number | null;
+  /** Content timing (USAGE_CONTENT_TIMING_V1); absent = not observed. */
+  contentTiming?: UsageContentTimingFields;
 };
 
 function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsContext): void {
@@ -51,6 +54,7 @@ function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsC
     comboStrategy: ctx.isCombo ? ctx.comboStrategy || undefined : undefined,
     endpoint: ctx.endpoint || undefined,
     firstEventMs: ctx.firstEventMs ?? null,
+    ...(ctx.contentTiming && ctx.contentTiming),
   }).catch((err) => {
     console.error("Failed to save usage stats:", err.message);
   });

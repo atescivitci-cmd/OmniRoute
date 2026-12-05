@@ -100,6 +100,13 @@ import { maybeConvertJsonBodyToSse } from "./chatCore/jsonBodyToSse.ts";
 import { assembleStreamingResponseHeaders } from "./chatCore/streamingResponseHeaders.ts";
 import { storeStreamingSemanticCacheResponse } from "./chatCore/streamingSemanticCacheStore.ts";
 import { assembleStreamingPipeline } from "./chatCore/streamingPipeline.ts";
+import {
+  createStreamContentTimer,
+  isContentTimingEnabled,
+  tapResponseForContentTiming,
+  toUsageContentTimingFields,
+  type StreamContentTimer,
+} from "./chatCore/streamContentTiming.ts";
 import { sanitizeChatRequestBody } from "./chatCore/sanitization.ts";
 import {
   getHeaderValueCaseInsensitive,
@@ -687,6 +694,8 @@ async function handleChatCoreRequest({
   ): EffectiveServiceTier | null => resolveReportedServiceTierFor(provider, payload, maxDepth);
   // Failure usage record building extracted to chatCore/failureUsage.ts (#3501); the handler keeps
   // the fire-and-forget save + computes latencyMs, so the call sites stay byte-identical.
+  // USAGE_CONTENT_TIMING_V1: set once a stream response is being relayed; null = no stream observed.
+  let contentTimer: StreamContentTimer | null = null;
   const persistFailureUsage = (
     statusCode: number,
     errorCode?: string | null,
@@ -694,6 +703,7 @@ async function handleChatCoreRequest({
   ) => {
     saveRequestUsage(
       buildFailureUsageRecord({
+        contentTiming: toUsageContentTimingFields(contentTimer),
         provider,
         model,
         connectionId: getCurrentConnectionId(),
@@ -4936,6 +4946,9 @@ async function handleChatCoreRequest({
     stripStaleForwardingHeaders(relayHeaders);
     stripNextMiddlewareControlHeaders(relayHeaders);
     const responseStatus = providerResponse.status;
+    // USAGE_CONTENT_TIMING_V1: only an SSE relay has events to time; a JSON body is not observed.
+    const relayContentTimer =
+      stream && isContentTimingEnabled() ? createStreamContentTimer(startTime) : null;
     const finalizeRelay = (meta?: { usage?: unknown; responseBody?: unknown }) => {
       // SAFEGUARDS_USAGE_TEE_V1: forward usage/body recovered by the relay tee.
       finalizePendingScope(pendingScope, {
@@ -4969,6 +4982,7 @@ async function handleChatCoreRequest({
         isCombo,
         comboStrategy,
         endpoint: endpointPath,
+        contentTiming: toUsageContentTimingFields(relayContentTimer),
         cashClass: resolveCashClass(credentials?.providerSpecificData),
         costProvider: credentials?.provider,
         calculateCost,
@@ -4989,7 +5003,8 @@ async function handleChatCoreRequest({
           statusText: providerResponse.statusText,
           headers: relayHeaders,
         }),
-        finalizeRelay
+        finalizeRelay,
+        relayContentTimer
       ),
     };
   }
@@ -5867,6 +5882,11 @@ async function handleChatCoreRequest({
     };
   }
   providerResponse = streamReadiness.response;
+  if (isContentTimingEnabled()) {
+    // Observation tap: bytes pass through unchanged. Times are ms from request start.
+    contentTimer = createStreamContentTimer(startTime);
+    providerResponse = tapResponseForContentTiming(providerResponse, contentTimer);
+  }
 
   // Notify success - caller can clear error status if needed
   if (onRequestSuccess) {
@@ -5984,6 +6004,7 @@ async function handleChatCoreRequest({
       startTime,
       ttft,
       firstEventMs: upstreamFirstEventMs,
+      contentTiming: toUsageContentTimingFields(contentTimer),
       streamErrorCode,
       connectionId: streamConnectionId,
       apiKeyInfo,

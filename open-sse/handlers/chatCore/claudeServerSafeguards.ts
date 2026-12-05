@@ -142,7 +142,9 @@ export function normalizeClaudeSafeguardsInitialSystem(body: UnknownRecord): Unk
  */
 export function relayClaudeServerSafeguardsResponse(
   response: Response,
-  onFinalize: (meta?: { usage: unknown; responseBody: unknown }) => void
+  onFinalize: (meta?: { usage: unknown; responseBody: unknown }) => void,
+  /** USAGE_CONTENT_TIMING_V1: observes the same text copy; never affects the forwarded bytes. */
+  contentTimer?: { observe(text: string): void; close(): void } | null
 ): Response {
   // SAFEGUARDS_USAGE_TEE_V1 (local patch, not upstream): the native Claude
   // server-safeguards relay forwards upstream bytes byte-for-byte and never
@@ -211,16 +213,30 @@ export function relayClaudeServerSafeguardsResponse(
         const { done, value } = await reader.read();
         if (done) {
           try {
-            scanForUsage(decoder.decode());
+            const tail = decoder.decode();
+            contentTimer?.observe(tail);
+            scanForUsage(tail);
           } catch {
             /* ignore decode flush errors */
+          }
+          try {
+            // Clean upstream close only; cancel and error paths never mark the timer closed.
+            contentTimer?.close();
+          } catch {
+            /* content timing must never affect finalize */
           }
           finalize();
           controller.close();
           return;
         }
         try {
-          scanForUsage(decoder.decode(value, { stream: true }));
+          const text = decoder.decode(value, { stream: true });
+          try {
+            contentTimer?.observe(text);
+          } catch {
+            /* content timing must never affect usage scanning or byte forwarding */
+          }
+          scanForUsage(text);
         } catch {
           /* usage tee must never affect byte forwarding */
         }

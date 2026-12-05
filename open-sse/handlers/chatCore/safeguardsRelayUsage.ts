@@ -23,6 +23,7 @@ import { recordStreamingCost } from "./streamingCost.ts";
 import { scheduleStreamingQuotaShareConsumption } from "./streamingQuotaShare.ts";
 import type { EffectiveServiceTier } from "./serviceTier.ts";
 import type { CashClass } from "@/lib/usage/cashCost";
+import type { UsageContentTimingFields } from "./streamContentTiming.ts";
 
 type CostResolver = (
   provider: string,
@@ -42,6 +43,8 @@ export type SafeguardsRelayUsageContext = {
   isCombo: boolean;
   comboStrategy: string | null | undefined;
   endpoint?: string | null | undefined;
+  /** USAGE_CONTENT_TIMING_V1 fields from the relay tee; absent = not observed. */
+  contentTiming?: UsageContentTimingFields;
   cashClass?: CashClass;
   costProvider?: string | null;
   calculateCost: CostResolver;
@@ -85,6 +88,7 @@ export function recordSafeguardsRelayUsage(
       isCombo: ctx.isCombo,
       comboStrategy: ctx.comboStrategy,
       endpoint: ctx.endpoint,
+      contentTiming: ctx.contentTiming,
     });
 
     recorders.recordCost({
