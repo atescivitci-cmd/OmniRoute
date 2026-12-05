@@ -47,6 +47,11 @@
  *                                     (24 h stats, durable evidence, class evidence, the
  *                                     quality-first broken-now window). The canary still reads its
  *                                     own rows to decide when to probe.
+ *  ROUTING_CLASS_STALLER_DEMOTION 1|0 a model with >= 8 non-abandoned outcomes of the request's
+ *                                     class in 24 h whose stalls plus empty answers are >= 5 % of
+ *                                     them is demoted to tier 1 (after healthy candidates, before
+ *                                     a recent stall) for that class (autoCombo/failureEvidence.ts,
+ *                                     reason class_staller). Never excludes. Default off.
  */
 
 export const FLAG_CLIENT_ABANDON_NEUTRAL = "ROUTING_CLIENT_ABANDON_NEUTRAL";
@@ -62,6 +67,7 @@ export const FLAG_QUALITY_FIRST = "ROUTING_QUALITY_FIRST";
 export const FLAG_CANARY_NOT_EVIDENCE = "ROUTING_CANARY_NOT_EVIDENCE";
 export const FLAG_QUALITY_BAND = "ROUTING_QUALITY_BAND";
 export const FLAG_TOOLS_FROM_CATALOG = "ROUTING_TOOLS_FROM_CATALOG";
+export const FLAG_CLASS_STALLER_DEMOTION = "ROUTING_CLASS_STALLER_DEMOTION";
 /** Hard ceiling for ROUTING_QUALITY_BAND. */
 export const MAX_QUALITY_BAND = 0.1;
 
@@ -84,6 +90,7 @@ export interface FairSelectionSettings {
   canaryNotEvidence: boolean;
   qualityBand: number;
   toolsFromCatalog: boolean;
+  classStallerDemotion: boolean;
 }
 
 function flag(env: NodeJS.ProcessEnv, name: string): boolean {
@@ -120,5 +127,6 @@ export function fairSelectionSettings(env: NodeJS.ProcessEnv = process.env): Fai
     canaryNotEvidence: flag(env, FLAG_CANARY_NOT_EVIDENCE),
     qualityBand: bounded(env, FLAG_QUALITY_BAND, MAX_QUALITY_BAND),
     toolsFromCatalog: flag(env, FLAG_TOOLS_FROM_CATALOG),
+    classStallerDemotion: flag(env, FLAG_CLASS_STALLER_DEMOTION),
   };
 }
