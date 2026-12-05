@@ -342,6 +342,7 @@ import { scheduleQuotaShareConsumption } from "./chatCore/quotaShareConsumption.
 import { emitRequestGamificationEvent } from "./chatCore/gamificationEvent.ts";
 import { runPluginOnResponseHook } from "./chatCore/pluginOnResponse.ts";
 import { scheduleStreamingQuotaShareConsumption } from "./chatCore/streamingQuotaShare.ts";
+import { recordSafeguardsRelayUsage } from "./chatCore/safeguardsRelayUsage.ts";
 import { recordStreamingUsageStats } from "./chatCore/streamingUsageStats.ts";
 import { recordConnectionCost, recordStreamingCost } from "./chatCore/streamingCost.ts";
 import {
@@ -4954,6 +4955,25 @@ async function handleChatCoreRequest({
         cacheSource: "upstream",
         tokens: meta?.usage,
         responseBody: meta?.responseBody,
+      });
+      // SAFEGUARDS_USAGE_LEDGER_V1: the relay returns before the normal stream-complete block, so
+      // call the same usage_history, per-key cost and quota-share recorders that block calls.
+      recordSafeguardsRelayUsage(meta?.usage, {
+        status: responseStatus,
+        provider,
+        model,
+        startTime,
+        connectionId: getCurrentConnectionId(),
+        apiKeyInfo,
+        effectiveServiceTier,
+        isCombo,
+        comboStrategy,
+        endpoint: endpointPath,
+        cashClass: resolveCashClass(credentials?.providerSpecificData),
+        costProvider: credentials?.provider,
+        calculateCost,
+        recordCost,
+        log,
       });
     };
 
