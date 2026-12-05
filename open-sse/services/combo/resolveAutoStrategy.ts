@@ -10,11 +10,16 @@ import { classifyTask, getConversationTieKey } from "../taskAwareRouting.ts";
 import { probeRequestCompatibility, RequestCompatibilityError } from "../requestCompatibility.ts";
 import { resolveRequestCompatibilityTarget } from "../requestCompatibilityTarget.ts";
 import { requestCompatibilityErrorResult } from "../requestCompatibilityResponse.ts";
-import { inferFitFirstTaskType, inferRequiredCapabilities } from "../autoCombo/fitFirstPolicy.ts";
+import {
+  inferFitFirstTaskType,
+  inferRequiredCapabilities,
+  qualityTaskFor,
+} from "../autoCombo/fitFirstPolicy.ts";
 import { hasCurrentCostAdmission, zeroCostErrorResponse } from "../autoCombo/zeroCostAdmission.ts";
 import { resolveFitFirstFreeConfig } from "../autoCombo/fitFirstPolicy.ts";
 import { fairSelectionSettings } from "../autoCombo/fairSelectionSettings.ts";
 import { deriveRequestClass } from "../autoCombo/requestClass.ts";
+import { guardQualityIntent } from "../autoCombo/qualityIntentGuard.ts";
 import { randomUUID } from "node:crypto";
 import {
   errorResponse,
@@ -430,6 +435,10 @@ export async function resolveAutoStrategyOrder(
   const intentConfig = getIntentConfig(settings, combo);
   const intent = classifyWithConfig(prompt, intentConfig, systemPrompt);
   recordComboIntent(combo.name, intent);
+  // ROUTING_QUALITY_CODE_INTENT_STRICT (default off): the keyword "code" intent may pick the coding
+  // quality leaderboard only with a strong code signal (qualityIntentGuard.ts). Only the quality
+  // category reads this value; the legacy task type below keeps the unguarded intent.
+  const qualityIntent = guardQualityIntent(intent, prompt, systemPrompt);
   const taskType = mapIntentToTaskType(intent);
 
   const {
@@ -672,7 +681,7 @@ export async function resolveAutoStrategyOrder(
         taskProfile,
         candidates: availableCandidates,
         body,
-        fallbackIntent: intent,
+        fallbackIntent: qualityIntent.intent,
         zeroAdditionalCostProviders: captureConfiguredAccountPolicy().enabled
           ? [...new Set(candidates.map((c) => c.provider))]
           : zeroAdditionalCostProviders,
@@ -1116,6 +1125,19 @@ export async function resolveAutoStrategyOrder(
           answerQualityEvidence: "unavailable",
           taskLevel: fitFirstDecision.taskLevel,
           taskReasons: fitFirstDecision.taskReasons,
+          // Recorded only when the guard actually moved the quality category (the deterministic
+          // classifier and tool requests often reach "coding" without it).
+          ...(qualityIntent.guard &&
+            qualityTaskFor(
+              fitFirstDecision.taskType,
+              fitFirstDecision.requiredCapabilities,
+              intent
+            ) !==
+              qualityTaskFor(
+                fitFirstDecision.taskType,
+                fitFirstDecision.requiredCapabilities,
+                qualityIntent.intent
+              ) && { qualityIntentGuard: qualityIntent.guard }),
           requiredCapabilities: fitFirstDecision.requiredCapabilities,
           winner: winner.factors,
           winnerProvenance: winner.candidate.provenance ?? null,
