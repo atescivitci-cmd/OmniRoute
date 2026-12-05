@@ -5922,6 +5922,7 @@ async function handleChatCoreRequest({
     error: streamError,
     errorCode: streamErrorCode,
     ttft,
+    incomplete: streamIncomplete,
   }) => {
     const normalizedStreamStatus = streamStatus || 200;
     if (streamCompletionRecorded) return;
@@ -6006,6 +6007,7 @@ async function handleChatCoreRequest({
       firstEventMs: upstreamFirstEventMs,
       contentTiming: toUsageContentTimingFields(contentTimer),
       streamErrorCode,
+      streamIncomplete,
       connectionId: streamConnectionId,
       apiKeyInfo,
       effectiveServiceTier,
