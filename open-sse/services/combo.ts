@@ -583,6 +583,7 @@ export async function buildAutoCandidates(
     failureAvoidance = computeFailureAvoidance(evidenceRows, {
       requestClass: evidenceOptions.requestClass ?? null,
       excludeRoutingCanary: canaryNotEvidence,
+      classStallerDemotion: fairSettings.classStallerDemotion,
     });
   } catch (err) {
     if (fairSettings.qualityFirst) recentRealFailures = new Map();

@@ -20,6 +20,14 @@
  *      the evidence window and a smoothed success rate below CLASS_UNRELIABLE_MAX_RATE. One failure
  *      never demotes; the verdict rolls with the window, so it lifts as failures age out.
  *
+ *   3. Class stall rate (ROUTING_CLASS_STALLER_DEMOTION, default OFF, 2026-12-05): at least
+ *      CLASS_STALLER_MIN_SAMPLES non-abandoned outcomes of this class in the evidence window and
+ *      (stalls + empty answers) / outcomes >= CLASS_STALLER_MAX_RATE. A model that stalls 10 to 15 %
+ *      of the time satisfies neither signal above (its smoothed success stays near 0.8 and the next
+ *      stall usually comes more than 15 minutes after the last), yet each stall costs the request
+ *      its first-attempt cut. Tier 1 (soft), rolls off by itself as stalls leave the window. Reads
+ *      measured rows only: no per-key, per-model or per-route variant.
+ *
  * A demoted model is NEVER excluded: it is ordered after every candidate that is not demoted (in
  * the same local-fallback tier), so it still serves when nothing else is eligible.
  */
@@ -35,6 +43,10 @@ export const CLASS_UNRELIABLE_MIN_SAMPLES = 5;
 export const CLASS_UNRELIABLE_MAX_RATE = 0.5;
 /** Window of the class verdict. */
 export const CLASS_EVIDENCE_WINDOW_MS = 24 * 3_600_000;
+/** Non-abandoned outcomes of the request's class needed before the class stall rate can demote. */
+export const CLASS_STALLER_MIN_SAMPLES = 8;
+/** (stalls + empty answers) / outcomes at or above which the class stall rate demotes (5 %). */
+export const CLASS_STALLER_MAX_RATE = 0.05;
 
 /**
  * Error codes meaning the GATEWAY's own deadline ended the attempt before the model produced any
@@ -72,10 +84,14 @@ export interface FailureEvidenceRow {
   timestamp: string;
 }
 
-export type FailureAvoidanceReason = "recent_stall" | "recent_empty_answer" | "class_unreliable";
+export type FailureAvoidanceReason =
+  "recent_stall" | "recent_empty_answer" | "class_unreliable" | "class_staller";
 
 export interface FailureAvoidance {
-  /** 2 = recent stall or empty answer (strongest), 1 = unreliable for this request class. */
+  /**
+   * 2 = recent stall or empty answer (strongest), 1 = unreliable for this request class or a class
+   * stall rate at or above the threshold.
+   */
   tier: 1 | 2;
   reason: FailureAvoidanceReason;
   /** The request class the evidence was read for (null: rows of every class). */
@@ -88,6 +104,9 @@ export interface FailureAvoidance {
   samples?: number;
   successes?: number;
   smoothedRate?: number;
+  /** class_staller: stalls plus empty answers among `samples`, and their share of them. */
+  stalls?: number;
+  stallRate?: number;
 }
 
 const keyOf = (provider: string, model: string) => `${provider}/${model}`;
@@ -128,14 +147,20 @@ export function computeFailureAvoidance(
     recentWindowMs?: number;
     classWindowMs?: number;
     excludeRoutingCanary?: boolean;
+    /**
+     * ROUTING_CLASS_STALLER_DEMOTION. Default false: nothing is counted or demoted for it and the
+     * result is identical to a build without the rule.
+     */
+    classStallerDemotion?: boolean;
   } = {}
 ): Map<string, FailureAvoidance> {
   const now = options.now ?? Date.now();
   const requestClass = options.requestClass ?? null;
   const recentWindowMs = options.recentWindowMs ?? RECENT_FAILURE_AVOID_WINDOW_MS;
   const classWindowMs = options.classWindowMs ?? CLASS_EVIDENCE_WINDOW_MS;
+  const classStaller = options.classStallerDemotion === true;
   const recent = new Map<string, { kind: FailureAvoidanceReason; code: string; at: number }>();
-  const counts = new Map<string, { n: number; ok: number }>();
+  const counts = new Map<string, { n: number; ok: number; stalls: number }>();
   for (const row of rows) {
     if (!row.provider || !row.model) continue;
     if (options.excludeRoutingCanary && row.source === USAGE_SOURCE_ROUTING_CANARY) continue;
@@ -152,9 +177,12 @@ export function computeFailureAvoidance(
     if (!requestClass || now - at > classWindowMs) continue;
     const outcome = modelOutcome(row);
     if (outcome === null) continue;
-    const cell = counts.get(key) ?? { n: 0, ok: 0 };
+    const cell = counts.get(key) ?? { n: 0, ok: 0, stalls: 0 };
     cell.n += 1;
     if (outcome) cell.ok += 1;
+    // A stall or an empty answer is a real, non-abandoned failure (outcome === false here), so a
+    // client that left, or a gateway-side failure, never counts toward the stall rate.
+    else if (classStaller && recentKind(row) !== null) cell.stalls += 1;
     counts.set(key, cell);
   }
   const result = new Map<string, FailureAvoidance>();
@@ -168,6 +196,21 @@ export function computeFailureAvoidance(
         samples: cell.n,
         successes: cell.ok,
         smoothedRate: Math.round(smoothedRate * 1000) / 1000,
+        windowMinutes: classWindowMs / 60_000,
+      });
+    } else if (
+      classStaller &&
+      cell.n >= CLASS_STALLER_MIN_SAMPLES &&
+      cell.stalls / cell.n >= CLASS_STALLER_MAX_RATE
+    ) {
+      // class_unreliable above wins when both hold: it is the same tier with the older reason.
+      result.set(key, {
+        tier: 1,
+        reason: "class_staller",
+        requestClass,
+        samples: cell.n,
+        stalls: cell.stalls,
+        stallRate: Math.round((cell.stalls / cell.n) * 1000) / 1000,
         windowMinutes: classWindowMs / 60_000,
       });
     }
