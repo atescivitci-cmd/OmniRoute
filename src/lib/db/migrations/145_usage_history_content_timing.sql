@@ -1,0 +1,19 @@
+-- Migration 145: content timing on usage_history (USAGE_CONTENT_TIMING_V1, observation only)
+-- usage_history.ttft_ms equals latency_ms on every stream row (it is total time, not time to first
+-- token) and first_event_ms is the first upstream event (for Claude, message_start: no output yet).
+-- Three new nullable columns, ms from request start unless noted. Nothing routes on them.
+--   first_content_ms       first content-bearing event of any kind (block start, thinking or tool
+--                          delta, text delta). NOT time to first token.
+--   first_text_delta_ms    first NON-EMPTY visible text delta. NOT time to first token either.
+--   ended_without_content  1 when the stream closed with no content-bearing event, 0 when it had
+--                          content, NULL when no stream was observed (non-stream, failed before
+--                          the stream, written before this column existed).
+-- NULL = not observed. Nullable and idempotent. No index.
+--
+-- NOTE: the runner applies this migration in code (applyContentTimingMigration in
+-- migrationRunner.ts) so a column that already exists is not an error. This file is the readable
+-- record of the change and is not executed as-is.
+--   ALTER TABLE usage_history ADD COLUMN first_content_ms INTEGER DEFAULT NULL;
+--   ALTER TABLE usage_history ADD COLUMN first_text_delta_ms INTEGER DEFAULT NULL;
+--   ALTER TABLE usage_history ADD COLUMN ended_without_content INTEGER DEFAULT NULL;
+SELECT 1;

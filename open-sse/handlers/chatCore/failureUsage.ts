@@ -8,6 +8,8 @@
  * `latencyMs` (Date.now() - startTime) and fires the fire-and-forget saveRequestUsage(...).catch().
  */
 
+import type { UsageContentTimingFields } from "./streamContentTiming.ts";
+
 export function buildFailureUsageRecord(opts: {
   provider: string | null | undefined;
   model: string | null | undefined;
@@ -26,6 +28,8 @@ export function buildFailureUsageRecord(opts: {
    * carries them. Absent: zeroed, as for every failure that produced no response.
    */
   tokens?: object | null;
+  /** Content timing observed on the stream before it failed; absent when no stream was observed. */
+  contentTiming?: UsageContentTimingFields;
 }) {
   return {
     provider: opts.provider || "unknown",
@@ -46,5 +50,6 @@ export function buildFailureUsageRecord(opts: {
     serviceTier: opts.effectiveServiceTier,
     comboStrategy: opts.isCombo ? opts.comboStrategy || undefined : undefined,
     endpoint: opts.endpoint || undefined,
+    ...(opts.contentTiming && opts.contentTiming),
   };
 }

@@ -420,6 +420,12 @@ function isSchemaAlreadyApplied(
       return hasColumn(db, "usage_history", "request_class");
     case "144":
       return hasColumn(db, "usage_history", "first_event_ms");
+    case "145":
+      return (
+        hasColumn(db, "usage_history", "first_content_ms") &&
+        hasColumn(db, "usage_history", "first_text_delta_ms") &&
+        hasColumn(db, "usage_history", "ended_without_content")
+      );
     case "141":
       return (
         hasColumn(db, "domain_cost_history", "cash_cost") &&
@@ -537,6 +543,18 @@ function applyFirstEventMsMigration(db: SqliteAdapter): void {
     "first_event_ms",
     "ALTER TABLE usage_history ADD COLUMN first_event_ms INTEGER DEFAULT NULL"
   );
+}
+
+// Migration 145: content timing on usage_history (see 145_usage_history_content_timing.sql).
+function applyContentTimingMigration(db: SqliteAdapter): void {
+  for (const column of ["first_content_ms", "first_text_delta_ms", "ended_without_content"]) {
+    ensureColumn(
+      db,
+      "usage_history",
+      column,
+      `ALTER TABLE usage_history ADD COLUMN ${column} INTEGER DEFAULT NULL`
+    );
+  }
 }
 
 // Migration 141: cash cost per cost entry and cost basis per budget
@@ -1070,6 +1088,8 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
         applyRequestClassMigration(db);
       } else if (migration.version === "144" && migration.name === "usage_history_first_event_ms") {
         applyFirstEventMsMigration(db);
+      } else if (migration.version === "145" && migration.name === "usage_history_content_timing") {
+        applyContentTimingMigration(db);
       } else if (migration.version === "141" && migration.name === "budget_cash_cost_basis") {
         applyBudgetCashCostMigration(db);
       } else if (
