@@ -105,13 +105,72 @@ test("whole words only: 'asynchronous' is not async, 'constant' is not const", (
   assert.equal(strictCodeSignal("a debug build").strong, true);
 });
 
-test("every strong word is a real CODE_KEYWORD, so the guard can only narrow the legacy classifier", () => {
+test("every strong word decides on its own (a removed word cannot go unnoticed)", () => {
   for (const word of STRONG_CODE_WORDS_EN) {
-    assert.ok(
-      CODE_KEYWORDS.some((k) => k.toLowerCase() === word),
-      word
+    assert.equal(strictCodeSignal(`please look at this ${word} thing`).strong, true, word);
+  }
+});
+
+test("structural signals decide on their own, and the measured false-keep sources do not", () => {
+  const code = [
+    "why does getUser() return null",
+    "undefined is not a function",
+    "npm ERR! code ERESOLVE",
+    "SELECT id, name FROM users WHERE id = 3",
+    "the handler is x => x + 1",
+    "here is the stack trace from production",
+    "write a bash script that rotates logs",
+    "write a Dockerfile for this service",
+    "write a rust program that parses csv",
+    "run this sql migration",
+  ];
+  for (const text of code) assert.equal(strictCodeSignal(text).strong, true, text);
+  // Inline backtick spans and file paths were measured to re-flag brain-context text (8 and 10 of
+  // 161 moved asks), so they are deliberately not signals.
+  assert.equal(strictCodeSignal("read_email_inbox accepts a `query` argument").strong, false);
+  assert.equal(strictCodeSignal("see https://example.com/page.html for details").strong, false);
+});
+
+test("the guard only narrows: a non-code intent is untouched whatever the text says", () => {
+  const on = { ROUTING_QUALITY_CODE_INTENT_STRICT: "1" };
+  assert.deepEqual(guardQualityIntent("medium", "no signal at all", undefined, on), {
+    intent: "medium",
+  });
+  assert.deepEqual(guardQualityIntent("simple", "def x(): pass", undefined, on), {
+    intent: "simple",
+  });
+});
+
+test("the system prompt counts as a signal, the 'coding' alias is guarded, and every truthy flag spelling turns it on", () => {
+  const on = { ROUTING_QUALITY_CODE_INTENT_STRICT: "1" };
+  assert.equal(strictCodeSignal("a plain question", "You review typescript code").strong, true);
+  assert.equal(guardQualityIntent("coding", "a plain question", undefined, on).intent, "medium");
+  for (const v of ["1", "true", "yes", "on", " ON ", "True"]) {
+    assert.equal(
+      isQualityCodeIntentStrictEnabled({ ROUTING_QUALITY_CODE_INTENT_STRICT: v }),
+      true,
+      v
     );
   }
+  for (const v of ["", "0", "false", "no", "off", "2"]) {
+    assert.equal(
+      isQualityCodeIntentStrictEnabled({ ROUTING_QUALITY_CODE_INTENT_STRICT: v }),
+      false,
+      v
+    );
+  }
+});
+
+test("scope contract: only the quality category reads the guarded intent", () => {
+  const src = fs.readFileSync(
+    path.join(import.meta.dirname, "../../open-sse/services/combo/resolveAutoStrategy.ts"),
+    "utf8"
+  );
+  assert.match(src, /recordComboIntent\(combo\.name, intent\)/);
+  assert.match(src, /mapIntentToTaskType\(intent\)/);
+  assert.match(src, /fallbackIntent: qualityIntent\.intent/);
+  assert.doesNotMatch(src, /mapIntentToTaskType\(qualityIntent/);
+  assert.doesNotMatch(src, /recordComboIntent\(combo\.name, qualityIntent/);
 });
 
 // ── the guard ───────────────────────────────────────────────────────────────────────────
@@ -257,4 +316,31 @@ test("production path, flag ON: a real code ask and a tool request keep the codi
     ON
   );
   assert.equal(tools.winner.qualityCategory, "coding", "the tool branch is untouched");
+});
+
+test("production path, flag ON: the guard is recorded only when it moved the category", async () => {
+  // The deterministic classifier already types this as coding, so the guard changes nothing and
+  // must not be counted as having moved the ask.
+  const typed = await decisionFor(
+    chat("write a function to reverse a string, return only the code, complete"),
+    ON
+  );
+  assert.equal(typed.winner.qualityCategory, "coding");
+  assert.equal(typed.qualityIntentGuard, undefined);
+  const withTools = await decisionFor(
+    { ...chat(BUSOLA_LIKE), tools: [{ name: "Bash", input_schema: { type: "object" } }] },
+    ON
+  );
+  assert.equal(withTools.winner.qualityCategory, "coding");
+  assert.equal(withTools.qualityIntentGuard, undefined);
+});
+
+test("production path, flag ON: real unfenced code asks keep the coding category", async () => {
+  for (const text of [
+    "why does getUser() return null in this handler, let me know",
+    "write a bash script that rotates logs and returns the status",
+  ]) {
+    const f = await decisionFor(chat(text), ON);
+    assert.equal(f.winner.qualityCategory, "coding", text);
+  }
 });

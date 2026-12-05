@@ -10,7 +10,11 @@ import { classifyTask, getConversationTieKey } from "../taskAwareRouting.ts";
 import { probeRequestCompatibility, RequestCompatibilityError } from "../requestCompatibility.ts";
 import { resolveRequestCompatibilityTarget } from "../requestCompatibilityTarget.ts";
 import { requestCompatibilityErrorResult } from "../requestCompatibilityResponse.ts";
-import { inferFitFirstTaskType, inferRequiredCapabilities } from "../autoCombo/fitFirstPolicy.ts";
+import {
+  inferFitFirstTaskType,
+  inferRequiredCapabilities,
+  qualityTaskFor,
+} from "../autoCombo/fitFirstPolicy.ts";
 import { hasCurrentCostAdmission, zeroCostErrorResponse } from "../autoCombo/zeroCostAdmission.ts";
 import { resolveFitFirstFreeConfig } from "../autoCombo/fitFirstPolicy.ts";
 import { fairSelectionSettings } from "../autoCombo/fairSelectionSettings.ts";
@@ -1121,7 +1125,19 @@ export async function resolveAutoStrategyOrder(
           answerQualityEvidence: "unavailable",
           taskLevel: fitFirstDecision.taskLevel,
           taskReasons: fitFirstDecision.taskReasons,
-          ...(qualityIntent.guard && { qualityIntentGuard: qualityIntent.guard }),
+          // Recorded only when the guard actually moved the quality category (the deterministic
+          // classifier and tool requests often reach "coding" without it).
+          ...(qualityIntent.guard &&
+            qualityTaskFor(
+              fitFirstDecision.taskType,
+              fitFirstDecision.requiredCapabilities,
+              intent
+            ) !==
+              qualityTaskFor(
+                fitFirstDecision.taskType,
+                fitFirstDecision.requiredCapabilities,
+                qualityIntent.intent
+              ) && { qualityIntentGuard: qualityIntent.guard }),
           requiredCapabilities: fitFirstDecision.requiredCapabilities,
           winner: winner.factors,
           winnerProvenance: winner.candidate.provenance ?? null,
