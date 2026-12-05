@@ -1,5 +1,6 @@
 import { FORMATS } from "../../translator/formats.ts";
 import { extractUsage } from "../../utils/usageTracking.ts";
+import { createSafeguardsJsonUsageCollector } from "./safeguardsJsonUsage.ts";
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -155,12 +156,31 @@ export function relayClaudeServerSafeguardsResponse(
   // merge mirrors stream.ts createStreamTransformer (never overwrite >0 with 0).
   let finalized = false;
   let usage: Record<string, number> | null = null;
+  // SAFEGUARDS_NONSTREAM_USAGE_V1: a stream:false request gets a JSON body, which has no SSE
+  // `data:` lines. The collector reads a copy of it and yields usage once the body is complete.
+  const jsonUsage = createSafeguardsJsonUsageCollector(response.headers.get("content-type"));
+  let usageFromJsonBody = false;
   const finalize = () => {
     if (finalized) return;
     finalized = true;
+    if (!usage) {
+      try {
+        usage = jsonUsage.usage();
+        usageFromJsonBody = usage !== null;
+      } catch {
+        /* usage recovery must never affect finalize */
+      }
+    }
     onFinalize(
       usage
-        ? { usage, responseBody: { usage, _nativeClaudeServerSafeguards: true, _streamed: true } }
+        ? {
+            usage,
+            responseBody: {
+              usage,
+              _nativeClaudeServerSafeguards: true,
+              _streamed: !usageFromJsonBody,
+            },
+          }
         : undefined
     );
   };
@@ -215,6 +235,7 @@ export function relayClaudeServerSafeguardsResponse(
           try {
             const tail = decoder.decode();
             contentTimer?.observe(tail);
+            jsonUsage.observe(tail);
             scanForUsage(tail);
           } catch {
             /* ignore decode flush errors */
@@ -236,6 +257,7 @@ export function relayClaudeServerSafeguardsResponse(
           } catch {
             /* content timing must never affect usage scanning or byte forwarding */
           }
+          jsonUsage.observe(text);
           scanForUsage(text);
         } catch {
           /* usage tee must never affect byte forwarding */
