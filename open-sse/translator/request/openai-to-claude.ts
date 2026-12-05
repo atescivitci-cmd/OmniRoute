@@ -10,6 +10,7 @@ import { applyKimiCodingThinking } from "../helpers/claudeHelper.ts";
 import { DEFAULT_THINKING_CLAUDE_SIGNATURE } from "../../config/defaultThinkingSignature.ts";
 import { isAdaptiveThinkingOnly } from "../../../src/shared/constants/modelSpecs.ts";
 import { fitThinkingToMaxTokens } from "./openai-to-claude/thinkingBudget.ts";
+import { isClaudeManualLowEffortNoThinkingEnabled } from "./openai-to-claude/manualLowEffort.ts";
 import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacency.ts";
 import { sanitizeToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
 
@@ -218,6 +219,10 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
         ...(result.output_config || {}),
         effort: normalizedEffort,
       };
+    } else if (normalizedEffort === "low" && isClaudeManualLowEffortNoThinkingEnabled()) {
+      // ROUTING_CLAUDE_MANUAL_LOW_EFFORT_NO_THINKING: a manual-budget Claude model asked for
+      // `low` gets no thinking carrier (same as `minimal`/`none`) instead of the 1024-token
+      // extended-thinking floor, which costs seconds of hidden thinking before the first text.
     } else {
       const effortBudgetMap: Record<string, number> = {
         low: 1024,
