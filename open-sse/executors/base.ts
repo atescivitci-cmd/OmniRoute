@@ -1,3 +1,4 @@
+import { applyNvidiaInteractiveReasoning } from "./base/nvidiaInteractiveReasoning.ts";
 import {
   noThinkingIntent,
   noThinkingHandling,
@@ -913,9 +914,16 @@ export class BaseExecutor {
       const rawTransformedBody = nativeClaudeServerSafeguardsRequest
         ? normalizeClaudeSafeguardsInitialSystem(body as Record<string, unknown>)
         : await this.transformRequest(model, body, stream, requestCredentials);
+      const nativeExecutionBody = applyNvidiaInteractiveReasoning(
+        rawTransformedBody,
+        this.provider,
+        model,
+        url,
+        clientHeaders
+      );
       let transformedBody = nativeClaudeServerSafeguardsRequest
-        ? rawTransformedBody
-        : sanitizeReasoningEffortForProvider(rawTransformedBody, this.provider, model, log, {
+        ? nativeExecutionBody
+        : sanitizeReasoningEffortForProvider(nativeExecutionBody, this.provider, model, log, {
             finalDispatch: true,
             requiredNoThinking,
           });
