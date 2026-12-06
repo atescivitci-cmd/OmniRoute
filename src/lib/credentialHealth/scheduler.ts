@@ -91,6 +91,15 @@ function getNextBackoff(connectionId: string): number {
 }
 
 /**
+ * Failed connections F2 re-probes: the gate needs a durable count of 2 (the first failure plus
+ * one confirmation), so a connection that has failed this many times is not probed again.
+ * Probing a dead credential every sweep forever would call provider token endpoints on every
+ * sweep for OAuth connections (a revoked refresh token on a non-rotating provider), write two log
+ * rows and a connection update per dead key per sweep, and risk provider rate limits.
+ */
+const CONFIRM_PROBE_MAX_FAILURES = 2;
+
+/**
  * Is a connection due for a probe this sweep?
  *
  * Existing rule: never failed this session, or the backoff is no longer than the sweep
@@ -99,10 +108,10 @@ function getNextBackoff(connectionId: string): number {
  * default interval), a connection that failed once was never re-tested and its error entry
  * simply aged out after the 5 minute TTL.
  *
- * With ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES on, failed connections ARE re-probed on
- * every sweep. Sweep spacing already follows the backoff schedule
- * (see scheduleSweep), so this is the confirmation probe F2 waits for, and it also lets a
- * recovered credential clear its own failure count.
+ * With ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES on, a connection that has failed fewer than
+ * CONFIRM_PROBE_MAX_FAILURES times IS re-probed on the next sweep: this is the confirmation
+ * probe F2 waits for. It is bounded, so a dead credential is probed twice and then left alone
+ * exactly as before. When failureCount is not given it is treated as one failure.
  *
  * @internal exported for tests
  */
@@ -110,9 +119,12 @@ export function isProbeDue(
   hasFailureCount: boolean,
   effectiveIntervalMs: number,
   sweepIntervalMs: number,
-  confirmFailures: boolean
+  confirmFailures: boolean,
+  failureCount?: number
 ): boolean {
-  return !hasFailureCount || effectiveIntervalMs <= sweepIntervalMs || confirmFailures;
+  const needsConfirmation =
+    confirmFailures && (failureCount === undefined || failureCount < CONFIRM_PROBE_MAX_FAILURES);
+  return !hasFailureCount || effectiveIntervalMs <= sweepIntervalMs || needsConfirmation;
 }
 
 function getMaxFailuresAcrossConnections(): number {
@@ -302,7 +314,8 @@ export async function sweep(): Promise<void> {
         state_.failureCounts.has(conn.id),
         effectiveInterval,
         interval,
-        gateFlags.confirmFailures
+        gateFlags.confirmFailures,
+        state_.failureCounts.get(conn.id)
       );
     });
 
@@ -338,11 +351,11 @@ export async function sweep(): Promise<void> {
  * stays at 1 for a failed connection because it is never probed again, so one dead key means 10
  * minutes.
  *
- * ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES on: failed connections ARE probed every sweep, so their
- * counts keep growing and the same rule would stretch the sweep to 2 hours for EVERY connection
- * (a permanently dead key reaches count 3 after about 40 minutes), leaving the 5 minute health
- * cache expired and the gate blind to newly revoked credentials. The sweep then runs at the base
- * interval and the per-connection backoff is not used for spacing.
+ * ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES on: failed connections are re-probed for confirmation, so
+ * counts can reach 2 and the same rule would stretch the sweep for EVERY connection (a dead key
+ * left to grow to count 3 means 2 hours), leaving the 5 minute health cache expired and the gate
+ * blind to newly revoked credentials. The sweep then runs at the base interval; per-connection
+ * backoff is not used for spacing.
  *
  * @internal exported for tests
  */

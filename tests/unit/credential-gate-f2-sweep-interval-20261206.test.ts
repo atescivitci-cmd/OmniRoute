@@ -13,7 +13,7 @@ process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-f2-sweep
 process.env.API_KEY_SECRET = process.env.API_KEY_SECRET || "f2-sweep-test-secret";
 
 const F2 = "ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES";
-const { nextSweepIntervalMs, scheduleSweep } =
+const { nextSweepIntervalMs, scheduleSweep, isProbeDue } =
   await import("../../src/lib/credentialHealth/scheduler.ts");
 
 const BASE = 300_000;
@@ -98,4 +98,19 @@ test("scheduleSweep does nothing before the scheduler is initialized", () => {
     globalThis.setTimeout = realSetTimeout;
     globalThis.__omnirouteCredentialHC = undefined;
   }
+});
+
+test("F2 confirmation probe is bounded: a failed connection is re-probed once, then left alone", () => {
+  // Flag off: a failed connection (600 s backoff > 300 s sweep) is never due again.
+  assert.equal(isProbeDue(true, 600_000, 300_000, false, 1), false);
+  assert.equal(isProbeDue(true, 600_000, 300_000, false, 5), false);
+  // F2 on: count 1 -> one confirmation probe; count 2 and above -> no more probes.
+  assert.equal(isProbeDue(true, 600_000, 300_000, true, 1), true);
+  assert.equal(isProbeDue(true, 1_800_000, 300_000, true, 2), false);
+  assert.equal(isProbeDue(true, 7_200_000, 300_000, true, 9), false);
+  // Never-failed connections are always due; count unknown counts as one failure.
+  assert.equal(isProbeDue(false, 300_000, 300_000, true, undefined), true);
+  assert.equal(isProbeDue(true, 600_000, 300_000, true), true);
+  // The old interval rule still wins when the backoff fits inside the sweep interval.
+  assert.equal(isProbeDue(true, 300_000, 300_000, false, 4), true);
 });
