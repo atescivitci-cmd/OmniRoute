@@ -97,13 +97,36 @@ export function clientHeadersOptIntoLowEffortNoThinking(
   return requestOptsIntoClaudeLowEffortNoThinking(value, env);
 }
 
+/**
+ * Per-request state object carried in the Codex credentials marker. `applied` is set by
+ * transformRequest only when it actually rewrote `low` to `none`, so the 400 retry in execute
+ * can tell a request it changed from one it left alone. A shallow copy of the credentials
+ * keeps the same object reference, which is how execute sees the flag.
+ */
+export type CodexLowToNoneState = { applied: boolean };
+
+export function createCodexLowToNoneState(): CodexLowToNoneState {
+  return { applied: false };
+}
+
+function codexLowToNoneState(credentials: unknown): CodexLowToNoneState | null {
+  if (!credentials || typeof credentials !== "object") return null;
+  const marker = (credentials as Record<string, unknown>)[CODEX_LOW_TO_NONE_CREDENTIALS_KEY];
+  if (!marker || typeof marker !== "object") return null;
+  return typeof (marker as Record<string, unknown>).applied === "boolean"
+    ? (marker as CodexLowToNoneState)
+    : null;
+}
+
 /** Codex-side check of the transient marker set by CodexExecutor.execute. */
 export function credentialsOptIntoCodexLowToNone(credentials: unknown): boolean {
-  return (
-    !!credentials &&
-    typeof credentials === "object" &&
-    (credentials as Record<string, unknown>)[CODEX_LOW_TO_NONE_CREDENTIALS_KEY] === true
-  );
+  return codexLowToNoneState(credentials) !== null;
+}
+
+/** Called by transformRequest only when it really sent `none` in place of `low`. */
+export function markCodexLowToNoneApplied(credentials: unknown): void {
+  const state = codexLowToNoneState(credentials);
+  if (state) state.applied = true;
 }
 
 /** Models where `none` is requested. GPT-5.6 only for now; everything else is left alone. */
