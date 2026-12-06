@@ -70,3 +70,43 @@ export function credentialsOptIntoClaudeLowEffortNoThinking(credentials: unknown
     (credentials as Record<string, unknown>)[CLAUDE_LOW_EFFORT_CREDENTIALS_KEY] === true
   );
 }
+
+/**
+ * Codex counterpart of the same request-scoped opt-in (same flag, same header). The Codex
+ * executor reads the header from its client headers AFTER the model is chosen and sets a
+ * transient credentials marker; transformRequest then sends reasoning effort `none` instead of
+ * `low` for the GPT-5.6 family on that one request. It is not an admission, selection or ranking
+ * input: it changes nothing about which model or account is used, and effort levels other than
+ * `low` are never touched.
+ */
+export const CODEX_LOW_TO_NONE_CREDENTIALS_KEY = "_codexLowToNone";
+
+/** True only when the feature flag is on AND the client headers carry the exact opt-in value. */
+export function clientHeadersOptIntoLowEffortNoThinking(
+  clientHeaders: Record<string, string> | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  if (!clientHeaders || typeof clientHeaders !== "object") return false;
+  let value: string | undefined;
+  for (const [k, v] of Object.entries(clientHeaders)) {
+    if (k.toLowerCase() === CLAUDE_LOW_EFFORT_REQUEST_HEADER && typeof v === "string") {
+      value = v;
+      break;
+    }
+  }
+  return requestOptsIntoClaudeLowEffortNoThinking(value, env);
+}
+
+/** Codex-side check of the transient marker set by CodexExecutor.execute. */
+export function credentialsOptIntoCodexLowToNone(credentials: unknown): boolean {
+  return (
+    !!credentials &&
+    typeof credentials === "object" &&
+    (credentials as Record<string, unknown>)[CODEX_LOW_TO_NONE_CREDENTIALS_KEY] === true
+  );
+}
+
+/** Models where `none` is requested. GPT-5.6 only for now; everything else is left alone. */
+export function codexModelSupportsLowToNone(cleanModel: string): boolean {
+  return typeof cleanModel === "string" && /^gpt-5\.6(-|$)/.test(cleanModel);
+}

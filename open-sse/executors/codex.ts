@@ -50,6 +50,12 @@ import { errorResponse } from "../utils/error.ts";
 import { normalizeCodexResponsesInput } from "../utils/responsesInputNormalization.ts";
 import * as prl from "../utils/providerRequestLogging.ts";
 import { hasRoutingTransportAttempt } from "../services/routingTransportContext.ts";
+import {
+  CODEX_LOW_TO_NONE_CREDENTIALS_KEY,
+  clientHeadersOptIntoLowEffortNoThinking,
+  codexModelSupportsLowToNone,
+  credentialsOptIntoCodexLowToNone,
+} from "../translator/request/openai-to-claude/manualLowEffort.ts";
 import { createRequire } from "module";
 // Quota parsing/scheduling extracted to a pure leaf; re-exported for external
 // importers (handlers/chatCore/codexQuota.ts + tests).
@@ -956,10 +962,37 @@ export class CodexExecutor extends BaseExecutor {
           },
         }
       : requestInput.credentials;
-    const nextInput = { ...requestInput, credentials };
+    // Request-scoped opt-in marker (flag off or no header -> credentials stay exactly as before).
+    const lowToNone = clientHeadersOptIntoLowEffortNoThinking(requestInput.clientHeaders);
+    const nextInput = {
+      ...requestInput,
+      credentials: lowToNone
+        ? { ...credentials, [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: true }
+        : credentials,
+    };
 
     if (!isCodexResponsesWebSocketRequired(nextInput.model, nextInput.credentials)) {
-      const httpResult = await super.execute(nextInput);
+      let httpResult = await super.execute(nextInput);
+      // Opt-in safety net: if the backend rejects the `none` effort this request asked for, run the
+      // same request once more with the unmodified effort (a second dispatch, only on this path).
+      if (lowToNone) {
+        const first = (httpResult as { response?: Response }).response;
+        if (first && first.status === 400) {
+          let rejectedEffort = false;
+          try {
+            rejectedEffort = /reasoning|effort/i.test(await first.clone().text());
+          } catch {
+            rejectedEffort = false;
+          }
+          if (rejectedEffort) {
+            input.log?.warn?.(
+              "RETRY",
+              "CODEX | low-to-none opt-in rejected by backend (400), retrying with original effort"
+            );
+            httpResult = await super.execute({ ...nextInput, credentials });
+          }
+        }
+      }
       if (codexDropNonstandardEvents()) {
         const resp = (httpResult as { response?: Response }).response;
         if (resp?.body) {
@@ -1551,7 +1584,18 @@ export class CodexExecutor extends BaseExecutor {
 
     if (rawEffort) {
       const clampedEffort = clampEffort(cleanModel, rawEffort);
-      const wireEffort = clampedEffort === "ultra" ? "max" : clampedEffort;
+      let wireEffort = clampedEffort === "ultra" ? "max" : clampedEffort;
+      // Request-scoped opt-in (ROUTING_CLAUDE_MANUAL_LOW_EFFORT_REQUEST_OPTIN + header): applied
+      // strictly after the effort is resolved, so selection and the routed-suffix cap are unchanged.
+      // Only an effective `low` becomes `none`, and only for GPT-5.6. No marker -> no change.
+      if (
+        wireEffort === "low" &&
+        credentialsOptIntoCodexLowToNone(credentials) &&
+        codexModelSupportsLowToNone(cleanModel)
+      ) {
+        wireEffort = "none";
+        console.info(`[Codex] low-to-none opt-in model=${cleanModel} sent=none`);
+      }
       body.reasoning = {
         ...(reasoningRecord || {}),
         // Ultra coordinates delegation in Codex clients; the upstream wire effort is Max.
