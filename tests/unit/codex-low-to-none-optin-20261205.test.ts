@@ -17,13 +17,16 @@ import { join } from "node:path";
 import { CodexExecutor } from "../../open-sse/executors/codex.ts";
 import { BaseExecutor } from "../../open-sse/executors/base.ts";
 import {
+  assertRoutingTransportDispatch,
   createRoutingTransportAttempt,
+  getRoutingTransportOutcome,
   runWithRoutingTransportAttempt,
 } from "../../open-sse/services/routingTransportContext.ts";
 import { sanitizeReasoningEffortForProvider } from "../../open-sse/executors/base/reasoningEffort.ts";
 import {
   CLAUDE_LOW_EFFORT_REQUEST_HEADER,
   CODEX_LOW_TO_NONE_CREDENTIALS_KEY,
+  createCodexLowToNoneState,
   clientHeadersOptIntoLowEffortNoThinking,
   codexModelSupportsLowToNone,
 } from "../../open-sse/translator/request/openai-to-claude/manualLowEffort.ts";
@@ -97,7 +100,7 @@ test("marker present: only effective low on GPT-5.6 becomes none; nothing else d
       for (const e of EFFORTS) {
         const off = (await transform(m, e, routed)) as Record<string, any>;
         const on = (await transform(m, e, routed, {
-          [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: true,
+          [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: createCodexLowToNoneState(),
         })) as Record<string, any>;
         if (off.reasoning?.effort === "low" && codexModelSupportsLowToNone(m)) {
           changed++;
@@ -115,7 +118,7 @@ test("marker present: only effective low on GPT-5.6 becomes none; nothing else d
 });
 
 test("marker present: gpt-5.5 low stays low; sol low becomes none with no reasoning summary", async () => {
-  const marker = { [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: true };
+  const marker = { [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: createCodexLowToNoneState() };
   const g55 = (await transform("gpt-5.5", "low", false, marker)) as Record<string, any>;
   assert.equal(g55.reasoning.effort, "low");
   const sol = (await transform("gpt-5.6-sol", "low", false, marker)) as Record<string, any>;
@@ -125,7 +128,7 @@ test("marker present: gpt-5.5 low stays low; sol low becomes none with no reason
 });
 
 test("router-picked suffix under client low: lowered to low first, then none (cap logic unchanged)", async () => {
-  const marker = { [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: true };
+  const marker = { [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: createCodexLowToNoneState() };
   const out = (await transform("gpt-5.6-terra-max", "low", true, marker)) as Record<string, any>;
   assert.equal(out.reasoning.effort, "none");
   // Without a client effort the router-picked suffix still wins (nothing to convert).
@@ -134,7 +137,7 @@ test("router-picked suffix under client low: lowered to low first, then none (ca
 });
 
 test("the final dispatch sanitizer accepts the none body for gpt-5.6 (no throw, effort kept)", async () => {
-  const marker = { [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: true };
+  const marker = { [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: createCodexLowToNoneState() };
   for (const m of ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]) {
     const t = (await transform(m, "low", false, marker)) as Record<string, any>;
     const s = sanitizeReasoningEffortForProvider(t, "codex", m, null, {
@@ -169,27 +172,40 @@ test("helper: flag off ignores the header; flag on needs the exact value", () =>
   assert.equal(clientHeadersOptIntoLowEffortNoThinking({}, { [OPTIN]: "1" }), false);
 });
 
-type Seen = { credentials: Record<string, unknown> | null };
+type Seen = { credentials: Record<string, unknown> | null; wireEffort: unknown };
 
 async function runExecute(opts: {
   flag: string | undefined;
   headers: Record<string, string> | null;
   responses: Response[];
+  model?: string;
+  body?: Record<string, unknown>;
 }) {
   const proto = BaseExecutor.prototype as unknown as { execute: (i: unknown) => Promise<unknown> };
   const original = proto.execute;
   const seen: Seen[] = [];
   const queue = [...opts.responses];
   proto.execute = async function (input: any) {
-    seen.push({ credentials: input.credentials ?? null });
+    // Like the real BaseExecutor.execute: one model dispatch per routing transport attempt. A
+    // second call inside the same attempt throws RoutingTransportSafetyError (sticky 503).
+    assertRoutingTransportDispatch("model");
+    // ...and run the executor's own transformRequest with the
+    // request credentials, so the marker state is updated exactly as in production.
+    const wire: any = await (this as any).transformRequest(
+      input.model,
+      input.body,
+      true,
+      input.credentials
+    );
+    seen.push({ credentials: input.credentials ?? null, wireEffort: wire?.reasoning?.effort });
     const response = queue.shift() ?? new Response("{}", { status: 200 });
     return { response, url: "u", headers: {}, transformedBody: "{}" };
   };
   try {
     const result: any = await withEnv(opts.flag, () =>
       new CodexExecutor().execute({
-        model: "gpt-5.6-sol",
-        body: { input: [], reasoning_effort: "low" },
+        model: opts.model ?? "gpt-5.6-sol",
+        body: opts.body ?? { input: [], reasoning_effort: "low" },
         stream: true,
         credentials: { accessToken: "x" },
         clientHeaders: opts.headers,
@@ -208,7 +224,8 @@ const ok = () =>
 test("execute: flag on + header sets the marker; flag off, no header, or wrong value do not", async () => {
   const on = await runExecute({ flag: "1", headers: HEADER, responses: [ok()] });
   assert.equal(on.seen.length, 1);
-  assert.equal(on.seen[0].credentials?.[CODEX_LOW_TO_NONE_CREDENTIALS_KEY], true);
+  assert.deepEqual(on.seen[0].credentials?.[CODEX_LOW_TO_NONE_CREDENTIALS_KEY], { applied: true });
+  assert.equal(on.seen[0].wireEffort, "none");
 
   for (const c of [
     { flag: undefined, headers: HEADER },
@@ -233,9 +250,66 @@ test("execute: backend 400 about reasoning effort retries ONCE without the marke
   );
   const r = await runExecute({ flag: "1", headers: HEADER, responses: [bad, ok()] });
   assert.equal(r.seen.length, 2);
-  assert.equal(r.seen[0].credentials?.[CODEX_LOW_TO_NONE_CREDENTIALS_KEY], true);
+  assert.equal(r.seen[0].wireEffort, "none");
   assert.equal(CODEX_LOW_TO_NONE_CREDENTIALS_KEY in (r.seen[1].credentials ?? {}), false);
+  assert.equal(r.seen[1].wireEffort, "low"); // the retry sends the original effort
   assert.equal(r.result.response.status, 200);
+});
+
+test("execute: opted-in requests where none was NOT applied never retry on a 400 about effort", async () => {
+  const bad = () =>
+    new Response(JSON.stringify({ error: { message: "invalid reasoning effort" } }), {
+      status: 400,
+    });
+  const cases: Array<[string, string, Record<string, unknown>, string]> = [
+    ["non-5.6 model, low", "gpt-5.5", { input: [], reasoning_effort: "low" }, "low"],
+    ["5.6, medium", "gpt-5.6-sol", { input: [], reasoning_effort: "medium" }, "medium"],
+    ["5.6, high", "gpt-5.6-terra", { input: [], reasoning_effort: "high" }, "high"],
+    ["5.6, client already none", "gpt-5.6-sol", { input: [], reasoning_effort: "none" }, "none"],
+  ];
+  for (const [label, model, body, wire] of cases) {
+    const r = await runExecute({
+      flag: "1",
+      headers: HEADER,
+      responses: [bad(), ok()],
+      model,
+      body,
+    });
+    assert.equal(r.seen.length, 1, label);
+    assert.equal(r.seen[0].wireEffort, wire, label);
+    assert.deepEqual(
+      r.seen[0].credentials?.[CODEX_LOW_TO_NONE_CREDENTIALS_KEY],
+      { applied: false },
+      label
+    );
+    assert.equal(r.result.response.status, 400, label);
+  }
+});
+
+test("execute: inside one routing transport attempt (combo) a none 400 is returned with no nested second dispatch", async () => {
+  const bad = new Response(
+    JSON.stringify({ error: { message: "Unsupported value: 'none' for reasoning.effort" } }),
+    { status: 400 }
+  );
+  const token = createRoutingTransportAttempt();
+  const r = await runWithRoutingTransportAttempt(token, () =>
+    runExecute({ flag: "1", headers: HEADER, responses: [bad, ok()] })
+  );
+  assert.equal(r.seen.length, 1, "exactly one model dispatch inside the attempt");
+  assert.equal(r.seen[0].wireEffort, "none");
+  assert.equal(r.result.response.status, 400, "the 400 is returned so the combo can fall back");
+  assert.equal(getRoutingTransportOutcome(token).blocked, false, "attempt not replay-blocked");
+});
+
+test("execute: the guard really blocks a second dispatch in one attempt (control for the test above)", async () => {
+  const token = createRoutingTransportAttempt();
+  await assert.rejects(
+    runWithRoutingTransportAttempt(token, async () => {
+      assertRoutingTransportDispatch("model");
+      assertRoutingTransportDispatch("model");
+    })
+  );
+  assert.equal(getRoutingTransportOutcome(token).blocked, true);
 });
 
 test("execute: an unrelated 400 or a non-400 is not retried", async () => {

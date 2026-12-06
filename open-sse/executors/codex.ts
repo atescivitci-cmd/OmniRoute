@@ -54,7 +54,9 @@ import {
   CODEX_LOW_TO_NONE_CREDENTIALS_KEY,
   clientHeadersOptIntoLowEffortNoThinking,
   codexModelSupportsLowToNone,
+  createCodexLowToNoneState,
   credentialsOptIntoCodexLowToNone,
+  markCodexLowToNoneApplied,
 } from "../translator/request/openai-to-claude/manualLowEffort.ts";
 import { createRequire } from "module";
 // Quota parsing/scheduling extracted to a pure leaf; re-exported for external
@@ -963,19 +965,26 @@ export class CodexExecutor extends BaseExecutor {
         }
       : requestInput.credentials;
     // Request-scoped opt-in marker (flag off or no header -> credentials stay exactly as before).
-    const lowToNone = clientHeadersOptIntoLowEffortNoThinking(requestInput.clientHeaders);
+    const lowToNoneState = clientHeadersOptIntoLowEffortNoThinking(requestInput.clientHeaders)
+      ? createCodexLowToNoneState()
+      : null;
     const nextInput = {
       ...requestInput,
-      credentials: lowToNone
-        ? { ...credentials, [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: true }
+      credentials: lowToNoneState
+        ? { ...credentials, [CODEX_LOW_TO_NONE_CREDENTIALS_KEY]: lowToNoneState }
         : credentials,
     };
 
     if (!isCodexResponsesWebSocketRequired(nextInput.model, nextInput.credentials)) {
       let httpResult = await super.execute(nextInput);
-      // Opt-in safety net: if the backend rejects the `none` effort this request asked for, run the
-      // same request once more with the unmodified effort (a second dispatch, only on this path).
-      if (lowToNone) {
+      // Opt-in safety net: only when transformRequest really replaced `low` with `none` on this
+      // request (state.applied) and the backend rejects it, run the same request once more with
+      // the unmodified effort (a second dispatch, only on this path). Any other opted-in request,
+      // such as another model or effort, is never retried here.
+      // Not inside a routing transport attempt: the router allows one model dispatch per attempt
+      // and turns a second one into a sticky replay-blocked 503, so combo traffic returns the 400
+      // to the combo (which can fall back) instead of retrying here.
+      if (lowToNoneState?.applied === true && !hasRoutingTransportAttempt()) {
         const first = (httpResult as { response?: Response }).response;
         if (first && first.status === 400) {
           let rejectedEffort = false;
@@ -989,6 +998,8 @@ export class CodexExecutor extends BaseExecutor {
               "RETRY",
               "CODEX | low-to-none opt-in rejected by backend (400), retrying with original effort"
             );
+            // Release the rejected response's connection before the second dispatch.
+            void first.body?.cancel().catch(() => {});
             httpResult = await super.execute({ ...nextInput, credentials });
           }
         }
@@ -1594,6 +1605,7 @@ export class CodexExecutor extends BaseExecutor {
         codexModelSupportsLowToNone(cleanModel)
       ) {
         wireEffort = "none";
+        markCodexLowToNoneApplied(credentials);
         console.info(`[Codex] low-to-none opt-in model=${cleanModel} sent=none`);
       }
       body.reasoning = {
