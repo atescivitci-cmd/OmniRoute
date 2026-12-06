@@ -8,6 +8,7 @@ import {
 import { normalizeOpenAICompatibleFinishReasonString } from "../utils/finishReason.ts";
 import { containsTextualToolCallMarker } from "../utils/textualToolCall.ts";
 import { getAnyReasoningValue } from "../utils/reasoningFields.ts";
+import { resolveDeclaredToolName } from "../translator/helpers/declaredToolName.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -572,7 +573,7 @@ export function translateNonStreamingResponse(
 
   // Phase 3: Translate from OpenAI back to Client Source format
   if (sourceFormat === FORMATS.CLAUDE && sourceFormat !== targetFormat) {
-    return convertOpenAINonStreamingToClaude(toRecord(intermediateOpenAI));
+    return convertOpenAINonStreamingToClaude(toRecord(intermediateOpenAI), sourceToolSchemas);
   }
 
   // Gemini-family clients (Gemini, Antigravity): the streaming SSE path already
@@ -609,7 +610,10 @@ function resolveReasoningText(messageObj: JsonRecord): string {
 /**
  * Helper to convert an OpenAI chat.completion JSON object to Claude format for non-streaming.
  */
-function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonRecord {
+function convertOpenAINonStreamingToClaude(
+  openaiResponse: JsonRecord,
+  sourceToolSchemas?: Map<string, JsonRecord> | null
+): JsonRecord {
   const choices = openaiResponse.choices as unknown[] | undefined;
   const isChoicesArray = Array.isArray(choices);
   if (!isChoicesArray && openaiResponse.object !== "chat.completion") {
@@ -657,7 +661,7 @@ function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonReco
       content.push({
         type: "tool_use",
         id: toString(toolObj.id, `call_${Date.now()}`),
-        name: toString(fn.name),
+        name: resolveDeclaredToolName(toString(fn.name), sourceToolSchemas) ?? toString(fn.name),
         input:
           typeof fn.arguments === "string"
             ? parseToolArgumentsLosslessly(fn.arguments || "{}")
