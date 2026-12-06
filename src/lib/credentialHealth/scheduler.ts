@@ -330,15 +330,43 @@ export async function sweep(): Promise<void> {
   }
 }
 
-function scheduleSweep(): void {
+/**
+ * Delay until the next sweep. The sweep timer is FLEET-WIDE, so it must not follow one
+ * connection's failure backoff when failed connections are re-probed every sweep.
+ *
+ * Flags off: unchanged. The largest failure count in the fleet sets the interval, and that count
+ * stays at 1 for a failed connection because it is never probed again, so one dead key means 10
+ * minutes.
+ *
+ * ROUTING_CREDENTIAL_GATE_CONFIRM_FAILURES on: failed connections ARE probed every sweep, so their
+ * counts keep growing and the same rule would stretch the sweep to 2 hours for EVERY connection
+ * (a permanently dead key reaches count 3 after about 40 minutes), leaving the 5 minute health
+ * cache expired and the gate blind to newly revoked credentials. The sweep then runs at the base
+ * interval and the per-connection backoff is not used for spacing.
+ *
+ * @internal exported for tests
+ */
+export function nextSweepIntervalMs(
+  baseIntervalMs: number,
+  maxFailures: number,
+  confirmFailures: boolean
+): number {
+  if (confirmFailures) return baseIntervalMs;
+  const backoffInterval = BACKOFF_SCHEDULE[Math.min(maxFailures, BACKOFF_SCHEDULE.length - 1)];
+  return Math.max(baseIntervalMs, backoffInterval);
+}
+
+/** @internal exported for tests */
+export function scheduleSweep(): void {
   const state = getSchedulerState();
   if (!state.initialized) return;
   if (state.sweepTimer) clearTimeout(state.sweepTimer);
 
-  const maxFailures = getMaxFailuresAcrossConnections();
-  const baseInterval = getSweepInterval();
-  const backoffInterval = BACKOFF_SCHEDULE[Math.min(maxFailures, BACKOFF_SCHEDULE.length - 1)];
-  const interval = Math.max(baseInterval, backoffInterval);
+  const interval = nextSweepIntervalMs(
+    getSweepInterval(),
+    getMaxFailuresAcrossConnections(),
+    readGateFlags().confirmFailures
+  );
 
   state.sweepTimer = setTimeout(sweep, interval);
 }
