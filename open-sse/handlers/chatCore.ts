@@ -164,6 +164,10 @@ import { defaultClaudeToolType } from "./chatCore/claudeToolDefaults.ts";
 import { injectSystemPrompt, injectCustomSystemPrompt } from "../services/systemPrompt.ts";
 import { translateRequest, needsTranslation } from "../translator/index.ts";
 import {
+  CLAUDE_LOW_EFFORT_REQUEST_HEADER,
+  requestOptsIntoClaudeLowEffortNoThinking,
+} from "../translator/request/openai-to-claude/manualLowEffort.ts";
+import {
   nvidiaFunctionRejectionResult,
   nvidiaStarCoderRouteMiss,
   isNativeNvidiaEntitlementRejection,
@@ -2512,6 +2516,18 @@ async function handleChatCoreRequest({
           signatureNamespace: connectionId,
           copilotClient: copilotCompatibleReasoning,
           ...(preCompressionBody ? { preCompressionBody } : {}),
+          // ROUTING_CLAUDE_MANUAL_LOW_EFFORT_REQUEST_OPTIN: read at translate time only, after
+          // the model is chosen. Flag off -> always false. Not a routing/selection input.
+          ...(requestOptsIntoClaudeLowEffortNoThinking(
+            clientRawRequest?.headers && typeof clientRawRequest.headers.get === "function"
+              ? clientRawRequest.headers.get(CLAUDE_LOW_EFFORT_REQUEST_HEADER)
+              : getHeaderValueCaseInsensitive(
+                  clientRawRequest?.headers ?? null,
+                  CLAUDE_LOW_EFFORT_REQUEST_HEADER
+                )
+          )
+            ? { claudeLowEffortNoThinking: true }
+            : {}),
         }
       );
     }

@@ -40,6 +40,7 @@ import {
   requiresReasoningReplay,
 } from "../services/reasoningCache.ts";
 import { normalizeResponsesReasoningEffort } from "./request/openai-responses/helpers.ts";
+import { CLAUDE_LOW_EFFORT_CREDENTIALS_KEY } from "./request/openai-to-claude/manualLowEffort.ts";
 
 bootstrapTranslatorRegistry();
 export { register } from "./registry.ts";
@@ -206,6 +207,10 @@ export function translateRequest(
     /** UA-detected GitHub Copilot client. Forwarded to translators via the
      *  transient `_copilotClient` credential flag (see openai-responses → openai). */
     copilotClient?: boolean;
+    /** Request-scoped opt-in (ROUTING_CLAUDE_MANUAL_LOW_EFFORT_REQUEST_OPTIN, resolved in
+     *  chatCore from the X-OmniRoute-Claude-Low-Effort header). Forwarded to the openai->claude
+     *  translator as the transient `_claudeLowEffortNoThinking` credentials flag. */
+    claudeLowEffortNoThinking?: boolean;
   }
 ) {
   let result = body;
@@ -332,8 +337,9 @@ export function translateRequest(
           const hasPreCompression = options?.preCompressionBody != null;
           const hasCopilot = options?.copilotClient === true;
           const hasProvider = provider != null;
+          const hasLowEffortOptIn = options?.claudeLowEffortNoThinking === true;
           const translationCredentials =
-            hasNs || hasPreCompression || hasCopilot || hasProvider
+            hasNs || hasPreCompression || hasCopilot || hasProvider || hasLowEffortOptIn
               ? {
                   ...(credentials && typeof credentials === "object" ? credentials : {}),
                   ...(hasNs ? { _signatureNamespace: options.signatureNamespace } : {}),
@@ -342,6 +348,7 @@ export function translateRequest(
                   // Routed provider id so target translators can apply provider-specific
                   // quirks (e.g. Vertex rejects function_call.id — #3440).
                   ...(hasProvider ? { _provider: provider } : {}),
+                  ...(hasLowEffortOptIn ? { [CLAUDE_LOW_EFFORT_CREDENTIALS_KEY]: true } : {}),
                 }
               : credentials;
           result = fromOpenAI(model, result, stream, translationCredentials);
