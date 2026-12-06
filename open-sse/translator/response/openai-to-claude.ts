@@ -11,6 +11,7 @@ import {
   flushStreamingReasoningPlaceholder,
 } from "../../utils/reasoningPlaceholder.ts";
 import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
+import { resolveDeclaredToolName } from "../helpers/declaredToolName.ts";
 
 function normalizeToolName(name: string): string {
   return REVERSE_MAP[name] ?? name;
@@ -293,7 +294,9 @@ export function openaiToClaudeResponse(chunk, state) {
       const incomingName = (() => {
         let n = tc.function?.name || "";
         if (n.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)) n = n.slice(CLAUDE_OAUTH_TOOL_PREFIX.length);
-        return n;
+        // Match the client's declared tool name (non-Claude models often emit `bash`
+        // for Claude Code's `Bash`); unresolved names pass through unchanged.
+        return resolveDeclaredToolName(n, state.toolSchemas) ?? n;
       })();
 
       // A tool call is identified by its id. Some OpenAI-compatible upstreams
@@ -438,7 +441,7 @@ export function openaiToClaudeResponse(chunk, state) {
         content_block: {
           type: "tool_use",
           id: tc.id,
-          name: normalizeToolName(tc.name),
+          name: resolveDeclaredToolName(tc.name, state.toolSchemas) ?? normalizeToolName(tc.name),
           input: tc.args,
         },
       });

@@ -2,6 +2,7 @@ import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { isAbortFinishReason } from "../../utils/finishReason.ts";
 import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
+import { resolveDeclaredToolName } from "../helpers/declaredToolName.ts";
 import {
   buildGeminiThoughtSignatureKey,
   storeGeminiThoughtSignature,
@@ -105,9 +106,10 @@ export function geminiToClaudeResponse(chunk, state) {
         }
         const fc = part.functionCall;
         const rawToolName = fc.name;
-        const restoredToolName = normalizeToolName(
-          state.toolNameMap?.get(rawToolName) || rawToolName
-        );
+        const unaliasedToolName = state.toolNameMap?.get(rawToolName) || rawToolName;
+        const restoredToolName =
+          resolveDeclaredToolName(unaliasedToolName, state.toolSchemas) ??
+          normalizeToolName(unaliasedToolName);
         const idx = state.contentBlockIndex++;
         const toolId = fc.id || `toolu_${Date.now()}_${idx}`;
         const toolSignature =
