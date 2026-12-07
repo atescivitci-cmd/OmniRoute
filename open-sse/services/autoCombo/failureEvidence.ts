@@ -28,6 +28,16 @@
  *      its first-attempt cut. Tier 1 (soft), rolls off by itself as stalls leave the window. Reads
  *      measured rows only: no per-key, per-model or per-route variant.
  *
+ *   4. Class slow-text rate (ROUTING_CLASS_SLOW_TEXT_DEMOTION, default OFF, 2026-12-07): a stream
+ *      that is written as a success can still stall before its first text. Live 2026-12-05 the
+ *      claude-opus-4-6 foreground rows showed first content at 1.1 s and first text at 10.2 s, a
+ *      gap that is not a failure code and not a slow total, so signals 1 to 3 never saw it. At
+ *      least CLASS_SLOW_TEXT_MIN_SAMPLES successful rows of this class with a measured
+ *      first-text time in the evidence window and a share of them at or above CLASS_SLOW_TEXT_MS
+ *      of at least CLASS_SLOW_TEXT_MAX_RATE demotes the model to tier 1 for that class. The
+ *      timing is written by only some stream paths, so a row without it is UNKNOWN: it is never
+ *      counted as fast or as slow and does not count toward the floor. One bar for every model.
+ *
  * A demoted model is NEVER excluded: it is ordered after every candidate that is not demoted (in
  * the same local-fallback tier), so it still serves when nothing else is eligible.
  */
@@ -52,6 +62,13 @@ export const CLASS_EVIDENCE_WINDOW_MS = 24 * 3_600_000;
 export const CLASS_STALLER_MIN_SAMPLES = 8;
 /** (stalls + empty answers) / outcomes at or above which the class stall rate demotes (5 %). */
 export const CLASS_STALLER_MAX_RATE = 0.05;
+
+/** Successful rows of the request's class with a measured first-text time needed to demote. */
+export const CLASS_SLOW_TEXT_MIN_SAMPLES = 8;
+/** First text later than this (ms) after the request started counts as slow text. */
+export const CLASS_SLOW_TEXT_MS = 8_000;
+/** Share of timed rows at or above CLASS_SLOW_TEXT_MS at which the class slow-text rule demotes. */
+export const CLASS_SLOW_TEXT_MAX_RATE = 0.2;
 
 /**
  * Error codes meaning the GATEWAY's own deadline ended the attempt before the model produced any
@@ -84,13 +101,18 @@ export interface FailureEvidenceRow {
   errorCode: string | null;
   status?: string | number | null;
   latencyMs?: number | null;
+  /**
+   * Milliseconds from the request start to the first TEXT delta (usage_history.first_text_delta_ms).
+   * null / undefined: not measured for this row (unknown, never zero).
+   */
+  firstTextDeltaMs?: number | null;
   source?: string | null;
   requestClass?: string | null;
   timestamp: string;
 }
 
 export type FailureAvoidanceReason =
-  "recent_stall" | "recent_empty_answer" | "class_unreliable" | "class_staller";
+  "recent_stall" | "recent_empty_answer" | "class_unreliable" | "class_staller" | "class_slow_text";
 
 export interface FailureAvoidance {
   /**
@@ -112,6 +134,11 @@ export interface FailureAvoidance {
   /** class_staller: stalls plus empty answers among `samples`, and their share of them. */
   stalls?: number;
   stallRate?: number;
+  /** class_slow_text: timed successful rows, how many had first text at or after the bar, share. */
+  timedSamples?: number;
+  slowText?: number;
+  slowTextRate?: number;
+  slowTextMs?: number;
 }
 
 const keyOf = (provider: string, model: string) => `${provider}/${model}`;
@@ -166,6 +193,11 @@ export function computeFailureAvoidance(
      * result is identical to a build without the rule.
      */
     classStallerDemotion?: boolean;
+    /**
+     * ROUTING_CLASS_SLOW_TEXT_DEMOTION. Default false: first-text timing is not read and the
+     * result is identical to a build without the rule.
+     */
+    classSlowTextDemotion?: boolean;
   } = {}
 ): Map<string, FailureAvoidance> {
   const now = options.now ?? Date.now();
@@ -173,9 +205,13 @@ export function computeFailureAvoidance(
   const recentWindowMs = options.recentWindowMs ?? RECENT_FAILURE_AVOID_WINDOW_MS;
   const classWindowMs = options.classWindowMs ?? CLASS_EVIDENCE_WINDOW_MS;
   const classStaller = options.classStallerDemotion === true;
+  const classSlowText = options.classSlowTextDemotion === true;
   const scope = failureScopeSettings();
   const recent = new Map<string, { kind: FailureAvoidanceReason; code: string; at: number }>();
-  const counts = new Map<string, { n: number; ok: number; stalls: number }>();
+  const counts = new Map<
+    string,
+    { n: number; ok: number; stalls: number; timed: number; slow: number }
+  >();
   for (const row of rows) {
     if (!row.provider || !row.model) continue;
     if (options.excludeRoutingCanary && row.source === USAGE_SOURCE_ROUTING_CANARY) continue;
@@ -192,9 +228,22 @@ export function computeFailureAvoidance(
     if (!requestClass || now - at > classWindowMs) continue;
     const outcome = modelOutcome(row, scope);
     if (outcome === null) continue;
-    const cell = counts.get(key) ?? { n: 0, ok: 0, stalls: 0 };
+    const cell = counts.get(key) ?? { n: 0, ok: 0, stalls: 0, timed: 0, slow: 0 };
     cell.n += 1;
-    if (outcome) cell.ok += 1;
+    if (outcome) {
+      cell.ok += 1;
+      // Only a successful row with a measured, finite, non-negative first-text time is evidence.
+      const firstText = row.firstTextDeltaMs;
+      if (
+        classSlowText &&
+        typeof firstText === "number" &&
+        Number.isFinite(firstText) &&
+        firstText >= 0
+      ) {
+        cell.timed += 1;
+        if (firstText >= CLASS_SLOW_TEXT_MS) cell.slow += 1;
+      }
+    }
     // A stall or an empty answer is a real, non-abandoned failure (outcome === false here), so a
     // client that left, or a gateway-side failure, never counts toward the stall rate.
     else if (classStaller && recentKind(row) !== null) cell.stalls += 1;
@@ -226,6 +275,22 @@ export function computeFailureAvoidance(
         samples: cell.n,
         stalls: cell.stalls,
         stallRate: Math.round((cell.stalls / cell.n) * 1000) / 1000,
+        windowMinutes: classWindowMs / 60_000,
+      });
+    } else if (
+      classSlowText &&
+      cell.timed >= CLASS_SLOW_TEXT_MIN_SAMPLES &&
+      cell.slow / cell.timed >= CLASS_SLOW_TEXT_MAX_RATE
+    ) {
+      // class_unreliable and class_staller above win when they hold: same tier, older reasons.
+      result.set(key, {
+        tier: 1,
+        reason: "class_slow_text",
+        requestClass,
+        timedSamples: cell.timed,
+        slowText: cell.slow,
+        slowTextRate: Math.round((cell.slow / cell.timed) * 1000) / 1000,
+        slowTextMs: CLASS_SLOW_TEXT_MS,
         windowMinutes: classWindowMs / 60_000,
       });
     }

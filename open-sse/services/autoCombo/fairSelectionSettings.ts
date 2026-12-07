@@ -52,6 +52,11 @@
  *                                     them is demoted to tier 1 (after healthy candidates, before
  *                                     a recent stall) for that class (autoCombo/failureEvidence.ts,
  *                                     reason class_staller). Never excludes. Default off.
+ *  ROUTING_CLASS_SLOW_TEXT_DEMOTION 1|0 a model with >= 8 successful rows of the request's class in
+ *                                     24 h that carry a measured first-text time, of which >= 20 %
+ *                                     are at or after 8 s, is demoted to tier 1 for that class
+ *                                     (reason class_slow_text). Rows without the timing are unknown
+ *                                     and not counted. Never excludes. Default off.
  */
 
 export const FLAG_CLIENT_ABANDON_NEUTRAL = "ROUTING_CLIENT_ABANDON_NEUTRAL";
@@ -68,6 +73,7 @@ export const FLAG_CANARY_NOT_EVIDENCE = "ROUTING_CANARY_NOT_EVIDENCE";
 export const FLAG_QUALITY_BAND = "ROUTING_QUALITY_BAND";
 export const FLAG_TOOLS_FROM_CATALOG = "ROUTING_TOOLS_FROM_CATALOG";
 export const FLAG_CLASS_STALLER_DEMOTION = "ROUTING_CLASS_STALLER_DEMOTION";
+export const FLAG_CLASS_SLOW_TEXT_DEMOTION = "ROUTING_CLASS_SLOW_TEXT_DEMOTION";
 /** Hard ceiling for ROUTING_QUALITY_BAND. */
 export const MAX_QUALITY_BAND = 0.1;
 
@@ -91,6 +97,7 @@ export interface FairSelectionSettings {
   qualityBand: number;
   toolsFromCatalog: boolean;
   classStallerDemotion: boolean;
+  classSlowTextDemotion: boolean;
 }
 
 function flag(env: NodeJS.ProcessEnv, name: string): boolean {
@@ -128,5 +135,6 @@ export function fairSelectionSettings(env: NodeJS.ProcessEnv = process.env): Fai
     qualityBand: bounded(env, FLAG_QUALITY_BAND, MAX_QUALITY_BAND),
     toolsFromCatalog: flag(env, FLAG_TOOLS_FROM_CATALOG),
     classStallerDemotion: flag(env, FLAG_CLASS_STALLER_DEMOTION),
+    classSlowTextDemotion: flag(env, FLAG_CLASS_SLOW_TEXT_DEMOTION),
   };
 }
