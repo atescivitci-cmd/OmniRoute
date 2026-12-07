@@ -1180,6 +1180,8 @@ export async function getModelEvidenceRows(
     maxRows?: number;
     /** Return a 200 row that delivered no answer as a failure with code `empty_answer`. */
     emptyAnswerAsFailure?: boolean;
+    /** Also return first_text_delta_ms per row (ROUTING_CLASS_SLOW_TEXT_DEMOTION). Default off. */
+    withFirstTextTiming?: boolean;
   } = {}
 ): Promise<
   Array<{
@@ -1188,6 +1190,8 @@ export async function getModelEvidenceRows(
     success: boolean;
     latencyMs: number | null;
     ttftMs: number | null;
+    /** Only present when `withFirstTextTiming`; null: not measured for the row. */
+    firstTextDeltaMs?: number | null;
     tokensOutput: number | null;
     errorCode: string | null;
     source: string | null;
@@ -1201,10 +1205,15 @@ export async function getModelEvidenceRows(
   const sinceIso = new Date(Date.now() - windowHours * 60 * 60 * 1000).toISOString();
   const db = getDbInstance();
   const classColumn = hasRequestClassColumn(db) ? "request_class" : "NULL AS request_class";
+  const withFirstText = options.withFirstTextTiming === true;
+  const firstTextColumn =
+    withFirstText && hasUsageColumn(db, "first_text_delta_ms")
+      ? "first_text_delta_ms"
+      : "NULL AS first_text_delta_ms";
   const rows = db
     .prepare(
       `SELECT provider, model, success, status, latency_ms, ttft_ms, tokens_output, tokens_input,
-              tokens_reasoning, error_code, source, ${classColumn}, timestamp
+              tokens_reasoning, error_code, source, ${classColumn}, ${firstTextColumn}, timestamp
        FROM usage_history
        WHERE timestamp >= @sinceIso AND provider IS NOT NULL AND model IS NOT NULL
        ORDER BY timestamp DESC
@@ -1222,6 +1231,12 @@ export async function getModelEvidenceRows(
       success: Number(row.success) !== 0 && !empty && !cut,
       latencyMs: row.latency_ms == null || cut ? null : Number(row.latency_ms),
       ttftMs: row.ttft_ms == null || cut ? null : Number(row.ttft_ms),
+      ...(withFirstText
+        ? {
+            firstTextDeltaMs:
+              row.first_text_delta_ms == null || cut ? null : Number(row.first_text_delta_ms),
+          }
+        : {}),
       tokensOutput: row.tokens_output == null ? null : Number(row.tokens_output),
       errorCode: empty ? EMPTY_ANSWER_CODE : toStringOrNull(row.error_code),
       source: toStringOrNull(row.source),

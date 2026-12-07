@@ -549,11 +549,13 @@ export async function buildAutoCandidates(
             windowHours: SPEED_LONG_WINDOW_MS / 3_600_000,
             maxRows: 50000,
             emptyAnswerAsFailure: true,
+            withFirstTextTiming: fairSettings.classSlowTextDemotion,
           }
         : {
             windowHours: CLASS_EVIDENCE_WINDOW_MS / 3_600_000,
             maxRows: 20000,
             emptyAnswerAsFailure: true,
+            withFirstTextTiming: fairSettings.classSlowTextDemotion,
           }
     );
     if (speedRecordsActive) {
@@ -584,6 +586,7 @@ export async function buildAutoCandidates(
       requestClass: evidenceOptions.requestClass ?? null,
       excludeRoutingCanary: canaryNotEvidence,
       classStallerDemotion: fairSettings.classStallerDemotion,
+      classSlowTextDemotion: fairSettings.classSlowTextDemotion,
     });
   } catch (err) {
     if (fairSettings.qualityFirst) recentRealFailures = new Map();
