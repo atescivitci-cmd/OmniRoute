@@ -348,7 +348,7 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-test("Codex opt-in marker/helpers are used only by the codex executor and the leaf module", () => {
+test("Request opt-in helpers are used only by post-selection executors and the leaf module", () => {
   const root = join(import.meta.dirname, "..", "..");
   const files = [...walk(join(root, "open-sse")), ...walk(join(root, "src"))];
   const users = files
@@ -360,6 +360,7 @@ test("Codex opt-in marker/helpers are used only by the codex executor and the le
     .map((f) => f.slice(root.length + 1))
     .sort();
   assert.deepEqual(users, [
+    "open-sse/executors/base/nvidiaInteractiveReasoning.ts",
     "open-sse/executors/codex.ts",
     "open-sse/translator/request/openai-to-claude/manualLowEffort.ts",
   ]);
