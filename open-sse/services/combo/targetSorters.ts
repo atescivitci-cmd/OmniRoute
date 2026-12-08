@@ -65,14 +65,15 @@ export function orderTargetsForWeightedFallback<T extends { executionKey: string
  */
 export async function sortModelsByCost(models: string[]): Promise<string[]> {
   try {
-    const { getPricingForModel } = await import("../../../src/lib/localDb");
+    const { createPricingLookup } = await import("../../../src/lib/localDb");
+    const lookupPricing = await createPricingLookup();
     const withCost = await Promise.all(
       models.map(async (modelStr) => {
         const parsed = parseModel(modelStr);
         const provider = parsed.provider || parsed.providerAlias || "unknown";
         const model = parsed.model || modelStr;
         try {
-          const pricing = await getPricingForModel(provider, model);
+          const pricing = lookupPricing(provider, model);
           const cost = Number(pricing?.input);
           return { modelStr, cost: Number.isFinite(cost) ? cost : Infinity };
         } catch {
