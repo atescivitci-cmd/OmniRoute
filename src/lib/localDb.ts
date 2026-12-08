@@ -147,6 +147,7 @@ export {
   getPricing,
   getPricingWithSources,
   getPricingForModel,
+  createPricingLookup,
   updatePricing,
   resetPricing,
   resetAllPricing,

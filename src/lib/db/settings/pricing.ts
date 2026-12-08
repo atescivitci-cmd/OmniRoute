@@ -121,8 +121,22 @@ export async function getPricingWithSources(): Promise<{
 }
 
 export async function getPricingForModel(provider: string, model: string) {
-  const pricing = await getPricing();
+  return findModelPricing(await getPricing(), provider, model);
+}
 
+/**
+ * One pricing snapshot for a caller that looks up many models at once (auto-combo candidate
+ * building, cost sorting). getPricingForModel re-reads and re-merges every pricing layer on each
+ * call; doing that once per candidate blocked the event loop for hundreds of milliseconds per
+ * selection. The snapshot lives only as long as the returned function, so nothing can go stale
+ * between requests.
+ */
+export async function createPricingLookup() {
+  const pricing = await getPricing();
+  return (provider: string, model: string) => findModelPricing(pricing, provider, model);
+}
+
+function findModelPricing(pricing: PricingByProvider, provider: string, model: string) {
   const findKeyInsensitive = <T>(
     obj: Record<string, T> | undefined | null,
     key: string

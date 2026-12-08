@@ -410,7 +410,7 @@ export async function buildAutoCandidates(
   // apply, so auto-routing behavior is unchanged.
   const quotaCutoffEnabled =
     (resilienceSettings ?? resolveResilienceSettings(null))?.quotaPreflight?.enabled === true;
-  const { getPricingForModel } = await import("../../src/lib/localDb");
+  const { createPricingLookup } = await import("../../src/lib/localDb");
   const quotaPromises = new Map<string, Promise<unknown>>();
   let historicalLatencyStats: Record<string, HistoricalLatencyStatsEntry> = {};
   // ROUTING_DURABLE_EVIDENCE (default off): 7-day decayed evidence from rows of the request's
@@ -641,6 +641,9 @@ export async function buildAutoCandidates(
     }
   );
 
+  // One pricing snapshot for the whole selection (see createPricingLookup). A failed read keeps
+  // the default cost for every candidate, as a failed per-candidate read did.
+  const lookupPricing = await createPricingLookup().catch(() => () => null);
   const candidates = await Promise.all(
     fingerprintExpandedTargets.map(async (target) => {
       const modelStr = target.modelStr;
@@ -655,7 +658,7 @@ export async function buildAutoCandidates(
 
       let costPer1MTokens = 1;
       try {
-        const pricing = await getPricingForModel(provider, model);
+        const pricing = lookupPricing(provider, model);
         const inputPrice = Number(pricing?.input);
         const outputPrice = Number(pricing?.output);
         if (Number.isFinite(inputPrice) && inputPrice >= 0) {
