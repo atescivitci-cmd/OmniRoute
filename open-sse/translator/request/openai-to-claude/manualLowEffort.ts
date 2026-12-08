@@ -133,3 +133,87 @@ export function markCodexLowToNoneApplied(credentials: unknown): void {
 export function codexModelSupportsLowToNone(cleanModel: string): boolean {
   return typeof cleanModel === "string" && /^gpt-5\.6(-|$)/.test(cleanModel);
 }
+
+/**
+ * NVIDIA counterpart of the same request-scoped opt-in, for hosted Nemotron 3 Ultra only.
+ *
+ * Needs BOTH switches: the request opt-in above (flag + header) and this one (default off), so
+ * installing the build changes nothing until it is enabled. When it applies, `reasoning_effort:
+ * "low"` is replaced by `chat_template_kwargs.enable_thinking: false` on the outgoing body of
+ * that one attempt. NVIDIA documents the switch for this model; that the hosted endpoint obeys
+ * `false` is not proven here.
+ */
+export const ROUTING_NVIDIA_ULTRA_LOW_EFFORT_NO_THINKING_ENV =
+  "ROUTING_NVIDIA_ULTRA_LOW_EFFORT_NO_THINKING";
+export const NVIDIA_ULTRA_NO_THINKING_MODEL = "nvidia/nemotron-3-ultra-550b-a55b";
+
+const NVIDIA_EXPLICIT_THINKING_KEYS = [
+  "reasoning",
+  "output_config",
+  "thinking",
+  "enable_thinking",
+  "reasoning_budget",
+  "thinking_token_budget",
+];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Tools declared or already used in the conversation: such requests are never rewritten. */
+function involvesTools(body: Record<string, unknown>): boolean {
+  const declared = (value: unknown) => value != null && (!Array.isArray(value) || value.length > 0);
+  return (
+    declared(body.tools) ||
+    declared(body.functions) ||
+    (Array.isArray(body.messages) &&
+      body.messages.some(
+        (m) => isPlainObject(m) && (m.role === "tool" || !!m.tool_calls || !!m.function_call)
+      ))
+  );
+}
+
+/** A thinking control the caller set itself always wins over this opt-in. */
+function setsThinkingControl(body: Record<string, unknown>): boolean {
+  if (NVIDIA_EXPLICIT_THINKING_KEYS.some((key) => body[key] !== undefined)) return true;
+  const kwargs = body.chat_template_kwargs;
+  if (kwargs === undefined) return false;
+  return (
+    !isPlainObject(kwargs) ||
+    ["enable_thinking", "thinking", "reasoning_budget"].some((key) => kwargs[key] !== undefined)
+  );
+}
+
+/**
+ * Returns `wireBody` itself unless every condition holds; otherwise a new object. Neither
+ * argument is mutated, so a later fallback target still receives the caller's `low`.
+ */
+export function applyNvidiaUltraLowEffortNoThinking<T>(
+  wireBody: T,
+  request: {
+    provider: string;
+    model: string;
+    requestBody: unknown;
+    clientHeaders: Record<string, string> | null | undefined;
+  },
+  env: Record<string, string | undefined> = process.env
+): T {
+  if (request.provider !== "nvidia" || request.model !== NVIDIA_ULTRA_NO_THINKING_MODEL) {
+    return wireBody;
+  }
+  const flag = (env[ROUTING_NVIDIA_ULTRA_LOW_EFFORT_NO_THINKING_ENV] ?? "").trim().toLowerCase();
+  if (!["1", "true", "on", "yes"].includes(flag)) return wireBody;
+  if (!clientHeadersOptIntoLowEffortNoThinking(request.clientHeaders, env)) return wireBody;
+  if (!isPlainObject(wireBody) || wireBody.reasoning_effort !== "low") return wireBody;
+  const bodies = [wireBody, request.requestBody].filter(isPlainObject);
+  if (bodies.some((b) => involvesTools(b) || setsThinkingControl(b))) return wireBody;
+  const next: Record<string, unknown> = {
+    ...wireBody,
+    chat_template_kwargs: {
+      ...(wireBody.chat_template_kwargs as Record<string, unknown> | undefined),
+      enable_thinking: false,
+    },
+  };
+  delete next.reasoning_effort;
+  return next as T;
+}

@@ -136,6 +136,7 @@ export {
   stripStainlessHeadersForOpenAICompat,
 } from "./base/headers.ts";
 import { sanitizeReasoningEffortForProvider } from "./base/reasoningEffort.ts";
+import { applyNvidiaUltraLowEffortNoThinking } from "../translator/request/openai-to-claude/manualLowEffort.ts";
 import {
   ClaudeSystemSchemaError,
   projectClaudeSystemTools,
@@ -942,6 +943,13 @@ export class BaseExecutor {
           throw new RequestCompatibilityError("request_required_control_unsupported", ["system"]);
         }
       }
+      // Request-scoped, default off; any other provider or model gets the same object back.
+      transformedBody = applyNvidiaUltraLowEffortNoThinking(transformedBody, {
+        provider: this.provider,
+        model,
+        requestBody: body,
+        clientHeaders,
+      });
       if (this.provider === "groq") {
         transformedBody = stripGroqUnsupportedFields(
           transformedBody as Record<string, unknown>
