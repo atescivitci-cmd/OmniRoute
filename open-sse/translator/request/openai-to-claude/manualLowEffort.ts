@@ -147,13 +147,14 @@ export const ROUTING_NVIDIA_ULTRA_LOW_EFFORT_NO_THINKING_ENV =
   "ROUTING_NVIDIA_ULTRA_LOW_EFFORT_NO_THINKING";
 export const NVIDIA_ULTRA_NO_THINKING_MODEL = "nvidia/nemotron-3-ultra-550b-a55b";
 
+// The same budget names the sanitizer in executors/base/reasoningEffort.ts treats as explicit.
+const NVIDIA_BUDGET_KEYS = ["thinking_token_budget", "reasoning_budget", "budget_tokens"];
 const NVIDIA_EXPLICIT_THINKING_KEYS = [
   "reasoning",
   "output_config",
   "thinking",
   "enable_thinking",
-  "reasoning_budget",
-  "thinking_token_budget",
+  ...NVIDIA_BUDGET_KEYS,
 ];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -180,7 +181,7 @@ function setsThinkingControl(body: Record<string, unknown>): boolean {
   if (kwargs === undefined) return false;
   return (
     !isPlainObject(kwargs) ||
-    ["enable_thinking", "thinking", "reasoning_budget"].some((key) => kwargs[key] !== undefined)
+    ["enable_thinking", "thinking", ...NVIDIA_BUDGET_KEYS].some((key) => kwargs[key] !== undefined)
   );
 }
 

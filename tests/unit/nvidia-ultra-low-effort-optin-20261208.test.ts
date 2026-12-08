@@ -143,6 +143,14 @@ const untouched = {
   },
   "explicit nested budget": { body: request({ chat_template_kwargs: { reasoning_budget: 64 } }) },
   "explicit budget": { body: request({ reasoning_budget: 64 }) },
+  "explicit top-level thinking_token_budget": { body: request({ thinking_token_budget: 256 }) },
+  "explicit nested thinking_token_budget": {
+    body: request({ chat_template_kwargs: { thinking_token_budget: 256 } }),
+  },
+  "explicit top-level budget_tokens": { body: request({ budget_tokens: 256 }) },
+  "explicit nested budget_tokens": {
+    body: request({ chat_template_kwargs: { budget_tokens: 256 } }),
+  },
   "another NVIDIA model": {
     model: "nvidia/nemotron-3-super-120b-a12b",
     body: request({ model: "nvidia/nemotron-3-super-120b-a12b" }),
