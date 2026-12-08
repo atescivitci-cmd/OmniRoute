@@ -147,8 +147,14 @@ export const ROUTING_NVIDIA_ULTRA_LOW_EFFORT_NO_THINKING_ENV =
   "ROUTING_NVIDIA_ULTRA_LOW_EFFORT_NO_THINKING";
 export const NVIDIA_ULTRA_NO_THINKING_MODEL = "nvidia/nemotron-3-ultra-550b-a55b";
 
-// The same budget names the sanitizer in executors/base/reasoningEffort.ts treats as explicit.
-const NVIDIA_BUDGET_KEYS = ["thinking_token_budget", "reasoning_budget", "budget_tokens"];
+// The budget names the sanitizer in executors/base/reasoningEffort.ts treats as explicit, plus
+// thinking_budget, which a caller may also use to set a budget.
+const NVIDIA_BUDGET_KEYS = [
+  "thinking_token_budget",
+  "thinking_budget",
+  "reasoning_budget",
+  "budget_tokens",
+];
 const NVIDIA_EXPLICIT_THINKING_KEYS = [
   "reasoning",
   "output_config",

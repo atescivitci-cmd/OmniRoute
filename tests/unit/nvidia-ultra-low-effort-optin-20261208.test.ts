@@ -151,6 +151,10 @@ const untouched = {
   "explicit nested budget_tokens": {
     body: request({ chat_template_kwargs: { budget_tokens: 256 } }),
   },
+  "explicit top-level thinking_budget": { body: request({ thinking_budget: 256 }) },
+  "explicit nested thinking_budget": {
+    body: request({ chat_template_kwargs: { thinking_budget: 256 } }),
+  },
   "another NVIDIA model": {
     model: "nvidia/nemotron-3-super-120b-a12b",
     body: request({ model: "nvidia/nemotron-3-super-120b-a12b" }),
