@@ -1014,3 +1014,26 @@ test("no quality key: ineligible with the reason under tiered, never an invented
   assert.equal(today.ranked.length, 2, "flag off: ranked last as today");
   setFlags({});
 });
+
+test("deadline-bound requests get no exploration draw; the ranking itself is unchanged", async () => {
+  clearRows();
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_TIERED_WEIGHTS: "1" });
+  speed(HAIKU, 1_000, "c0s");
+  speed(OPUS, 9_000, "c0s");
+  const pool = [HAIKU, OPUS, GROQ, GEMMA];
+  const draw = { tiered: { ...NO_EXPLORE, explorationShare: 1 }, conversationKey: "conv-a" };
+  const open = await assembleAndRank(pool, SIMPLE, draw);
+  assert.equal(order(open)[0], id(GROQ), "without a deadline the unmeasured model is drawn");
+  const bound = await assembleAndRank(pool, SIMPLE, { ...draw, deadlineBound: true });
+  assert.equal(order(bound)[0], id(HAIKU), "the ranked winner keeps first place");
+  assert.equal(
+    bound.ranked.some((e) => e.factors.tiered?.exploration),
+    false
+  );
+  const none = await assembleAndRank(pool, SIMPLE, {
+    tiered: NO_EXPLORE,
+    conversationKey: "conv-a",
+  });
+  assert.deepEqual(order(bound), order(none), "same order as an exploration-free ranking");
+  setFlags({});
+});

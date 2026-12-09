@@ -48,6 +48,33 @@ type Ranked = {
   };
   factors: { score: number; answerQualityPenalty?: number; deadlineResponsiveness?: any };
 };
+export const FLAG_NO_TRIAL_ON_DEADLINE = "ROUTING_NO_TRIAL_ON_DEADLINE";
+
+/** Off by default. When on, deadline-bound requests get no trial draws (see fitFirstPolicy). */
+export function noTrialOnDeadlineEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ["1", "true", "yes", "on"].includes(
+    String(env[FLAG_NO_TRIAL_ON_DEADLINE] ?? "")
+      .trim()
+      .toLowerCase()
+  );
+}
+
+/**
+ * The combo promises an answer inside a deadline: deadline-aware routing is on and comboTimeoutMs is
+ * a usable value. Config only: unlike resolveDeadlineRoutingPolicy it does not need the request to
+ * have a classifiable shape (a request with a client function tool has none, yet the combo's
+ * deadline still binds it).
+ */
+export function hasComboDeadline(config: unknown): boolean {
+  return (
+    record(config) &&
+    config.deadlineAwareRouting === true &&
+    Number.isSafeInteger(config.comboTimeoutMs) &&
+    config.comboTimeoutMs >= 1000 &&
+    config.comboTimeoutMs <= 2147483647
+  );
+}
+
 export function resolveDeadlineRoutingPolicy(
   config: unknown,
   body: unknown
