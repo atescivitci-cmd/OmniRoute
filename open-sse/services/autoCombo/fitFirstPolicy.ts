@@ -1288,6 +1288,13 @@ export function rankFitFirstFreeCandidates(args: {
   tiered?: TieredSettings;
   /** ROUTING_MODEL_MEASUREMENT settings; read from the process environment when absent. */
   measurement?: MeasurementSettings;
+  /**
+   * ROUTING_NO_TRIAL_ON_DEADLINE: the combo promises an answer inside a deadline (deadline-aware
+   * routing with a comboTimeoutMs). No trial draw (the evidence-floor exploration or the model
+   * measurement lane) may take the first place on such a request: a model with no record can hang
+   * until the deadline, so a try-out spends the user's whole wait. The ranking is untouched.
+   */
+  deadlineBound?: boolean;
 }): FitFirstDecision {
   const task = classifyTask(args.body);
   const { profile: _taskProfileProposal, ...taskIntent } = inferFitFirstIntent(args.body);
@@ -1840,7 +1847,7 @@ export function rankFitFirstFreeCandidates(args: {
   const freshAsk = !tierInfo?.continuation;
   if (tiered && tier !== "complex" && ranked.length > 1) {
     applySimpleTierExplorationAndEscalation(ranked, {
-      explore: freshAsk && tieredConfig.evidenceFloor === true,
+      explore: freshAsk && tieredConfig.evidenceFloor === true && args.deadlineBound !== true,
       escalate: tier === "simple",
       exploreQualityFloor: tieredConfig.simpleQualityFloor,
       share: tieredConfig.explorationShare,
@@ -1870,7 +1877,7 @@ export function rankFitFirstFreeCandidates(args: {
 
   // Independent of the weights: only on the quality-first ranking, never together with tiered
   // selection (which has its own exploration).
-  if (qualityRanking && !tiered) {
+  if (qualityRanking && !tiered && args.deadlineBound !== true) {
     applyMeasurementLane(ranked, {
       settings: args.measurement ?? measurementSettings(),
       key: fingerprint,

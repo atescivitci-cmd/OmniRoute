@@ -4,6 +4,8 @@ import { captureConfiguredAccountPolicy } from "../autoCombo/hostedTrialUsage.ts
 import {
   resolveDeadlineRoutingPolicy,
   applyDeadlineAwareRouting,
+  hasComboDeadline,
+  noTrialOnDeadlineEnabled,
 } from "../autoCombo/deadlineAwareRouting.ts";
 import { resolveTaskProfile, type TaskInterpreter } from "../autoCombo/taskProfile.ts";
 import { classifyTask, getConversationTieKey } from "../taskAwareRouting.ts";
@@ -689,6 +691,7 @@ export async function resolveAutoStrategyOrder(
         localFallbackPolicy: strictCentralPolicy.localFallbackPolicy,
         conversationKey: getConversationTieKey(body, { sessionId: relayOptions?.sessionId }),
         priorModel: deps.priorModel ?? null,
+        deadlineBound: noTrialOnDeadlineEnabled() && hasComboDeadline(combo.config),
       });
       // ROUTING_QUALITY_FIRST: the Pressed responsiveness and deadline-aware reorderings rank on
       // 7-day call history, so neither runs when the request was ranked on quality; the order stays

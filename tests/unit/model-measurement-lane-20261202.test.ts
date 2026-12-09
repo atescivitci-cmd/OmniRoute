@@ -94,6 +94,7 @@ const FLAGS = [
   "ROUTING_MODEL_MEASUREMENT_SHARE",
   "ROUTING_MODEL_MEASUREMENT_FLOOR",
   "ROUTING_MODEL_MEASUREMENT_TOOLS",
+  "ROUTING_NO_TRIAL_ON_DEADLINE",
 ];
 function setFlags(flags: Record<string, string>) {
   for (const name of FLAGS) delete process.env[name];
@@ -487,5 +488,91 @@ test("combo assembly reads per-model records when only the measurement flag is o
   );
   assert.equal(samples[OPUS[1]], 0, "no outcomes yet");
   assert.ok(samples[FLASH[1]]! >= 12, "FLASH has its outcomes counted");
+  setFlags({});
+});
+
+test("deadline-bound requests are never drawn by the measurement lane", async () => {
+  clearRows();
+  setFlags({ ROUTING_QUALITY_FIRST: "1", ROUTING_MODEL_MEASUREMENT: "1" });
+  speed(FLASH, 2_000, "c0s");
+  const open = await assembleAndRank(POOL, SIMPLE, { measurement: ON, conversationKey: "conv-1" });
+  assert.ok(measured(open), "without a deadline the lane draws");
+  const bound = await assembleAndRank(POOL, SIMPLE, {
+    measurement: ON,
+    conversationKey: "conv-1",
+    deadlineBound: true,
+  });
+  assert.equal(measured(bound), undefined, "a deadline-bound request is not a try-out");
+  const plain = await assembleAndRank(POOL, SIMPLE, {
+    measurement: { ...ON, enabled: false },
+    conversationKey: "conv-1",
+  });
+  assert.deepEqual(order(bound), order(plain), "the ranking is the lane-free ranking");
+  setFlags({});
+});
+
+test("wiring: the combo's deadline reaches the policy through the real auto-strategy path", async () => {
+  const { randomUUID } = await import("node:crypto");
+  const { buildAutoCandidates } = await import("../../open-sse/services/combo.ts");
+  const { resolveAutoStrategyOrder } =
+    await import("../../open-sse/services/combo/resolveAutoStrategy.ts");
+  clearRows();
+  speed(FLASH, 2_000, "c0s");
+  const targets = POOL.map(([provider, model], i) => ({
+    kind: "model" as const,
+    provider,
+    providerId: provider,
+    modelStr: `${provider}/${model}`,
+    stepId: `s${i}`,
+    executionKey: `s${i}`,
+    connectionId: null,
+    weight: 1,
+    label: null,
+  }));
+  async function laneDraws(deadline: boolean, flag: boolean) {
+    setFlags({
+      ROUTING_QUALITY_FIRST: "1",
+      ROUTING_MODEL_MEASUREMENT: "1",
+      ROUTING_MODEL_MEASUREMENT_SHARE: "0.2",
+      ...(flag ? { ROUTING_NO_TRIAL_ON_DEADLINE: "1" } : {}),
+    });
+    let draws = 0;
+    for (let i = 0; i < 80; i++) {
+      const requestId = randomUUID();
+      const result = await resolveAutoStrategyOrder({
+        orderedTargets: targets,
+        body: { stream: true, messages: [{ role: "user", content: `hello number ${i}` }] },
+        combo: {
+          name: "wiring-fixture",
+          strategy: "auto",
+          models: POOL.map(([p, m]) => `${p}/${m}`),
+          config: {
+            selectionPolicy: "fit-first-free",
+            zeroAdditionalCostProviders: [...new Set(POOL.map(([p]) => p))],
+            ...(deadline ? { deadlineAwareRouting: true, comboTimeoutMs: 20000 } : {}),
+          },
+        },
+        config: {},
+        settings: null,
+        log: { info() {}, warn() {}, error() {}, debug() {} },
+        resilienceSettings: { quotaPreflight: { enabled: false } } as never,
+        buildAutoCandidates,
+        isModelAvailable: async () => true,
+        relayOptions: { routingRequestId: requestId, sessionId: `wiring-${i}` },
+      });
+      assert.ok("orderedTargets" in result);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const row = getDbInstance()
+        .prepare("SELECT factors_json FROM routing_decisions WHERE request_id=?")
+        .get(requestId) as { factors_json: string } | undefined;
+      if (row && row.factors_json.includes('"measurement"')) draws++;
+    }
+    return draws;
+  }
+  const baseline = await laneDraws(false, true);
+  assert.ok(baseline >= 1, `the lane draws without a deadline (got ${baseline} of 80)`);
+  const flagOffDeadline = await laneDraws(true, false);
+  assert.ok(flagOffDeadline >= 1, "flag off: a deadline combo is still drawn (today's behaviour)");
+  assert.equal(await laneDraws(true, true), 0, "flag on: no draw on a deadline-bound combo");
   setFlags({});
 });
