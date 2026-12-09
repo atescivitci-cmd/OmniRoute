@@ -22,6 +22,7 @@ import {
 } from "@omniroute/open-sse/services/apiKeyRotator.ts";
 import { invalidateReasoningRoutingRuleCache } from "./reasoningRoutingRules";
 import { normalizeProviderSpecificData } from "@/lib/providers/requestDefaults";
+import { isCashClass } from "@/lib/usage/cashCost";
 import { bumpProxyConfigGeneration } from "./settings";
 import { webSessionCredentialKey, parseProviderSpecificData } from "./webSessionDedup";
 import { pickCodexConnectionForUser } from "@/lib/oauth/utils/codexConnectionSelection";
@@ -285,6 +286,25 @@ function findExistingCookieConnection(
   return null;
 }
 
+/**
+ * Browser sign-in (update) and import (upsert) send a fresh providerSpecificData that replaces the
+ * stored object whole. The operator-set cash class lives in that object, so a re-sign-in silently
+ * dropped it and the connection fell back to metered (a false cash cost against the cap). Carry the
+ * stored class forward unless the incoming data names `cashClass` itself (a value, or null to clear).
+ */
+function keepOperatorCashClass(existingData: unknown, incomingData: unknown): unknown {
+  if (!incomingData || typeof incomingData !== "object" || Array.isArray(incomingData)) {
+    return incomingData;
+  }
+  const incoming = incomingData as JsonRecord;
+  if (Object.hasOwn(incoming, "cashClass")) return incomingData;
+  if (!existingData || typeof existingData !== "object" || Array.isArray(existingData)) {
+    return incomingData;
+  }
+  const stored = (existingData as JsonRecord).cashClass;
+  return isCashClass(stored) ? { ...incoming, cashClass: stored } : incomingData;
+}
+
 export async function createProviderConnection(data: JsonRecord) {
   const db = getDbInstance() as unknown as DbLike;
   const now = new Date().toISOString();
@@ -423,6 +443,12 @@ export async function createProviderConnection(data: JsonRecord) {
       ...data,
       updatedAt: now,
     };
+    if (Object.hasOwn(data, "providerSpecificData")) {
+      merged.providerSpecificData = keepOperatorCashClass(
+        decryptedExisting.providerSpecificData,
+        merged.providerSpecificData
+      );
+    }
     merged.providerSpecificData = normalizeProviderSpecificData(
       toStringOrNull(merged.provider),
       merged.providerSpecificData
@@ -758,6 +784,12 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
     ...data,
     updatedAt: new Date().toISOString(),
   };
+  if (Object.hasOwn(data, "providerSpecificData")) {
+    merged.providerSpecificData = keepOperatorCashClass(
+      toRecord(rowToCamel(existing)).providerSpecificData,
+      merged.providerSpecificData
+    );
+  }
   merged.providerSpecificData = normalizeProviderSpecificData(
     toStringOrNull(merged.provider),
     merged.providerSpecificData
