@@ -56,6 +56,25 @@ export function isStallFailoverEnabled(
   return resolveRoutingStallDeadlineMs(env) > 0;
 }
 
+export const ROUTING_STALL_DEADLINE_CLIENT_TOOLS_ENV = "ROUTING_STALL_DEADLINE_CLIENT_TOOLS";
+
+/**
+ * ROUTING_STALL_DEADLINE_CLIENT_TOOLS (default off; needs the stall failover on): a non-streaming
+ * structured request whose ONLY tools are plain client-executed function tools gets the same
+ * first-attempt fallback reservation a tool-free one gets. Live 2026-12-08: Headroom adds its
+ * `headroom_retrieve` function tool to every non-streaming chat, which made the request ineligible
+ * for the reservation, so a silent first target held the whole 65 s and the caller saw a 504 with
+ * no failover. Replay is no less safe than for a tool-free request: a cut attempt delivered
+ * nothing, and the tool runs on the client, never at the provider.
+ */
+export function isStallDeadlineClientToolsEnabled(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const raw = (env[ROUTING_STALL_DEADLINE_CLIENT_TOOLS_ENV] ?? "").trim().toLowerCase();
+  if (!["1", "true", "yes", "on"].includes(raw)) return false;
+  return isStallFailoverEnabled(env);
+}
+
 const CLIENT_SIDE_TOOL_TYPES = new Set(["function", "custom"]);
 // Top-level request keys that turn on a provider-executed capability (or provider-held state).
 // The function-calling keys of REPLAY_UNSAFE_TOP_LEVEL_KEYS (tool_choice, function_call,
@@ -172,6 +191,22 @@ export function hasProviderExecutedTools(body: unknown): boolean {
     if (visit(body[key], 0)) return true;
   }
   return false;
+}
+
+/**
+ * The body without its `tools`, when every tool is a plain OpenAI chat function definition
+ * ({type:"function", function:{name}} and nothing else); null for any other tool shape or no
+ * tools. Used only to classify a request for the fallback reservation, never to dispatch.
+ */
+export function withoutPlainClientFunctionTools(body: unknown): Record<string, unknown> | null {
+  if (!isRecord(body) || !Array.isArray(body.tools) || body.tools.length === 0) return null;
+  for (const tool of body.tools) {
+    if (!isRecord(tool) || tool.type !== "function" || !isRecord(tool.function)) return null;
+    if (Object.keys(tool).some((key) => key !== "type" && key !== "function")) return null;
+    if (typeof tool.function.name !== "string" || tool.function.name.length === 0) return null;
+  }
+  const { tools: _tools, ...rest } = body;
+  return rest;
 }
 
 export type StallFailoverCheck = {

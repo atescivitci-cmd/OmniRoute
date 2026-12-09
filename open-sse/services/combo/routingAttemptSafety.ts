@@ -18,8 +18,10 @@ import {
 } from "../routingTransportContext.ts";
 import {
   hasProviderExecutedTools,
+  isStallDeadlineClientToolsEnabled,
   isStallFailoverEnabled,
   stallFailoverRefusal,
+  withoutPlainClientFunctionTools,
 } from "./stallFailover.ts";
 import { isOverloadFailoverEnabled, overloadFailoverRefusal } from "./overloadFailover.ts";
 import { wireErrorsUnqualified } from "./wireErrorEvidence.ts";
@@ -483,6 +485,8 @@ export function createRoutingAttemptGuard(options: {
   // Stall failover (combo/stallFailover.ts): replays spent on this request. Fixed at creation so a
   // mid-request env change cannot widen the exception.
   const stallFailoverEnabled = isStallFailoverEnabled();
+  // Fixed at creation like the stall flag; see stallFailover.ts.
+  const clientToolDeadlineEnabled = isStallDeadlineClientToolsEnabled();
   // Overload failover (combo/overloadFailover.ts), fixed at creation like the stall flag.
   const overloadFailoverEnabled = isOverloadFailoverEnabled();
   // Empty-output failover (combo/emptyOutputFailover.ts), fixed at creation like the stall flag.
@@ -859,14 +863,22 @@ export function createRoutingAttemptGuard(options: {
         // Reserve time for ONE normally selected alternative only on centrally
         // deadline-qualified, text-only structured inference. No wire opt-in.
         const nativeDeadlineAt = getNativeDeadlineAt();
+        // ROUTING_STALL_DEADLINE_CLIENT_TOOLS: a request whose only tools are plain client
+        // function tools is classified on its body without them; every other tool shape, tool
+        // history and the flag-off case keep the original refusal.
+        const reservationBody = input.hasTools
+          ? clientToolDeadlineEnabled
+            ? withoutPlainClientFunctionTools(body)
+            : null
+          : body;
         const fallbackDeadlineAt =
           stallFailoverEnabled &&
           (budget.stallFailovers ?? 0) === 0 &&
-          !input.hasTools &&
           !input.hardBound &&
           !input.providerBound &&
           !providerExecutedTools &&
-          buildDeadlineRequestClass(body) &&
+          reservationBody &&
+          buildDeadlineRequestClass(reservationBody) &&
           nativeDeadlineAt &&
           budget.deadlineMs
             ? Math.min(nativeDeadlineAt, budget.deadlineMs)
