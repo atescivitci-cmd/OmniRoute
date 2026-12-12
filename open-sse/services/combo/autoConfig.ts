@@ -4,6 +4,7 @@ import {
   type ScoringWeights,
 } from "../autoCombo/scoring.ts";
 import { getModePack } from "../autoCombo/modePacks.ts";
+import { effectiveZeroCostProviders } from "../autoCombo/sharedZeroCostProviders.ts";
 import { isRecord } from "./comboData.ts";
 import { resolveResetWindowConfig, resolveSlaRoutingPolicy } from "./quotaScoring.ts";
 import type { ComboLike, ResolvedComboTarget } from "./types.ts";
@@ -59,11 +60,16 @@ export function parseAutoConfig(combo: ComboLike, eligibleTargets: ResolvedCombo
     typeof autoConfigSource.modePack === "string" ? autoConfigSource.modePack : undefined;
   const selectionPolicy: "fit-first-free" | undefined =
     autoConfigSource.selectionPolicy === "fit-first-free" ? "fit-first-free" : undefined;
-  const zeroAdditionalCostProviders = Array.isArray(autoConfigSource.zeroAdditionalCostProviders)
-    ? autoConfigSource.zeroAdditionalCostProviders.filter(
-        (provider): provider is string => typeof provider === "string" && provider.trim().length > 0
-      )
-    : [];
+  // One shared list (global setting) wins when configured; otherwise this combo's own list is
+  // used exactly as before.
+  const zeroAdditionalCostProviders = effectiveZeroCostProviders(
+    Array.isArray(autoConfigSource.zeroAdditionalCostProviders)
+      ? autoConfigSource.zeroAdditionalCostProviders.filter(
+          (provider): provider is string =>
+            typeof provider === "string" && provider.trim().length > 0
+        )
+      : []
+  );
   const weights = normalizeScoringWeights(
     modePack ? getModePack(modePack) || configuredWeights : configuredWeights
   );

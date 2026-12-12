@@ -19,6 +19,7 @@ import {
 } from "../autoCombo/fitFirstPolicy.ts";
 import { hasCurrentCostAdmission, zeroCostErrorResponse } from "../autoCombo/zeroCostAdmission.ts";
 import { resolveFitFirstFreeConfig } from "../autoCombo/fitFirstPolicy.ts";
+import { refreshSharedZeroCostProviders } from "../autoCombo/sharedZeroCostProviders.ts";
 import { fairSelectionSettings } from "../autoCombo/fairSelectionSettings.ts";
 import { deriveRequestClass } from "../autoCombo/requestClass.ts";
 import { guardQualityIntent } from "../autoCombo/qualityIntentGuard.ts";
@@ -236,6 +237,8 @@ export async function resolveAutoStrategyOrder(
     expandAutoCandidatePool = expandAutoComboCandidatePool,
   } = deps;
   deps.signal?.throwIfAborted();
+  // Shared zero-additional-cost provider list: refreshed (TTL-bounded) before any reader below.
+  await refreshSharedZeroCostProviders();
   // ROUTING_SELECTION_TIMINGS (stage A baseline, 2026-11-30): phase timings recorded in the
   // routing decision's factors. Observation only; nothing reads them for routing.
   const selectionStartedAt = performance.now();
