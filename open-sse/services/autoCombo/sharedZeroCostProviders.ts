@@ -28,6 +28,14 @@
 
 export const SHARED_ZERO_COST_SETTING_KEY = "zeroAdditionalCostProviders";
 
+/**
+ * Opt-in token a combo may put in its own `allowedProviders` or `zeroAdditionalCostProviders`
+ * to mean "the shared list". It expands to the shared list when one is configured and to
+ * nothing when it is not (fail closed), so a combo that never names it is untouched, and a
+ * combo that names it gets a provider added by one edit to the shared list.
+ */
+export const SHARED_LIST_TOKEN = "@shared";
+
 const REFRESH_TTL_MS = 2_000;
 const BACKGROUND_REFRESH_MS = 10_000;
 
@@ -62,8 +70,65 @@ export function getSharedZeroCostProviders(): string[] | null {
  *    A combo's own list can therefore narrow the shared list (e.g. the Pressed sandbox stays
  *    limited to its approved subscription pool) but can never widen it.
  */
+export function expandSharedListToken(list: readonly string[]): string[] {
+  const isToken = (item: unknown) =>
+    typeof item === "string" && item.trim().toLowerCase() === SHARED_LIST_TOKEN;
+  // No token: hand the entries back untouched so a combo that does not opt in behaves exactly as
+  // before (no trimming, no lower-casing, non-string entries preserved for the caller's own checks).
+  if (!list.some(isToken)) return [...list];
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const value = item.trim().toLowerCase();
+    if (!value) continue;
+    if (value === SHARED_LIST_TOKEN) out.push(...(sharedList ?? []));
+    else out.push(value);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * A request-time copy of `combo` whose `allowedProviders` and `invariant.allowedProviders`
+ * have the "@shared" token expanded, so every downstream reader (provider scope checks, model-free
+ * discovery, pin checks) sees a concrete list. Returns the same object when no token is present.
+ * The stored combo is never modified.
+ */
+export function expandComboSharedProviders<T>(combo: T): T {
+  if (!combo || typeof combo !== "object") return combo;
+  const source = combo as Record<string, unknown>;
+  const hasToken = (value: unknown) =>
+    Array.isArray(value) &&
+    value.some(
+      (item) => typeof item === "string" && item.trim().toLowerCase() === SHARED_LIST_TOKEN
+    );
+  const invariant = source.invariant as Record<string, unknown> | undefined;
+  const topLevel = hasToken(source.allowedProviders);
+  const nested =
+    !!invariant && typeof invariant === "object" && hasToken(invariant.allowedProviders);
+  if (!topLevel && !nested) return combo;
+  const copy: Record<string, unknown> = { ...source };
+  // An expansion that comes out empty (no shared list configured) must NOT become [] : readers treat an
+  // empty scope as "unrestricted". Keep the unexpanded token so the scope matches no provider (fail closed).
+  const closed = (expanded: string[]) => (expanded.length > 0 ? expanded : [SHARED_LIST_TOKEN]);
+  if (topLevel)
+    copy.allowedProviders = closed(expandSharedListToken(source.allowedProviders as string[]));
+  if (nested && invariant) {
+    copy.invariant = {
+      ...invariant,
+      allowedProviders: closed(expandSharedListToken(invariant.allowedProviders as string[])),
+    };
+  }
+  return copy as T;
+}
+
 export function effectiveZeroCostProviders(perComboList: readonly string[]): string[] {
-  const own = [...new Set(perComboList.map((p) => p.trim().toLowerCase()).filter(Boolean))];
+  const own = [
+    ...new Set(
+      expandSharedListToken(perComboList)
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean)
+    ),
+  ];
   if (!sharedList) return own;
   if (own.length === 0) return [...sharedList];
   const shared = new Set(sharedList);
