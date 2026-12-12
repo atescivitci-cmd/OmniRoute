@@ -1,3 +1,4 @@
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import {
   getCurrentRoutingTransportAttempt,
   getRoutingTransportSignal,
@@ -1480,9 +1481,10 @@ export class CursorExecutor extends BaseExecutor {
     if (stream !== false) {
       const streamAbort = new AbortController();
       const streamSignal = getRoutingTransportSignal(signal);
-      const driveSignal = streamSignal
-        ? AbortSignal.any([streamSignal, streamAbort.signal])
-        : streamAbort.signal;
+      // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). Disposed when the drive
+      // ends; cancel() aborts streamAbort, which detaches it too.
+      const composedDrive = composeAbortSignals([streamSignal, streamAbort.signal]);
+      const driveSignal = composedDrive.signal;
       const transportToken = getCurrentRoutingTransportAttempt();
       const enc = new TextEncoder();
       const sseStream = new ReadableStream(
@@ -1505,6 +1507,8 @@ export class CursorExecutor extends BaseExecutor {
             } catch (err) {
               finishLifecycle(ctx, true);
               controller.error(err);
+            } finally {
+              composedDrive.dispose();
             }
           },
           cancel() {

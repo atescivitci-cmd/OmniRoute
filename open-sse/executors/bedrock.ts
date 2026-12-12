@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import {
   runWithRoutingTransportWire,
   getRoutingTransportSignal,
@@ -677,9 +678,11 @@ export class BedrockExecutor extends BaseExecutor {
   async execute({ model, body, stream, credentials, signal, log }) {
     signal = getRoutingTransportSignal(signal);
     const streamAbort = new AbortController();
-    const dispatchSignal = signal
-      ? AbortSignal.any([signal, streamAbort.signal])
-      : streamAbort.signal;
+    // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). A lone streamAbort
+    // signal is returned as-is. A stream response needs the composite until it ends and has no
+    // clean end hook, so it is not disposed there (cancel aborts streamAbort, which detaches it).
+    const composedDispatch = composeAbortSignals([signal, streamAbort.signal]);
+    const dispatchSignal = composedDispatch.signal;
     const transportToken = getCurrentRoutingTransportAttempt();
     if (transportToken && dispatchSignal.aborted) {
       stopRoutingTransportAttempt("cancelled", transportToken);
@@ -743,11 +746,16 @@ export class BedrockExecutor extends BaseExecutor {
         };
       }
 
-      const output = await runWithRoutingTransportWire(() =>
-        client.send(new ConverseCommand(transformedBody), {
-          abortSignal: dispatchSignal,
-        })
-      );
+      let output;
+      try {
+        output = await runWithRoutingTransportWire(() =>
+          client.send(new ConverseCommand(transformedBody), {
+            abortSignal: dispatchSignal,
+          })
+        );
+      } finally {
+        composedDispatch.dispose();
+      }
       return {
         response: new Response(JSON.stringify(openAICompletionFromConverse(output, model)), {
           status: 200,
@@ -758,6 +766,7 @@ export class BedrockExecutor extends BaseExecutor {
         transformedBody,
       };
     } catch (error) {
+      composedDispatch.dispose();
       const status = statusFromError(error);
       return {
         response: new Response(JSON.stringify(errorBody(error)), {

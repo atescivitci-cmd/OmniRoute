@@ -14,6 +14,7 @@
  * implementation in internal/runtime/executor/antigravity_executor.go.
  */
 
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import {
   getAntigravityContentHeaders,
   getAntigravityLoadCodeAssistMetadata,
@@ -53,15 +54,17 @@ async function tryLoadCodeAssist(
 
   for (const url of urls) {
     if (signal?.aborted) throw signal.reason;
+    // Combine the caller's cancellation signal (#8098) with the per-attempt
+    // bootstrap timeout so an aborted request tears down immediately.
+    // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12); disposed per attempt.
+    const timeoutSignal = AbortSignal.timeout(BOOTSTRAP_TIMEOUT_MS);
+    const composed = composeAbortSignals([signal, timeoutSignal]);
     try {
-      // Combine the caller's cancellation signal (#8098) with the per-attempt
-      // bootstrap timeout so an aborted request tears down immediately.
-      const timeoutSignal = AbortSignal.timeout(BOOTSTRAP_TIMEOUT_MS);
       const response = await fetchImpl(url, {
         method: "POST",
         headers,
         body: JSON.stringify({ metadata: getAntigravityLoadCodeAssistMetadata() }),
-        signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+        signal: composed.signal,
       });
 
       if (!response.ok) {
@@ -99,6 +102,8 @@ async function tryLoadCodeAssist(
       }
       const msg = error instanceof Error ? error.message : String(error);
       console.warn(`[models] antigravity loadCodeAssist threw for ${url}: ${msg} — trying next`);
+    } finally {
+      composed.dispose();
     }
   }
   return null;

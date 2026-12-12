@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
+import { composeAbortSignals } from "../../open-sse/utils/composeAbortSignal.ts";
 
 // Execute the actual product CallExpression with a signature-compatible sink.
 // This catches argument-position drift without invoking the handler, filesystem
@@ -33,6 +34,8 @@ for (const parent of ["request", "target"] as const)
       target = new AbortController();
     const context: any = {
       AbortSignal,
+      composeAbortSignals,
+      archiveRequest: { body: { messages: [] }, originalBody: { messages: [] } },
       body: { messages: [] },
       apiKeyInfo: { id: "fixture" },
       clientRawRequest: { headers: new Headers() },

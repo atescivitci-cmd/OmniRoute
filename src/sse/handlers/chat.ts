@@ -75,6 +75,7 @@ import {
   UNMET_HEADER as REVIEW_UNMET_HEADER,
 } from "@omniroute/open-sse/services/combo/reviewFamilyFilter.ts";
 import { errorResponse } from "@omniroute/open-sse/utils/error.ts";
+import { composeAbortSignals } from "@omniroute/open-sse/utils/composeAbortSignal.ts";
 import { getImageModelEntry } from "@omniroute/open-sse/config/imageRegistry.ts";
 import { acceptHeaderForcesStream } from "@omniroute/open-sse/utils/aiSdkCompat.ts";
 import { applyNoThinkingAlias } from "@omniroute/open-sse/utils/noThinkingAlias.ts";
@@ -1022,9 +1023,9 @@ export async function handleChat(
                 effectiveComboStrategy?: string | null;
               }
             ) => {
-              const signal = AbortSignal.any(
-                [outerSignal, target?.modelAbortSignal].filter(Boolean) as AbortSignal[]
-              );
+              // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). No dispose: the
+              // signal is handed on as modelAbortSignal and governs the response body.
+              const signal = composeAbortSignals([outerSignal, target?.modelAbortSignal]).signal;
               signal.throwIfAborted();
               const resolved = redirectCombo
                 ? await resolveModelOrError(
@@ -1356,9 +1357,10 @@ async function handleSingleModelChat(
         undefined,
         {
           originalBody: archiveRequest.originalBody,
-          signal: AbortSignal.any(
-            [request?.signal, runtimeOptions.modelAbortSignal].filter(Boolean) as AbortSignal[]
-          ),
+          // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). No dispose: this
+          // call expression is executed standalone by tests/unit/routing-resident-callsite-*.test.ts,
+          // so it stays self-contained; the composite dies with its source signals.
+          signal: composeAbortSignals([request?.signal, runtimeOptions.modelAbortSignal]).signal,
         }
       );
       if (prepared.token) {

@@ -1,3 +1,4 @@
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import {
   dispatchRoutingTransportFetch,
   bindRoutingTransportResponse,
@@ -222,10 +223,10 @@ export class FeloWebExecutor extends BaseExecutor {
       err.name = "TimeoutError";
       controller.abort(err);
     }, feloTestMs);
+    // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12).
+    const composed = composeAbortSignals([signal, controller.signal]);
     try {
-      const mergedSignal = signal
-        ? AbortSignal.any([signal, controller.signal])
-        : controller.signal;
+      const mergedSignal = composed.signal;
 
       const response = await fetch(FELO_THREADS_URL, {
         method: "POST",
@@ -240,6 +241,7 @@ export class FeloWebExecutor extends BaseExecutor {
       return false;
     } finally {
       clearTimeout(timeout);
+      composed.dispose();
     }
   }
 
@@ -266,7 +268,9 @@ export class FeloWebExecutor extends BaseExecutor {
       err.name = "TimeoutError";
       controller.abort(err);
     }, feloExecMs);
-    const mergedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). Not disposed: the stream
+    // body is read after this method returns and must keep seeing the caller's abort.
+    const mergedSignal = composeAbortSignals([signal, controller.signal]).signal;
 
     try {
       const streamKey = await this.createFeloThread(model, prompt, mergedSignal);

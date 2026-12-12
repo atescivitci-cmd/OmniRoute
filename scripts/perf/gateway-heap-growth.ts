@@ -23,6 +23,19 @@
  *        --client-abort  pass the Request an AbortSignal and abort it (default reason) after the
  *                        response is consumed, the client-disconnect shape (request.signal paths)
  *        --live-flags  set the production ROUTING_* switches (incl. ROUTING_STALL_DEADLINE_MS)
+ *        --strategy auto|pipeline|fusion|chaos  with --combo: the combo strategy. pipeline, fusion
+ *                    and chaos run under a RoutingStageScope (routingAttemptSafety.ts stage sites)
+ *        --fallback  with --combo: every combo target 503s so the global-fallback leaf runs
+ *                    (src/sse/handlers/chat.ts dispatchFallbackLeaf)
+ *        --executor felo|ddg|trae|all  drive that executor's execute() directly (mocked fetch,
+ *                    request signal aborted after each call): the executor AbortSignal.any sites
+ *        --sites  drive remoteImageFetch, localContext.readResidentCapacity and the antigravity
+ *                 bootstrap directly (their callers are not on the chat request path)
+ *        --trace-sites  force the native kill switch and print which composeAbortSignals call
+ *                 sites ran (file:line, calls). Reachability, not a measurement.
+ *        --native-site SUBSTR  BEFORE measurement for one site: ABORT_SIGNAL_ANY_NATIVE=1, native
+ *                 AbortSignal.any only for the call site whose "file:line" contains SUBSTR (or
+ *                 "all"), every other site composed with listeners. Compare with a default run.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -56,6 +69,11 @@ const SETTLE_MS = numArg("--settle-ms", 50);
 const MAX_PER_REQUEST = numArg("--max-retained-mib-per-request", 0);
 
 const COMBO = HAS("--combo");
+const FALLBACK = HAS("--fallback");
+const STRATEGY = strArg("--strategy") ?? "auto";
+const EXECUTOR = strArg("--executor");
+const SITES = HAS("--sites");
+const FALLBACK_MODEL = "claude/claude-sonnet-4-5";
 const DEADLINE_AWARE = HAS("--deadline-aware");
 const CLIENT_ABORT = HAS("--client-abort");
 // --env NAME=VALUE (repeatable) sets one switch, for bisecting which flag causes retention.
@@ -93,6 +111,41 @@ if (HAS("--patch-abort-any")) {
       }
       sig.addEventListener("abort", () => c.abort(sig.reason), { once: true });
     }
+    return c.signal;
+  };
+}
+
+function strArg(flag: string): string | null {
+  const i = process.argv.indexOf(flag);
+  return i === -1 ? null : (process.argv[i + 1] ?? null);
+}
+const NATIVE_SITE = strArg("--native-site");
+const TRACE_SITES = HAS("--trace-sites") || NATIVE_SITE !== null;
+const siteCalls = new Map<string, number>();
+if (TRACE_SITES) {
+  // composeAbortSignals falls through to AbortSignal.any only under the kill switch, so with it on
+  // the patched any() below sees every call and can attribute it to the converted call site.
+  process.env.ABORT_SIGNAL_ANY_NATIVE = "1";
+  const nativeAny = AbortSignal.any.bind(AbortSignal);
+  const cwd = process.cwd() + "/";
+  (AbortSignal as unknown as { any: (s: AbortSignal[]) => AbortSignal }).any = (signals) => {
+    const frames = (new Error().stack ?? "").split("\n").slice(2);
+    const caller =
+      frames.find((f) => !/composeAbortSignal|localComposeAbortSignal|gateway-heap-growth/.test(f)) ??
+      "unknown";
+    const site = (caller.match(/\(?(?:file:\/\/)?([^():]+:\d+):\d+\)?\s*$/)?.[1] ?? caller.trim())
+      .replace(cwd, "");
+    siteCalls.set(site, (siteCalls.get(site) ?? 0) + 1);
+    if (NATIVE_SITE !== null && (NATIVE_SITE === "all" || site.includes(NATIVE_SITE)))
+      return nativeAny(signals);
+    const c = new AbortController();
+    const first = signals.find((x) => x.aborted);
+    if (first) {
+      c.abort(first.reason);
+      return c.signal;
+    }
+    for (const sig of signals)
+      sig.addEventListener("abort", () => c.abort(sig.reason), { once: true });
     return c.signal;
   };
 }
@@ -182,6 +235,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (EXECUTOR || SITES) {
+    await runDirectModes();
+    return;
+  }
+
   const realLog = console.log;
   const realInfo = console.info;
   const realWarn = console.warn;
@@ -202,12 +260,20 @@ async function main(): Promise<void> {
   });
   if (COMBO) {
     const combosDb = await import("../../src/lib/db/combos.ts");
+    const stageConfig: Record<string, unknown> =
+      STRATEGY === "chaos"
+        ? { chaos: { enabled: true, judgeModel: "claude/claude-sonnet-4-6" } }
+        : STRATEGY === "fusion"
+          ? { judgeModel: "claude/claude-sonnet-4-6" }
+          : {};
     await combosDb.createCombo({
       name: "heap-auto",
-      strategy: "auto",
+      // chaos is a flag on a normal combo (config.chaos.enabled); fusion/pipeline are strategies.
+      strategy: STRATEGY === "chaos" ? "priority" : STRATEGY,
       config: {
         maxRetries: 0,
         retryDelayMs: 0,
+        ...stageConfig,
         ...(DEADLINE_AWARE ? { deadlineAwareRouting: true, comboTimeoutMs: 120000 } : {}),
       },
       models: [
@@ -217,14 +283,30 @@ async function main(): Promise<void> {
       ],
     });
   }
+  if (FALLBACK) {
+    const settingsDb = await import("../../src/lib/db/settings.ts");
+    await settingsDb.updateSettings({ globalFallbackModel: FALLBACK_MODEL });
+  }
   console.log = realLog;
   console.info = realInfo;
   console.warn = realWarn;
 
   const originalFetch = globalThis.fetch;
   let upstreamCalls = 0;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
     upstreamCalls += 1;
+    if (FALLBACK) {
+      // Every combo target fails with a retriable 503; only the global-fallback model answers.
+      let model = "";
+      try {
+        model = JSON.parse(String(init?.body ?? "{}")).model ?? "";
+      } catch {}
+      if (!String(model).includes("sonnet-4-5"))
+        return new Response('{"error":{"message":"overloaded"}}', {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+    }
     return STREAM ? claudeSse("ok") : claudeJson("ok");
   }) as typeof fetch;
 
@@ -299,6 +381,7 @@ async function main(): Promise<void> {
     statuses,
     samples,
     retainedMiBPerRequest: +slope.toFixed(3),
+    ...(TRACE_SITES ? { siteCalls: Object.fromEntries(siteCalls) } : {}),
   };
 
   if (AS_JSON) {
@@ -315,6 +398,7 @@ async function main(): Promise<void> {
       );
     }
     console.log(`  retained per request (slope after warmup): ${slope.toFixed(3)} MiB`);
+    if (TRACE_SITES) console.log(`  sites reached: ${JSON.stringify(Object.fromEntries(siteCalls))}`);
   }
 
   try {
@@ -326,6 +410,214 @@ async function main(): Promise<void> {
 
   if (MAX_PER_REQUEST > 0 && slope > MAX_PER_REQUEST) {
     console.error(`[gateway-heap-growth] FAIL: ${slope.toFixed(3)} > ${MAX_PER_REQUEST} MiB/request`);
+    process.exitCode = 1;
+  }
+  process.exit(process.exitCode ?? 0);
+}
+
+/** A distinct ~0.5 MiB string per call, so retention shows as a slope, like a real agent turn. */
+function bigText(i: number): string {
+  return `turn ${i} ${Math.random().toString(36).slice(2)} ` + "x".repeat(MESSAGES * 3000);
+}
+
+/**
+ * Direct-call drivers for the AbortSignal.any sites the chat pipeline cannot reach with the claude
+ * mock: provider executors that talk plain fetch (felo, duckduckgo, trae) and three helpers whose
+ * callers are not on the chat request path (remote image fetch, local resident capacity probe,
+ * antigravity project bootstrap). Each call gets a request AbortController, aborted with the
+ * default reason after the result is consumed (the client-disconnect shape). Upstream is mocked
+ * with ~0.5 MiB responses so retained responses/bodies would show up as a slope.
+ * Not reachable by any harness path (no mock-able transport): bedrock (AWS SDK send), cursor (HTTP/2
+ * session), localTokenBudget.guardedLocalFetch (needs the installed local runtime), the chat.ts
+ * local archive continuation (needs the local Ollama model), routingTransportContext (only
+ * reached with a routing transport attempt that the executors above do not open here).
+ */
+type Driver = (i: number, signal: AbortSignal) => Promise<void>;
+
+async function buildDrivers(): Promise<Record<string, Driver>> {
+  const drivers: Record<string, Driver> = {};
+  const want = (name: string) => EXECUTOR === "all" || EXECUTOR === name;
+  const enc = new TextEncoder();
+  if (EXECUTOR && want("felo")) {
+    const { FeloWebExecutor, FELO_THREADS_URL } = await import("../../open-sse/executors/felo-web.ts");
+    drivers["executor:felo-web"] = async (i, signal) => {
+      const prompt = bigText(i);
+      globalThis.fetch = (async (url: unknown) => {
+        if (String(url) === FELO_THREADS_URL)
+          return new Response(JSON.stringify({ stream_key: "k" }), { status: 200 });
+        const answer = { content: JSON.stringify({ data: { type: "answer", data: { text: "ok" } } }) };
+        return new Response(`data:${JSON.stringify(answer)}\n\ndata:[DONE]\n\n`, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }) as typeof fetch;
+      const res = await new FeloWebExecutor().execute({
+        model: "felo",
+        body: { messages: [{ role: "user", content: prompt }] },
+        stream: false,
+        signal,
+      } as never);
+      await (res as Response).text();
+    };
+  }
+  if (EXECUTOR && want("ddg")) {
+    const { DuckDuckGoWebExecutor, STATUS_URL } = await import(
+      "../../open-sse/executors/duckduckgo-web.ts"
+    );
+    drivers["executor:duckduckgo-web"] = async (i, signal) => {
+      const prompt = bigText(i);
+      globalThis.fetch = (async (url: unknown) => {
+        if (String(url) === STATUS_URL)
+          return new Response("", { status: 200, headers: { "x-vqd-4": "v4" } });
+        return new Response(
+          `data: ${JSON.stringify({ message: "ok", model: "m", action: "success" })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        );
+      }) as typeof fetch;
+      const out = await new DuckDuckGoWebExecutor().execute({
+        model: "gpt-4o-mini",
+        body: { model: "gpt-4o-mini", messages: [{ role: "user", content: prompt }], stream: false },
+        stream: false,
+        credentials: {},
+        signal,
+      } as never);
+      const res = (out as { response?: Response }).response ?? (out as Response);
+      await res.text();
+    };
+  }
+  if (EXECUTOR && want("trae")) {
+    const { TraeExecutor } = await import("../../open-sse/executors/trae.ts");
+    drivers["executor:trae"] = async (i, signal) => {
+      const prompt = bigText(i);
+      globalThis.fetch = (async (url: unknown) => {
+        const u = String(url);
+        if (u.includes("/events"))
+          return new Response(
+            enc.encode(
+              `event: plan_item\ndata: ${JSON.stringify({ id: "p", thought: "ok" })}\n\nevent: done\ndata: {}\n\n`
+            ),
+            { status: 200, headers: { "content-type": "text/event-stream" } }
+          );
+        return new Response(
+          JSON.stringify({ code: 0, data: { chat_session_id: "s", message_id: "m" } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }) as typeof fetch;
+      const { response } = (await new TraeExecutor().execute({
+        model: "auto",
+        body: { messages: [{ role: "user", content: prompt }] },
+        stream: STREAM,
+        credentials: { accessToken: "t", providerSpecificData: {} },
+        signal,
+      } as never)) as { response: Response };
+      await response.text();
+    };
+  }
+  if (SITES) {
+    const { fetchRemoteImage } = await import("../../src/shared/network/remoteImageFetch.ts");
+    drivers["site:remoteImageFetch"] = async (i, signal) => {
+      const png = new Uint8Array(MESSAGES * 3000).fill(i % 251);
+      await fetchRemoteImage("https://cdn.example.com/a.png", {
+        signal,
+        guard: "public-only",
+        lookup: async () => [{ address: "203.0.113.5", family: 4 }],
+        fetchImpl: (async () =>
+          new Response(png, { status: 200, headers: { "content-type": "image/png" } })) as typeof fetch,
+      });
+    };
+    const ctx = await import("../../open-sse/services/localContext.mjs");
+    drivers["site:localContext.readResidentCapacity"] = async (_i, signal) => {
+      const pad = bigText(_i);
+      await ctx.readResidentCapacity(
+        undefined,
+        (async () =>
+          Response.json({
+            models: [
+              {
+                name: ctx.LOCAL_MODEL,
+                digest: ctx.LOCAL_MODEL_DIGEST,
+                context_length: 16384,
+                pad,
+              },
+            ],
+          })) as typeof fetch,
+        signal
+      );
+    };
+    const ag = await import("../../open-sse/services/antigravityProjectBootstrap.ts");
+    drivers["site:antigravityProjectBootstrap"] = async (i, signal) => {
+      ag.clearAntigravityProjectCache();
+      const pad = bigText(i);
+      await ag.ensureAntigravityProjectAssigned(
+        `tok-${i}`,
+        (async () =>
+          new Response(JSON.stringify({ cloudaicompanionProject: `p${i}`, pad }), {
+            status: 200,
+          })) as typeof fetch,
+        "ide",
+        signal
+      );
+    };
+  }
+  return drivers;
+}
+
+async function runDirectModes(): Promise<void> {
+  const realLog = console.log;
+  const realWarn = console.warn;
+  console.warn = () => {};
+  const originalFetch = globalThis.fetch;
+  const drivers = await buildDrivers();
+  const results: Record<string, unknown> = {};
+  for (const [name, driver] of Object.entries(drivers)) {
+    const samples: Array<{ requests: number; heapUsedMiB: number }> = [];
+    samples.push({ requests: 0, heapUsedMiB: sample().heapUsedMiB });
+    let failures = 0;
+    for (let i = 1; i <= REQUESTS; i++) {
+      const req = new AbortController();
+      try {
+        await driver(i, req.signal);
+      } catch (error) {
+        failures++;
+        if (failures === 1) realLog(`  [${name}] first failure: ${(error as Error)?.message}`);
+      }
+      req.abort(); // client disconnect after the answer, default reason
+      if (i % SAMPLE_EVERY === 0 || i === REQUESTS) {
+        await new Promise((r) => setTimeout(r, i === REQUESTS ? SETTLE_MS : 20));
+        samples.push({ requests: i, heapUsedMiB: sample().heapUsedMiB });
+      }
+    }
+    const a = samples[1] ?? samples[0];
+    const b = samples[samples.length - 1];
+    const slope = b.requests > a.requests ? (b.heapUsedMiB - a.heapUsedMiB) / (b.requests - a.requests) : 0;
+    results[name] = { failures, samples, retainedMiBPerRequest: +slope.toFixed(3) };
+  }
+  globalThis.fetch = originalFetch;
+  console.warn = realWarn;
+  const report = {
+    mode: "direct",
+    requests: REQUESTS,
+    approxPayloadMiB: +((MESSAGES * 3000) / MIB).toFixed(2),
+    results,
+    ...(TRACE_SITES ? { siteCalls: Object.fromEntries(siteCalls) } : {}),
+  };
+  if (AS_JSON) realLog(JSON.stringify(report, null, 2));
+  else {
+    realLog(
+      `[gateway-heap-growth] direct mode, ${REQUESTS} calls each, payload ~${report.approxPayloadMiB} MiB`
+    );
+    for (const [name, r] of Object.entries(results as Record<string, any>))
+      realLog(
+        `  ${name.padEnd(42)} retained ${String(r.retainedMiBPerRequest).padStart(7)} MiB/request  failures=${r.failures}`
+      );
+    if (TRACE_SITES) realLog(`  sites reached: ${JSON.stringify(Object.fromEntries(siteCalls))}`);
+  }
+  const worst = Math.max(0, ...Object.values(results as Record<string, any>).map((r) => r.retainedMiBPerRequest));
+  try {
+    fs.rmSync(TMP_DATA_DIR, { recursive: true, force: true });
+  } catch {}
+  if (MAX_PER_REQUEST > 0 && worst > MAX_PER_REQUEST) {
+    console.error(`[gateway-heap-growth] FAIL: ${worst} > ${MAX_PER_REQUEST} MiB/request`);
     process.exitCode = 1;
   }
   process.exit(process.exitCode ?? 0);
