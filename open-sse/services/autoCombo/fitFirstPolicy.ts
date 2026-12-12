@@ -310,7 +310,7 @@ export function resolveFitFirstFreeConfig(combo: ComboLike): {
 } {
   const source = autoConfigSource(combo);
   const enabled = source.selectionPolicy === FIT_FIRST_FREE_POLICY;
-  // One shared list wins when configured; otherwise this combo's own list is used unchanged.
+  // Shared list (when configured) bounds this combo; its own list can only narrow it.
   const zeroAdditionalCostProviders = effectiveZeroCostProviders(
     stringArray(source.zeroAdditionalCostProviders)
   );

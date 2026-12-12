@@ -2,16 +2,17 @@
  * One shared zero-additional-cost provider list for every auto combo.
  *
  * Before this module each combo kept its own copy of `config.zeroAdditionalCostProviders`
- * (about 14 copies of the same names), so adding a provider meant editing every combo and a
+ * (six copies, four of them identical), so adding a provider meant editing every combo and a
  * missed copy silently kept the provider out of fit-first-free selection
  * (reason `not_verified_zero_additional_cost`).
  *
  * The shared list is the global setting `zeroAdditionalCostProviders` (settings namespace).
  *
  * Semantics (backwards compatible by construction):
- *  - shared list set and non-empty -> it is the ONLY list every combo checks; per-combo
- *    `zeroAdditionalCostProviders` values are ignored.
- *  - shared list unset or empty    -> each combo keeps using its own list, exactly as before.
+ *  - shared list unset or empty -> each combo keeps using its own list, exactly as before.
+ *  - shared list set            -> a combo without its own list checks the shared list; a combo
+ *    WITH its own list checks the intersection, so a per-combo list can only narrow it (the
+ *    Pressed sandbox stays limited to its approved pool) and never widen it.
  * So deploying the code changes nothing until the shared list is written, and removing the
  * shared list restores the old per-combo behaviour.
  *
@@ -54,12 +55,19 @@ export function getSharedZeroCostProviders(): string[] | null {
 }
 
 /**
- * The list a combo must check. Shared list wins when present; otherwise the combo's own list
- * is used unchanged (lower-cased, de-duplicated).
+ * The list a combo must check.
+ *  - No shared list configured: the combo's own list, unchanged (lower-cased, de-duplicated).
+ *  - Shared list configured, combo has no list of its own: the shared list.
+ *  - Shared list configured and the combo has its own list: only providers on BOTH lists.
+ *    A combo's own list can therefore narrow the shared list (e.g. the Pressed sandbox stays
+ *    limited to its approved subscription pool) but can never widen it.
  */
 export function effectiveZeroCostProviders(perComboList: readonly string[]): string[] {
-  if (sharedList) return [...sharedList];
-  return [...new Set(perComboList.map((p) => p.trim().toLowerCase()).filter(Boolean))];
+  const own = [...new Set(perComboList.map((p) => p.trim().toLowerCase()).filter(Boolean))];
+  if (!sharedList) return own;
+  if (own.length === 0) return [...sharedList];
+  const shared = new Set(sharedList);
+  return own.filter((provider) => shared.has(provider));
 }
 
 async function readFromSettings(): Promise<void> {

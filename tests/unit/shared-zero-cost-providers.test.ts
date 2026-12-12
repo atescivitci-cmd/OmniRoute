@@ -77,20 +77,42 @@ test("with no shared list every combo keeps its own list exactly as before", () 
   assert.deepEqual(parseAutoConfig(combo(undefined), []).zeroAdditionalCostProviders, []);
 });
 
-test("a shared list is the only list every combo checks, whatever the combo stores", () => {
+test("a combo with no list of its own checks the shared list", () => {
   __setSharedZeroCostProvidersForTest([...OLD_LIST, "xai"]);
   assert.deepEqual(getSharedZeroCostProviders(), [...OLD_LIST, "xai"]);
+  const c = combo(undefined);
+  assert.deepEqual(resolveFitFirstFreeConfig(c).zeroAdditionalCostProviders, [...OLD_LIST, "xai"]);
+  assert.deepEqual(parseAutoConfig(c, []).zeroAdditionalCostProviders, [...OLD_LIST, "xai"]);
+});
 
-  const withOldCopy = combo(OLD_LIST);
-  const withDifferentCopy = combo(["claude"]);
-  const withNoCopy = combo(undefined);
-  for (const c of [withOldCopy, withDifferentCopy, withNoCopy]) {
-    assert.deepEqual(resolveFitFirstFreeConfig(c).zeroAdditionalCostProviders, [
-      ...OLD_LIST,
-      "xai",
-    ]);
-    assert.deepEqual(parseAutoConfig(c, []).zeroAdditionalCostProviders, [...OLD_LIST, "xai"]);
-  }
+test("a combo's own list can only narrow the shared list, never widen it", () => {
+  __setSharedZeroCostProvidersForTest([...OLD_LIST, "xai"]);
+  // The Pressed sandbox pool stays exactly its three approved providers.
+  const sandbox = combo(["claude", "codex", "github"]);
+  assert.deepEqual(resolveFitFirstFreeConfig(sandbox).zeroAdditionalCostProviders, [
+    "claude",
+    "codex",
+    "github",
+  ]);
+  assert.deepEqual(parseAutoConfig(sandbox, []).zeroAdditionalCostProviders, [
+    "claude",
+    "codex",
+    "github",
+  ]);
+  // A provider the combo lists but the shared list does not have is not admitted.
+  const wider = combo(["claude", "openrouter"]);
+  assert.deepEqual(resolveFitFirstFreeConfig(wider).zeroAdditionalCostProviders, ["claude"]);
+  // An old full copy does not pick up a new shared provider until the copy is removed.
+  const oldCopy = combo(OLD_LIST);
+  assert.equal(
+    resolveFitFirstFreeConfig(oldCopy).zeroAdditionalCostProviders.includes("xai"),
+    false
+  );
+  // A narrowing list with no overlap fails closed (empty), it never falls back to the shared list.
+  assert.deepEqual(
+    resolveFitFirstFreeConfig(combo(["openrouter"])).zeroAdditionalCostProviders,
+    []
+  );
 });
 
 test("adding a provider to the one shared list admits it in every combo at once", () => {
@@ -103,17 +125,17 @@ test("adding a provider to the one shared list admits it in every combo at once"
       zeroAdditionalCostProviders: resolveFitFirstFreeConfig(c).zeroAdditionalCostProviders,
     });
 
-  const combos = [combo(OLD_LIST), combo(OLD_LIST), combo(["claude", "codex"])];
+  const combos = [combo(undefined), combo(undefined), combo(undefined)];
 
   // Before: xai is excluded with the documented reason in the combos that carry the old list.
   __setSharedZeroCostProvidersForTest(null);
-  const before = run(combos[0]);
+  const before = run(combo(OLD_LIST));
   assert.deepEqual(
     before.excluded.map((e: { provider: string; reason: string }) => [e.provider, e.reason]),
     [["xai", "not_verified_zero_additional_cost"]]
   );
 
-  // After one edit to the shared list, all three combos admit xai and none was touched.
+  // After one edit to the shared list, every combo without its own list admits xai.
   __setSharedZeroCostProvidersForTest([...OLD_LIST, "xai"]);
   for (const c of combos) {
     const after = run(c);
@@ -126,12 +148,15 @@ test("adding a provider to the one shared list admits it in every combo at once"
 
 test("removing the shared list restores the per-combo lists", () => {
   __setSharedZeroCostProvidersForTest(["xai"]);
-  assert.deepEqual(resolveFitFirstFreeConfig(combo(OLD_LIST)).zeroAdditionalCostProviders, ["xai"]);
+  assert.deepEqual(resolveFitFirstFreeConfig(combo(undefined)).zeroAdditionalCostProviders, [
+    "xai",
+  ]);
   __setSharedZeroCostProvidersForTest(null);
   assert.deepEqual(
     resolveFitFirstFreeConfig(combo(OLD_LIST)).zeroAdditionalCostProviders,
     OLD_LIST
   );
+  assert.deepEqual(resolveFitFirstFreeConfig(combo(undefined)).zeroAdditionalCostProviders, []);
 });
 
 test("the settings API accepts the shared list and rejects a malformed one", () => {
@@ -153,10 +178,12 @@ test("the cached shared list follows the real settings store, and a clear restor
   await updateSettings({ zeroAdditionalCostProviders: ["Claude", "xai", "xai"] });
   await refreshSharedZeroCostProviders(true);
   assert.deepEqual(getSharedZeroCostProviders(), ["claude", "xai"]);
-  assert.deepEqual(resolveFitFirstFreeConfig(combo(["groq"])).zeroAdditionalCostProviders, [
+  assert.deepEqual(resolveFitFirstFreeConfig(combo(undefined)).zeroAdditionalCostProviders, [
     "claude",
     "xai",
   ]);
+  // A combo's own list only narrows: groq is not on the shared list, so it is not admitted.
+  assert.deepEqual(resolveFitFirstFreeConfig(combo(["groq"])).zeroAdditionalCostProviders, []);
 
   await updateSettings({ zeroAdditionalCostProviders: [] });
   await refreshSharedZeroCostProviders(true);
