@@ -71,9 +71,15 @@ export function getSharedZeroCostProviders(): string[] | null {
  *    limited to its approved subscription pool) but can never widen it.
  */
 export function expandSharedListToken(list: readonly string[]): string[] {
+  const isToken = (item: unknown) =>
+    typeof item === "string" && item.trim().toLowerCase() === SHARED_LIST_TOKEN;
+  // No token: hand the entries back untouched so a combo that does not opt in behaves exactly as
+  // before (no trimming, no lower-casing, non-string entries preserved for the caller's own checks).
+  if (!list.some(isToken)) return [...list];
   const out: string[] = [];
   for (const item of list) {
-    const value = String(item).trim().toLowerCase();
+    if (typeof item !== "string") continue;
+    const value = item.trim().toLowerCase();
     if (!value) continue;
     if (value === SHARED_LIST_TOKEN) out.push(...(sharedList ?? []));
     else out.push(value);
@@ -101,18 +107,28 @@ export function expandComboSharedProviders<T>(combo: T): T {
     !!invariant && typeof invariant === "object" && hasToken(invariant.allowedProviders);
   if (!topLevel && !nested) return combo;
   const copy: Record<string, unknown> = { ...source };
-  if (topLevel) copy.allowedProviders = expandSharedListToken(source.allowedProviders as string[]);
+  // An expansion that comes out empty (no shared list configured) must NOT become [] : readers treat an
+  // empty scope as "unrestricted". Keep the unexpanded token so the scope matches no provider (fail closed).
+  const closed = (expanded: string[]) => (expanded.length > 0 ? expanded : [SHARED_LIST_TOKEN]);
+  if (topLevel)
+    copy.allowedProviders = closed(expandSharedListToken(source.allowedProviders as string[]));
   if (nested && invariant) {
     copy.invariant = {
       ...invariant,
-      allowedProviders: expandSharedListToken(invariant.allowedProviders as string[]),
+      allowedProviders: closed(expandSharedListToken(invariant.allowedProviders as string[])),
     };
   }
   return copy as T;
 }
 
 export function effectiveZeroCostProviders(perComboList: readonly string[]): string[] {
-  const own = expandSharedListToken(perComboList);
+  const own = [
+    ...new Set(
+      expandSharedListToken(perComboList)
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean)
+    ),
+  ];
   if (!sharedList) return own;
   if (own.length === 0) return [...sharedList];
   const shared = new Set(sharedList);
