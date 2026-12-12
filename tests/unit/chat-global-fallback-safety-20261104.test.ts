@@ -27,6 +27,7 @@ const {
 } = await import("../../open-sse/services/combo/routingAttemptSafety.ts");
 const { buildTargetTimeoutRunner } =
   await import("../../open-sse/services/combo/targetTimeoutRunner.ts");
+const { composeAbortSignals } = await import("../../open-sse/utils/composeAbortSignal.ts");
 const { resolveComboSetupConfig, resolveComboTargetTimeoutMsForCombo } =
   await import("../../open-sse/services/comboConfig.ts");
 const { resolveResilienceSettings } = await import("../../src/lib/resilience/settings.ts");
@@ -132,6 +133,7 @@ async function fixture(options: FixtureOptions = {}) {
   const context: any = {
     Date,
     AbortSignal,
+    composeAbortSignals,
     JSON,
     Number,
     createRoutingAttemptGuard,

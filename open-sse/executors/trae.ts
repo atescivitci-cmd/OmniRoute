@@ -1,3 +1,4 @@
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import {
   dispatchRoutingTransportFetch,
   getRoutingTransportSignal,
@@ -238,7 +239,10 @@ export class TraeExecutor extends BaseExecutor {
   async execute({ model, body, stream, credentials, signal, upstreamExtraHeaders }) {
     signal = getRoutingTransportSignal(signal);
     const streamAbort = new AbortController();
-    signal = signal ? AbortSignal.any([signal, streamAbort.signal]) : streamAbort.signal;
+    // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). Disposed on every path
+    // that finishes with the signal; cancel() aborts streamAbort, which detaches it too.
+    const composedSignal = composeAbortSignals([signal, streamAbort.signal]);
+    signal = composedSignal.signal;
     const transportToken = getCurrentRoutingTransportAttempt();
     const headers = this.buildHeaders(credentials as JsonRecord);
     mergeUpstreamExtraHeaders(headers, upstreamExtraHeaders as Record<string, string> | null);
@@ -266,6 +270,7 @@ export class TraeExecutor extends BaseExecutor {
         signal as AbortSignal
       );
     } catch (err) {
+      composedSignal.dispose();
       return {
         response: errResponse(502, err instanceof Error ? err.message : String(err)),
         url: this.base(),
@@ -372,6 +377,8 @@ export class TraeExecutor extends BaseExecutor {
             controller.close();
           } catch (err) {
             controller.error(err);
+          } finally {
+            composedSignal.dispose();
           }
         },
         cancel() {
@@ -423,6 +430,8 @@ export class TraeExecutor extends BaseExecutor {
         headers,
         transformedBody: body,
       };
+    } finally {
+      composedSignal.dispose();
     }
     if (errorEvent) {
       return {

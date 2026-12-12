@@ -5,6 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import translation from "./localBudgetTranslation.cjs";
+import { composeAbortSignals } from "./localComposeAbortSignal.mjs";
 
 const DIR = "/opt/homebrew/lib/node_modules/omniroute/open-sse/services";
 const PYTHON = "/Users/atescivitci/.local/share/uv/tools/headroom-ai/bin/python";
@@ -354,8 +355,10 @@ export async function guardedLocalFetch(
     }
     if (stopReason) abort.abort();
   }, interval);
+  // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12); disposed in finally.
+  const composed = composeAbortSignals([init.signal, abort.signal]);
   try {
-    const signal = init.signal ? AbortSignal.any([init.signal, abort.signal]) : abort.signal;
+    const signal = composed.signal;
     signal.throwIfAborted();
     transportEntered = true;
     const response = await fetcher(url, { ...init, signal });
@@ -391,5 +394,6 @@ export async function guardedLocalFetch(
     throw failure;
   } finally {
     cancel(timer);
+    composed.dispose();
   }
 }
