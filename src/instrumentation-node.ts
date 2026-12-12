@@ -647,6 +647,14 @@ export async function registerNodejs(): Promise<void> {
           console.warn("[STARTUP] backup schedule job failed to start (non-fatal):", msg);
         }),
 
+      // Heap-growth log line every HEAP_MONITOR_INTERVAL_MS (default off, floor 10 s). Never fatal.
+      import("@omniroute/open-sse/utils/heapMonitor.ts")
+        .then((m) => m.startHeapMonitor())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] heap monitor failed to start (non-fatal):", msg);
+        }),
+
       // Real-time dashboard WebSocket daemon (port 20132): powers Combo Studio Live,
       // the Home live-pulse, and Live Compression. Side-effect import triggers the
       // flag-gated auto-start (OMNIROUTE_ENABLE_LIVE_WS, default ON).

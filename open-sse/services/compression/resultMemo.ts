@@ -4,6 +4,17 @@ import type { CompressionConfig, CompressionMode, CompressionResult } from "./ty
 export const MEMO_CAP = 5_000;
 
 const memoMap = new Map<string, CompressionResult>();
+// Serialized size of each stored entry, to enforce COMPRESSION_MEMO_MAX_BYTES (gateway-heap,
+// 2026-12-12). MEMO_CAP bounds the ENTRY count only, and every entry is a full compressed request
+// body, so 5000 entries of 0.5 to 3 MB could pin gigabytes. The byte cap is opt-in: unset or 0
+// keeps the previous count-only behaviour exactly.
+const memoSizes = new Map<string, number>();
+let memoBytes = 0;
+
+export function resolveMemoMaxBytes(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.COMPRESSION_MEMO_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
 
 // Opt-IN whitelist (NOT opt-out): cache only engines proven pure + STATELESS across
 // requests. Excluded on purpose: `ccr` and `session-dedup` write to the cross-request
@@ -83,14 +94,44 @@ function usesVisionDependentEngine(mode: CompressionMode, config?: CompressionCo
   return false;
 }
 
-function boundedSet(key: string, value: CompressionResult): void {
-  if (!memoMap.has(key) && memoMap.size >= MEMO_CAP) {
-    const firstKey = memoMap.keys().next().value;
-    if (firstKey !== undefined) {
-      memoMap.delete(firstKey);
+function dropEntry(key: string): void {
+  memoMap.delete(key);
+  memoBytes -= memoSizes.get(key) ?? 0;
+  memoSizes.delete(key);
+}
+
+function boundedSet(key: string, value: CompressionResult, size: number): void {
+  const maxBytes = resolveMemoMaxBytes();
+  if (maxBytes <= 0) {
+    // Byte cap unset: identical to the previous count-only behaviour. A re-store of an existing
+    // key keeps its Map position (no delete), and eviction only happens for a NEW key at the cap.
+    if (!memoMap.has(key) && memoMap.size >= MEMO_CAP) {
+      const firstKey = memoMap.keys().next().value;
+      if (firstKey !== undefined) dropEntry(firstKey);
     }
+    memoBytes += size - (memoSizes.get(key) ?? 0);
+    memoMap.set(key, value);
+    memoSizes.set(key, size);
+    return;
+  }
+  if (size > maxBytes) {
+    // One entry larger than the whole budget is never kept (and replaces nothing).
+    if (memoMap.has(key)) dropEntry(key);
+    return;
+  }
+  if (memoMap.has(key)) dropEntry(key);
+  if (memoMap.size >= MEMO_CAP) {
+    const firstKey = memoMap.keys().next().value;
+    if (firstKey !== undefined) dropEntry(firstKey);
+  }
+  while (memoBytes + size > maxBytes && memoMap.size > 0) {
+    const oldest = memoMap.keys().next().value;
+    if (oldest === undefined) break;
+    dropEntry(oldest);
   }
   memoMap.set(key, value);
+  memoSizes.set(key, size);
+  memoBytes += size;
 }
 
 export function memoLookup(key: string): CompressionResult | null {
@@ -104,10 +145,18 @@ export function memoStore(key: string, result: CompressionResult): void {
   // Clone on STORE too (memoLookup already clones on read). Storing the caller's live
   // object would let a later mutation of it (e.g. an async engine holding a sub-ref)
   // corrupt the cached entry. Both ends isolated ⇒ the cache is immutable once stored.
-  boundedSet(key, JSON.parse(JSON.stringify(result)) as CompressionResult);
+  const json = JSON.stringify(result);
+  boundedSet(key, JSON.parse(json) as CompressionResult, json.length);
+}
+
+/** Current stored size in serialized characters (for tests and diagnostics). */
+export function memoStoreStats(): { entries: number; bytes: number } {
+  return { entries: memoMap.size, bytes: memoBytes };
 }
 
 /** For tests only — clears the in-process memo store. */
 export function clearMemoStore(): void {
   memoMap.clear();
+  memoSizes.clear();
+  memoBytes = 0;
 }

@@ -156,7 +156,7 @@ import {
   resolveMemoryOwnerId,
 } from "./chatCore/memoryExtraction.ts";
 import { CORS_HEADERS } from "../utils/cors.ts";
-import { checkHeapPressureGuard } from "../utils/heapPressure.ts";
+import { checkHeapPressureGuardWithRecovery } from "../utils/heapPressure.ts";
 import { normalizeHeaders } from "../utils/headers.ts";
 import { resolveChatCoreRequestFormat } from "./chatCore/requestFormat.ts";
 import { resolveChatCoreTargetFormat } from "./chatCore/targetFormat.ts";
@@ -501,6 +501,7 @@ import {
 // 200MB that sat below the app's own ~260MB baseline and rejected every request.
 
 import { isSmallEnoughForSemanticCache } from "../utils/estimateSize.ts";
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -581,11 +582,12 @@ async function handleChatCoreRequest({
     : null;
 
   // ── Memory pressure guard ────────────────────────────────────────────
-  // Reject early if V8 heap is already near the 256MB limit. Prevents
-  // cascading OOM when many large-context requests arrive concurrently.
+  // Reject early if V8 heap is above the shed threshold (85% of the V8 ceiling, see heapPressure.ts).
+  // Prevents cascading OOM when many large-context requests arrive concurrently. With
+  // HEAP_GUARD_RECLAIM=1 it first tries one rate-limited full GC; unset it behaves as before.
   try {
     const heapUsedMB = process.memoryUsage().heapUsed / (1024 * 1024);
-    const heapGuard = checkHeapPressureGuard(heapUsedMB);
+    const heapGuard = checkHeapPressureGuardWithRecovery(heapUsedMB);
     if (heapGuard) return heapGuard;
   } catch {
     /* memoryUsage() never throws */
@@ -3305,8 +3307,10 @@ async function handleChatCoreRequest({
                     executor,
                     provider,
                     model: modelToCall,
+                    // composeAbortSignals, not AbortSignal.any: the native composite kept the whole
+                    // request body reachable after the request (gateway-heap, 2026-12-12).
                     signal: stallSignal
-                      ? AbortSignal.any([streamController.signal, stallSignal])
+                      ? composeAbortSignals([streamController.signal, stallSignal]).signal
                       : streamController.signal,
                     // A streaming client consumes the body live, so its disconnect must reach the
                     // upstream. A non-streaming request reads the body here and still wants the
