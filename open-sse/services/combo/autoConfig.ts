@@ -60,8 +60,8 @@ export function parseAutoConfig(combo: ComboLike, eligibleTargets: ResolvedCombo
     typeof autoConfigSource.modePack === "string" ? autoConfigSource.modePack : undefined;
   const selectionPolicy: "fit-first-free" | undefined =
     autoConfigSource.selectionPolicy === "fit-first-free" ? "fit-first-free" : undefined;
-  // One shared list (global setting) wins when configured; otherwise this combo's own list is
-  // used exactly as before.
+  // The shared list (global setting) bounds this combo when configured; the combo's own list
+  // can only narrow it. With no shared list the combo's own list is used exactly as before.
   const zeroAdditionalCostProviders = effectiveZeroCostProviders(
     Array.isArray(autoConfigSource.zeroAdditionalCostProviders)
       ? autoConfigSource.zeroAdditionalCostProviders.filter(
