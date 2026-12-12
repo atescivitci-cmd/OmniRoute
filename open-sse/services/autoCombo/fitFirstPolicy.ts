@@ -24,6 +24,7 @@ import {
 } from "./candidateProvenance.ts";
 import { classifyToolContinuation } from "./toolContinuation.ts";
 import { createHash } from "node:crypto";
+import { effectiveZeroCostProviders } from "./sharedZeroCostProviders.ts";
 import { localFallbackTier } from "./localFallbackPolicy.ts";
 import { noThinkingIntent, noThinkingHandling } from "../reasoningEffortCompatibility.ts";
 
@@ -309,8 +310,9 @@ export function resolveFitFirstFreeConfig(combo: ComboLike): {
 } {
   const source = autoConfigSource(combo);
   const enabled = source.selectionPolicy === FIT_FIRST_FREE_POLICY;
-  const zeroAdditionalCostProviders = stringArray(source.zeroAdditionalCostProviders).map(
-    (provider) => provider.toLowerCase()
+  // One shared list wins when configured; otherwise this combo's own list is used unchanged.
+  const zeroAdditionalCostProviders = effectiveZeroCostProviders(
+    stringArray(source.zeroAdditionalCostProviders)
   );
   return {
     enabled,

@@ -1,0 +1,103 @@
+/**
+ * One shared zero-additional-cost provider list for every auto combo.
+ *
+ * Before this module each combo kept its own copy of `config.zeroAdditionalCostProviders`
+ * (about 14 copies of the same names), so adding a provider meant editing every combo and a
+ * missed copy silently kept the provider out of fit-first-free selection
+ * (reason `not_verified_zero_additional_cost`).
+ *
+ * The shared list is the global setting `zeroAdditionalCostProviders` (settings namespace).
+ *
+ * Semantics (backwards compatible by construction):
+ *  - shared list set and non-empty -> it is the ONLY list every combo checks; per-combo
+ *    `zeroAdditionalCostProviders` values are ignored.
+ *  - shared list unset or empty    -> each combo keeps using its own list, exactly as before.
+ * So deploying the code changes nothing until the shared list is written, and removing the
+ * shared list restores the old per-combo behaviour.
+ *
+ * Several readers are synchronous (`resolveFitFirstFreeConfig`), so the list is cached in
+ * memory and refreshed from the settings store: every request that reaches
+ * `resolveAutoStrategy` awaits a refresh bounded by a short TTL, and a background timer keeps
+ * it fresh for the other paths. A failed read keeps the last good value (it never empties the
+ * list), so a settings hiccup cannot make every provider look "not verified".
+ */
+
+// The settings store is imported lazily so pure policy modules that only need
+// `effectiveZeroCostProviders` do not pull the database layer into their import graph.
+
+export const SHARED_ZERO_COST_SETTING_KEY = "zeroAdditionalCostProviders";
+
+const REFRESH_TTL_MS = 2_000;
+const BACKGROUND_REFRESH_MS = 10_000;
+
+let sharedList: string[] | null = null;
+let lastRefreshAt = 0;
+let inFlight: Promise<void> | null = null;
+let timer: ReturnType<typeof setInterval> | null = null;
+
+export function normalizeProviderList(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const cleaned = [
+    ...new Set(
+      value
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim().toLowerCase())
+        .filter((item) => item.length > 0)
+    ),
+  ];
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** The shared list, or null when none is configured (combos then use their own lists). */
+export function getSharedZeroCostProviders(): string[] | null {
+  return sharedList;
+}
+
+/**
+ * The list a combo must check. Shared list wins when present; otherwise the combo's own list
+ * is used unchanged (lower-cased, de-duplicated).
+ */
+export function effectiveZeroCostProviders(perComboList: readonly string[]): string[] {
+  if (sharedList) return [...sharedList];
+  return [...new Set(perComboList.map((p) => p.trim().toLowerCase()).filter(Boolean))];
+}
+
+async function readFromSettings(): Promise<void> {
+  try {
+    const { getSettings } = await import("@/lib/db/settings");
+    const settings = (await getSettings()) as Record<string, unknown>;
+    // Only a successful read may change the cache. An absent or empty value is a real
+    // "not configured" answer and clears it; a thrown read leaves the last good value alone.
+    sharedList = normalizeProviderList(settings[SHARED_ZERO_COST_SETTING_KEY]);
+    lastRefreshAt = Date.now();
+  } catch {
+    // keep last good value
+  }
+}
+
+function startBackgroundRefresh(): void {
+  if (timer) return;
+  timer = setInterval(() => {
+    void refreshSharedZeroCostProviders(true);
+  }, BACKGROUND_REFRESH_MS);
+  // Never keep the process alive just for this timer.
+  (timer as { unref?: () => void }).unref?.();
+}
+
+/** Refresh the cached list from settings. Cheap when called within the TTL. */
+export async function refreshSharedZeroCostProviders(force = false): Promise<void> {
+  startBackgroundRefresh();
+  if (!force && Date.now() - lastRefreshAt < REFRESH_TTL_MS) return;
+  if (!inFlight) {
+    inFlight = readFromSettings().finally(() => {
+      inFlight = null;
+    });
+  }
+  await inFlight;
+}
+
+/** Test hook: set or clear the cached shared list without touching the settings store. */
+export function __setSharedZeroCostProvidersForTest(value: string[] | null): void {
+  sharedList = value === null ? null : normalizeProviderList(value);
+  lastRefreshAt = Date.now() + 60_000;
+}
