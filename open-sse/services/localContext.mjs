@@ -1,3 +1,4 @@
+import { composeAbortSignals } from "./localComposeAbortSignal.mjs";
 // Capacity comes only from the configured loopback Ollama server's resident
 // model metadata. Never infer resource admission from a model's advertised max.
 export const LOCAL_MODEL = "qwen3.6:35b-a3b";
@@ -88,9 +89,10 @@ export async function readResidentCapacity(origin = DEFAULT_LOCAL_ORIGIN, fetche
   signal?.throwIfAborted();
   const safeOrigin = loopbackOrigin(origin);
   let response, data;
+  // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12); disposed in finally.
+  const composed = composeAbortSignals([signal, AbortSignal.timeout(RESIDENT_METADATA_BUDGET_MS)]);
   try {
-    const timeout = AbortSignal.timeout(RESIDENT_METADATA_BUDGET_MS);
-    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const requestSignal = composed.signal;
     response = await fetcher(safeOrigin + "/api/ps", {
       method: "GET",
       cache: "no-store",
@@ -105,6 +107,8 @@ export async function readResidentCapacity(origin = DEFAULT_LOCAL_ORIGIN, fetche
     throw capacityUnavailable(
       error?.name === "TimeoutError" ? "resident_metadata_timeout" : "resident_metadata_unavailable"
     );
+  } finally {
+    composed.dispose();
   }
   signal?.throwIfAborted();
   if (!Array.isArray(data?.models)) throw capacityUnavailable("invalid_resident_metadata");
@@ -178,7 +182,9 @@ export async function waitForResidentCapacity(
   const started = now();
   if (!Number.isFinite(started)) throw capacityUnavailable("resident_metadata_clock_invalid");
   const deadline = new AbortController();
-  const requestSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12); disposed in finally.
+  const composed = composeAbortSignals([signal, deadline.signal]);
+  const requestSignal = composed.signal;
   const timer = setTimeout(
     () => deadline.abort(new DOMException("Resident metadata deadline", "TimeoutError")),
     budgetMs
@@ -222,6 +228,7 @@ export async function waitForResidentCapacity(
     throw error;
   } finally {
     clearTimeout(timer);
+    composed.dispose();
   }
 }
 export function assertSameCapacity(planned, current) {

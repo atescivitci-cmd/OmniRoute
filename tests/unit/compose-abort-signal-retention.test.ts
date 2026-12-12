@@ -65,10 +65,11 @@ describe("composeAbortSignals retention (gateway-heap behavioural gate)", () => 
 });
 
 describe("no native AbortSignal.any on the measured leaking site (gateway-heap)", () => {
-  // Only chatCore's per-attempt composite was measured to retain request bodies
+  // chatCore's per-attempt composite is the site measured to retain request bodies
   // (scripts/perf/gateway-heap-growth.ts --combo --deadline-aware --client-abort: ~5.7 MiB per
-  // 1 MiB request native, ~0.05 composed). The other AbortSignal.any call sites were measured clean
-  // or are not reachable on the default request path, so they are deliberately left native.
+  // 1 MiB request native, ~0.05 composed). Every other call site was converted too
+  // (gateway-abort-sites, 2026-12-12); tests/unit/compose-abort-signal-sites.test.ts holds the
+  // repo-wide guard. This stays as the chatCore-specific pin.
   const files = ["open-sse/handlers/chatCore.ts"];
   for (const f of files) {
     it(`${f} uses composeAbortSignals`, () => {

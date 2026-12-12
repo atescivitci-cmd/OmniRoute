@@ -8,6 +8,7 @@ import {
   parseOutboundUrl,
 } from "@/shared/network/outboundUrlGuard";
 import { getProviderOutboundGuard } from "@/shared/network/outboundUrlGuardPolicy";
+import { composeAbortSignals } from "@omniroute/open-sse/utils/composeAbortSignal.ts";
 
 const DEFAULT_MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS = 3;
@@ -121,10 +122,9 @@ export function createPinnedFetch(address: string, family: number): typeof fetch
     }
   }) as typeof fetch;
 }
+// composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). The caller disposes it.
 function combineSignals(signal: AbortSignal | undefined, timeoutMs: number) {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  if (!signal) return timeoutSignal;
-  return AbortSignal.any([signal, timeoutSignal]);
+  return composeAbortSignals([signal, AbortSignal.timeout(timeoutMs)]);
 }
 
 async function readResponseBuffer(response: Response, maxBytes: number) {
@@ -178,47 +178,50 @@ export async function fetchRemoteImage(
   const guard = options.guard ?? getProviderOutboundGuard();
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_REMOTE_IMAGE_BYTES;
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const signal = combineSignals(options.signal, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const composed = combineSignals(options.signal, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const signal = composed.signal;
   const lookup = options.lookup ?? defaultLookup;
+  try {
+    let currentUrl = validateRemoteImageUrl(input, guard);
+    for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
+      // DNS-rebinding guard: validate every hop's hostname against its resolved
+      // IPs before issuing the request (GHSA-cmhj-wh2f-9cgx).
+      const addresses = await assertHostnameResolvesPublic(currentUrl, guard, lookup);
+      const fetchImpl =
+        injectedFetch ??
+        (pinDns && addresses.length
+          ? createPinnedFetch(addresses[0].address, addresses[0].family)
+          : fetch);
+      const response = await fetchImpl(currentUrl.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal,
+      });
 
-  let currentUrl = validateRemoteImageUrl(input, guard);
-  for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
-    // DNS-rebinding guard: validate every hop's hostname against its resolved
-    // IPs before issuing the request (GHSA-cmhj-wh2f-9cgx).
-    const addresses = await assertHostnameResolvesPublic(currentUrl, guard, lookup);
-    const fetchImpl =
-      injectedFetch ??
-      (pinDns && addresses.length
-        ? createPinnedFetch(addresses[0].address, addresses[0].family)
-        : fetch);
-    const response = await fetchImpl(currentUrl.toString(), {
-      method: "GET",
-      redirect: "manual",
-      signal,
-    });
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      if (!location) {
-        throw new Error(`Remote image redirect missing Location header (${response.status})`);
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) {
+          throw new Error(`Remote image redirect missing Location header (${response.status})`);
+        }
+        if (redirectCount >= maxRedirects) {
+          throw new Error(`Remote image exceeded ${maxRedirects} redirect limit`);
+        }
+        currentUrl = validateRemoteImageUrl(new URL(location, currentUrl), guard);
+        continue;
       }
-      if (redirectCount >= maxRedirects) {
-        throw new Error(`Remote image exceeded ${maxRedirects} redirect limit`);
+
+      if (!response.ok) {
+        throw new Error(`Remote image fetch error ${response.status}`);
       }
-      currentUrl = validateRemoteImageUrl(new URL(location, currentUrl), guard);
-      continue;
-    }
 
-    if (!response.ok) {
-      throw new Error(`Remote image fetch error ${response.status}`);
+      return {
+        buffer: await readResponseBuffer(response, maxBytes),
+        contentType: response.headers.get("content-type") || "application/octet-stream",
+        url: currentUrl.toString(),
+      };
     }
-
-    return {
-      buffer: await readResponseBuffer(response, maxBytes),
-      contentType: response.headers.get("content-type") || "application/octet-stream",
-      url: currentUrl.toString(),
-    };
+    throw new Error(`Remote image exceeded ${maxRedirects} redirect limit`);
+  } finally {
+    composed.dispose();
   }
-
-  throw new Error(`Remote image exceeded ${maxRedirects} redirect limit`);
 }

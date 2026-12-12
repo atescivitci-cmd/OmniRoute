@@ -1,3 +1,4 @@
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import {
   createRoutingAttemptGuard,
   isKeyLimitRefusal,
@@ -986,7 +987,9 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
   const response = await buildTargetTimeoutRunner({
     comboTargetTimeoutMs: 0,
     deadlineMs: guard.deadline(),
-    signal: AbortSignal.any([options.signal, guard.signal()].filter(Boolean) as AbortSignal[]),
+    // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). No dispose: the signal
+    // governs the response body too, which outlives this call.
+    signal: composeAbortSignals([options.signal, guard.signal()]).signal,
     log: options.log,
     handleSingleModel: (_body, _model, target) =>
       handleComboChatRemote({ ...options, signal: target?.modelAbortSignal }),

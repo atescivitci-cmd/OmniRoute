@@ -1,3 +1,4 @@
+import { composeAbortSignals } from "../../utils/composeAbortSignal.ts";
 import type { HandleSingleModel, SingleModelTarget } from "./types.ts";
 import { createHash } from "node:crypto";
 import { getNativeDeadlineAt } from "../../utils/nativeDeadlineContext.ts";
@@ -663,10 +664,10 @@ export function createRoutingAttemptGuard(options: {
         body,
         limit,
         sharedBudget: budget,
+        // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). No dispose: a forked
+        // guard has no end-of-life hook, and its signal governs response bodies that outlive it.
         signal: signal
-          ? AbortSignal.any(
-              [options.signal, budget.signal, signal].filter(Boolean) as AbortSignal[]
-            )
+          ? composeAbortSignals([options.signal, budget.signal, signal]).signal
           : options.signal,
         hooks: {
           beforeAttempt: () => options.hooks?.beforeAttempt?.() ?? hooks.beforeAttempt?.() ?? null,
@@ -1254,15 +1255,16 @@ export class RoutingStageScope {
     this.dispatch = async (body, model, target) => {
       const permit = this.permit(target, body, model);
       if (!permit) return this.fail("stage_identity_missing");
-      const signals = [
-        this.owner.signal(),
-        target?.modelAbortSignal,
-        this.controller.signal,
-        permit.lease.controller.signal,
-      ].filter(Boolean) as AbortSignal[];
+      // No dispose (here and in call()/branch()): the composite governs the attempt's response body,
+      // which outlives these calls; it dies with its source signals.
       return permit.lease.run(body, model, {
         ...target,
-        modelAbortSignal: AbortSignal.any(signals),
+        modelAbortSignal: composeAbortSignals([
+          this.owner.signal(),
+          target?.modelAbortSignal,
+          this.controller.signal,
+          permit.lease.controller.signal,
+        ]).signal,
       } as SingleModelTarget);
     };
     owners.set(this.dispatch, owner);
@@ -1434,14 +1436,12 @@ export class RoutingStageScope {
       this.owner.signal()?.throwIfAborted();
       const stageTarget: SingleModelTarget & { [STAGE_CALL]: StagePermit } = {
         ...target,
-        modelAbortSignal: AbortSignal.any(
-          [
-            this.owner.signal(),
-            target?.modelAbortSignal,
-            this.controller.signal,
-            lease.controller.signal,
-          ].filter(Boolean) as AbortSignal[]
-        ),
+        modelAbortSignal: composeAbortSignals([
+          this.owner.signal(),
+          target?.modelAbortSignal,
+          this.controller.signal,
+          lease.controller.signal,
+        ]).signal,
         [STAGE_CALL]: permit,
       };
       const response = await handle(body, model, stageTarget);
@@ -1486,14 +1486,12 @@ export class RoutingStageScope {
     if (permit.lease.branchUsed) return this.fail("stage_reentry_blocked");
     permit.lease.branchUsed = true;
     const lease = permit.lease;
-    const signal = AbortSignal.any(
-      [
-        this.owner.signal(),
-        target?.modelAbortSignal,
-        this.controller.signal,
-        lease.controller.signal,
-      ].filter(Boolean) as AbortSignal[]
-    );
+    const signal = composeAbortSignals([
+      this.owner.signal(),
+      target?.modelAbortSignal,
+      this.controller.signal,
+      lease.controller.signal,
+    ]).signal;
     const child = lease.guard.fork(
       body,
       100,

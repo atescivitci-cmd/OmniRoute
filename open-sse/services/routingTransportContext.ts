@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import { isUpstreamStalledError } from "../handlers/chatCore/upstreamStall.ts";
 
 // Created only by trusted routing code. A body/header cannot manufacture a token.
@@ -336,7 +337,11 @@ export function getRoutingTransportSignal(
   const owned = token ? states.get(token)?.signal : undefined;
   const signals = [owned, signal].filter((entry): entry is AbortSignal => !!entry);
   if (signals.length === 0) return undefined;
-  return signals.length === 1 || signals[0] === signals[1] ? signals[0] : AbortSignal.any(signals);
+  // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). No dispose: the caller
+  // owns the returned signal's lifetime and this function has no end-of-life hook.
+  return signals.length === 1 || signals[0] === signals[1]
+    ? signals[0]
+    : composeAbortSignals(signals).signal;
 }
 
 /** Keep late body failures bound to the original attempt, including after ALS return. */

@@ -1,3 +1,4 @@
+import { composeAbortSignals } from "../utils/composeAbortSignal.ts";
 import {
   dispatchRoutingTransportFetch,
   hasRoutingTransportAttempt,
@@ -403,6 +404,7 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
     _credentials: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<boolean> {
+    let composed: ReturnType<typeof composeAbortSignals> | null = null;
     try {
       const controller = new AbortController();
       const ddgTestMs = FETCH_TIMEOUT_MS;
@@ -412,9 +414,9 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
         controller.abort(err);
       }, ddgTestMs);
 
-      const mergedSignal = signal
-        ? AbortSignal.any([signal, controller.signal])
-        : controller.signal;
+      // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12).
+      composed = composeAbortSignals([signal, controller.signal]);
+      const mergedSignal = composed.signal;
 
       const resp = await fetch(STATUS_URL, {
         method: "GET",
@@ -435,6 +437,8 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
       );
     } catch {
       return false;
+    } finally {
+      composed?.dispose();
     }
   }
 
@@ -533,9 +537,9 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
         err.name = "TimeoutError";
         controller.abort(err);
       }, ddgExecMs);
-      const mergedSignal = signal
-        ? AbortSignal.any([signal, controller.signal])
-        : controller.signal;
+      // composeAbortSignals, not AbortSignal.any (gateway-heap, 2026-12-12). Not disposed: the chat
+      // body is consumed after this method returns and must keep seeing the caller's abort.
+      const mergedSignal = composeAbortSignals([signal, controller.signal]).signal;
 
       const sendChat = async (vqdHeaders: DuckDuckGoAuthHeaders): Promise<Response> => {
         const payload = buildDuckDuckGoPayload(upstreamModel, messages);
