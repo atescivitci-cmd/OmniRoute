@@ -30,6 +30,7 @@ import type {
 import { extractSessionAffinityKey } from "@/sse/services/auth";
 import { DEFAULT_INTENT_CONFIG, type IntentClassifierConfig } from "../intentClassifier.ts";
 import { getTaskFitness } from "../autoCombo/taskFitness.ts";
+import { expandSharedListToken } from "../autoCombo/sharedZeroCostProviders.ts";
 import {
   calculateFactors,
   calculateScore,
@@ -471,10 +472,12 @@ export async function expandAutoComboCandidatePool(
     Array.isArray(value)
       ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
       : [];
-  const allowedProviders = new Set([
-    ...strings(combo?.allowedProviders),
-    ...strings(invariant.allowedProviders),
-  ]);
+  const allowedProviders = new Set(
+    expandSharedListToken([
+      ...strings(combo?.allowedProviders),
+      ...strings(invariant.allowedProviders),
+    ])
+  );
   if (modelFreeAuto && allowedProviders.size === 0) return eligibleTargets;
 
   try {
