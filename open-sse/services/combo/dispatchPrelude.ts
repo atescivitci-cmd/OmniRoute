@@ -31,6 +31,7 @@ import {
   inferRequiredCapabilities,
   resolveFitFirstFreeConfig,
 } from "../autoCombo/fitFirstPolicy.ts";
+import { expandSharedListToken } from "../autoCombo/sharedZeroCostProviders.ts";
 import { getResolvedModelCapabilities, supportsToolCalling } from "../modelCapabilities.ts";
 import type { resolveComboSetupConfig } from "../comboConfig.ts";
 import { clampComboDepth, MAX_GLOBAL_ATTEMPTS, resolveDelayMs } from "./comboPredicates.ts";
@@ -323,10 +324,12 @@ export async function pinIsEligibleForCombo(args: {
       Array.isArray(value)
         ? value.filter((item): item is string => typeof item === "string" && item.length > 0)
         : [];
-    const allowedProviders = new Set([
-      ...strings(combo.allowedProviders),
-      ...strings(invariant.allowedProviders),
-    ]);
+    const allowedProviders = new Set(
+      expandSharedListToken([
+        ...strings(combo.allowedProviders),
+        ...strings(invariant.allowedProviders),
+      ])
+    );
     const provider = parsedPin.provider;
     if (!provider || !allowedProviders.has(provider) || !isModelAvailable) return false;
     try {

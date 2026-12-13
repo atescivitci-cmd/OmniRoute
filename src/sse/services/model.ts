@@ -15,6 +15,11 @@ import {
   splitSyncedEffortSuffix,
 } from "@omniroute/open-sse/services/model.ts";
 import { REGISTRY } from "@omniroute/open-sse/config/providerRegistry.ts";
+import {
+  expandComboSharedProviders,
+  expandSharedListToken,
+  refreshSharedZeroCostProviders,
+} from "@omniroute/open-sse/services/autoCombo/sharedZeroCostProviders.ts";
 
 export { parseModel };
 
@@ -369,10 +374,11 @@ export function isResolvableCombo(combo: any): boolean {
     combo.invariant && typeof combo.invariant === "object" && !Array.isArray(combo.invariant)
       ? combo.invariant
       : {};
-  const allowedProviders = [
+  // A "@shared" entry expands from the in-memory shared list; callers (getCombo) refresh it first.
+  const allowedProviders = expandSharedListToken([
     ...(Array.isArray(combo.allowedProviders) ? combo.allowedProviders : []),
     ...(Array.isArray(invariant.allowedProviders) ? invariant.allowedProviders : []),
-  ];
+  ]);
   return allowedProviders.some(
     (provider) => typeof provider === "string" && provider.trim().length > 0
   );
@@ -383,6 +389,12 @@ export function isResolvableCombo(combo: any): boolean {
  * @returns {Promise<Object|null>} Full combo object or null if not a combo
  */
 export async function getCombo(modelStr) {
+  await refreshSharedZeroCostProviders();
+  const resolved = await getComboUnexpanded(modelStr);
+  return resolved ? expandComboSharedProviders(resolved) : resolved;
+}
+
+async function getComboUnexpanded(modelStr) {
   // Try exact match first (supports combos actually named "combo/ANY")
   let combo = await getComboByName(modelStr);
   if (isResolvableCombo(combo)) {
