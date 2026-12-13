@@ -10,6 +10,23 @@
 export const USAGE_SOURCE_ROUTING_CANARY = "routing-canary";
 
 /**
+ * Sources an API key may stamp on ALL of its own requests (the per-key `usageSource` setting).
+ * Only the existing probe tag is allowed: a key can mark its traffic as probe traffic, it cannot
+ * invent a new provenance. Reports and the selector's evidence filter treat those rows exactly
+ * like the canary's own rows.
+ */
+export const API_KEY_USAGE_SOURCES = [USAGE_SOURCE_ROUTING_CANARY] as const;
+
+export type ApiKeyUsageSource = (typeof API_KEY_USAGE_SOURCES)[number];
+
+/** Narrow an unknown stored or submitted value to an allowed per-key usage source, else null. */
+export function parseApiKeyUsageSource(value: unknown): ApiKeyUsageSource | null {
+  return typeof value === "string" && (API_KEY_USAGE_SOURCES as readonly string[]).includes(value)
+    ? (value as ApiKeyUsageSource)
+    : null;
+}
+
+/**
  * SQL predicate that keeps ordinary traffic and drops canary probes. Use it in report queries
  * that describe what clients asked for. Do NOT use it where the rows are real consumption of a
  * provider quota or spend, nor in the selector's latency evidence, which needs the probe rows.

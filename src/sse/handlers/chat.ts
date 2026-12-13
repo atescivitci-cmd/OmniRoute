@@ -106,7 +106,9 @@ import { createHookContext, runHooks, initPreRequestRegistry } from "@/lib/middl
 import { rejectPeerRequest } from "@/shared/resilience/peerRouting";
 import { deleteHandoff, getHandoff } from "@/lib/db/contextHandoffs";
 import { updateCombo } from "@/lib/db/combos";
-import { isModelAllowedForKey } from "@/lib/db/apiKeys";
+import { getApiKeyMetadata, isModelAllowedForKey } from "@/lib/db/apiKeys";
+import { getUsageSource, runWithUsageSource } from "@/lib/usage/usageSourceContext";
+import { parseApiKeyUsageSource } from "@/shared/constants/usageSource";
 import { promoteSuccessfulComboModel } from "@/lib/combos/autoPromote";
 import { ComboInvariantError, validateComboInvariant } from "@/lib/combos/invariants";
 import {
@@ -295,11 +297,46 @@ const comboPromoteDeps = { updateCombo, info: log.info, warn: log.warn };
 export { shouldTripProviderBreakerForResult } from "./chatPredicates";
 
 /**
+ * The usage source the request's API key stamps on its rows, or null for ordinary traffic. Read
+ * from the key metadata the policy check reads anyway (cached, invalidated on key writes). Never
+ * throws: a lookup failure must not change how the request is served, only leave it untagged.
+ */
+async function resolveKeyUsageSource(request: any): Promise<string | null> {
+  try {
+    const apiKey = extractApiKey(request);
+    if (!apiKey) return null;
+    const meta = await getApiKeyMetadata(apiKey);
+    return parseApiKeyUsageSource(meta?.usageSource);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Handle chat completion request
  * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
  * Format detection and translation handled by translator
+ *
+ * A key marked with a usage source (per-key `usageSource` setting) has the whole request run
+ * inside that usage source, so every usage_history / call_logs row it writes (success, failure,
+ * stream cut, abort, rejection) is tagged through the same request-scoped context the routing
+ * canary uses. This changes only the label of the rows: routing, caps and billing are untouched.
+ * A request already inside a source (the canary's own probe) keeps it.
  */
 export async function handleChat(
+  request: any,
+  clientRawRequest: any = null,
+  preParsedBody: any = null,
+  correlationId?: string
+) {
+  const keySource = getUsageSource() ? null : await resolveKeyUsageSource(request);
+  if (!keySource) return handleChatRequest(request, clientRawRequest, preParsedBody, correlationId);
+  return runWithUsageSource(keySource, () =>
+    handleChatRequest(request, clientRawRequest, preParsedBody, correlationId)
+  );
+}
+
+async function handleChatRequest(
   request: any,
   clientRawRequest: any = null,
   preParsedBody: any = null,

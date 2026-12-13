@@ -49,6 +49,13 @@ import {
   parseChaosModeEnabled,
 } from "./apiKeys/rowParsers";
 import type { AccessSchedule, RateLimitRule } from "./apiKeys/types";
+import {
+  deleteApiKeyUsageSource,
+  getAllApiKeyUsageSources,
+  getApiKeyUsageSource,
+  setApiKeyUsageSource,
+} from "./apiKeyUsageSource";
+import { parseApiKeyUsageSource, type ApiKeyUsageSource } from "@/shared/constants/usageSource";
 
 // ──────────────── Performance Optimizations ────────────────
 
@@ -100,6 +107,8 @@ interface ApiKeyMetadata {
   dailyUsageLimitUsd: number | null;
   weeklyUsageLimitUsd: number | null;
   chaosModeEnabled: boolean;
+  /** Source stamped on every usage row this key writes (null = ordinary traffic). */
+  usageSource: ApiKeyUsageSource | null;
 }
 
 interface ApiKeyRow extends JsonRecord {
@@ -188,6 +197,7 @@ interface ApiKeyView extends JsonRecord {
   dailyUsageLimitUsd?: number | null;
   weeklyUsageLimitUsd?: number | null;
   chaosModeEnabled?: boolean;
+  usageSource?: ApiKeyUsageSource | null;
 }
 
 // LRU cache for API key validation (valid keys only)
@@ -441,6 +451,7 @@ function getPreparedStatements(db: ApiKeysDbLike): ApiKeysStatements {
 
 export async function getApiKeys(limit?: number, offset?: number) {
   const db = getDbInstance() as ApiKeysDbLike;
+  const usageSources = getAllApiKeyUsageSources();
   let rows: ApiKeyRow[];
   if (limit !== undefined) {
     const sql = "SELECT * FROM api_keys ORDER BY created_at LIMIT ? OFFSET ?";
@@ -470,6 +481,8 @@ export async function getApiKeys(limit?: number, offset?: number) {
     );
     camelRow.allowUsageCommand = parseAllowUsageCommand((camelRow as JsonRecord).allowUsageCommand);
     camelRow.chaosModeEnabled = parseChaosModeEnabled((camelRow as JsonRecord).chaosModeEnabled);
+    camelRow.usageSource =
+      (typeof camelRow.id === "string" && usageSources.get(camelRow.id)) || null;
     Object.assign(camelRow, parseApiKeyUsageLimitFields(camelRow));
     if (typeof camelRow.id === "string" && camelRow.id.length > 0) {
       setNoLog(camelRow.id, camelRow.noLog === true);
@@ -580,6 +593,7 @@ export async function getApiKeyById(id: string) {
   );
   camelRow.allowUsageCommand = parseAllowUsageCommand((camelRow as JsonRecord).allowUsageCommand);
   camelRow.chaosModeEnabled = parseChaosModeEnabled((camelRow as JsonRecord).chaosModeEnabled);
+  camelRow.usageSource = typeof camelRow.id === "string" ? getApiKeyUsageSource(camelRow.id) : null;
   Object.assign(camelRow, parseApiKeyUsageLimitFields(camelRow));
   if (typeof camelRow.id === "string" && camelRow.id.length > 0) {
     setNoLog(camelRow.id, camelRow.noLog === true);
@@ -707,6 +721,8 @@ export async function updateApiKeyPermissions(
         dailyUsageLimitUsd?: number | null;
         weeklyUsageLimitUsd?: number | null;
         chaosModeEnabled?: boolean;
+        /** Source stamped on every usage row this key writes; null clears it. */
+        usageSource?: ApiKeyUsageSource | null;
       }
 ) {
   const db = getDbInstance() as ApiKeysDbLike;
@@ -747,6 +763,15 @@ export async function updateApiKeyPermissions(
             .weeklyUsageLimitUsd,
           chaosModeEnabled: (update as { chaosModeEnabled?: boolean }).chaosModeEnabled,
         };
+  // Not a column of api_keys: it lives in the key_value store (see apiKeyUsageSource.ts).
+  const usageSourceUpdate = Array.isArray(update)
+    ? undefined
+    : (update as { usageSource?: unknown } | undefined)?.usageSource;
+  if (usageSourceUpdate !== undefined && usageSourceUpdate !== null) {
+    if (parseApiKeyUsageSource(usageSourceUpdate) === null) {
+      throw new Error("Invalid usageSource");
+    }
+  }
 
   if (
     normalized.name === undefined &&
@@ -773,6 +798,7 @@ export async function updateApiKeyPermissions(
     normalized.disableNonPublicModels === undefined &&
     normalized.allowUsageCommand === undefined &&
     normalized.chaosModeEnabled === undefined &&
+    usageSourceUpdate === undefined &&
     !hasUsageLimitUpdate(normalized as Record<string, unknown>)
   ) {
     return false;
@@ -962,7 +988,13 @@ export async function updateApiKeyPermissions(
   // nodeSqliteAdapter fall-back per v3.8.1 db driver cascade).
   let previousScopes: string[] = [];
   let changedRows = 0;
-  if (scopesUpdate !== undefined) {
+  if (updates.length === 0) {
+    // Only the key_value-backed usage source was sent: nothing to UPDATE in api_keys, but the key
+    // must exist (a patch for an unknown id must not leave a setting row behind).
+    const exists = getPreparedStatements(db).getKeyById.get(id);
+    if (!exists) return false;
+    changedRows = 1;
+  } else if (scopesUpdate !== undefined) {
     updates.push("scopes = @scopes");
     params.scopes = JSON.stringify(nextScopes);
 
@@ -1001,6 +1033,13 @@ export async function updateApiKeyPermissions(
 
   if (changedRows === 0) return false;
 
+  if (usageSourceUpdate !== undefined) {
+    setApiKeyUsageSource(
+      id,
+      usageSourceUpdate === null ? null : parseApiKeyUsageSource(usageSourceUpdate)
+    );
+  }
+
   const { logAuditEvent } = await import("@/lib/compliance");
 
   if (normalized.isBanned !== undefined) {
@@ -1014,6 +1053,14 @@ export async function updateApiKeyPermissions(
     logAuditEvent({
       action: normalized.isActive ? "apiKey.activate" : "apiKey.deactivate",
       target: id,
+    });
+  }
+
+  if (usageSourceUpdate !== undefined) {
+    logAuditEvent({
+      action: "apiKey.usageSource.update",
+      target: id,
+      details: { usageSource: usageSourceUpdate },
     });
   }
 
@@ -1071,6 +1118,7 @@ export async function deleteApiKey(id: string) {
   if (result.changes === 0) return false;
 
   db.prepare("DELETE FROM domain_budgets WHERE api_key_id = ?").run(id);
+  deleteApiKeyUsageSource(id);
   // Spend already happened: keep the key's domain_cost_history rows. The gateway-wide cash cap
   // (budget "__global__") sums every row, so deleting them would hide real spend from it.
   setNoLog(id, false);
@@ -1304,6 +1352,7 @@ export async function getApiKeyMetadata(
       dailyUsageLimitUsd: null,
       weeklyUsageLimitUsd: null,
       chaosModeEnabled: false,
+      usageSource: null,
     };
   }
 
@@ -1381,11 +1430,15 @@ export async function getApiKeyMetadata(
       (record as JsonRecord).chaos_mode_enabled ?? (record as JsonRecord).chaosModeEnabled
     ),
     ...parseApiKeyUsageLimitFields(record as JsonRecord),
+    // Cached with the rest of the metadata, so a write through updateApiKeyPermissions (which
+    // invalidates this cache) is seen by the very next request.
+    usageSource: null,
   };
 
   if (!metadata.id) {
     return null;
   }
+  metadata.usageSource = getApiKeyUsageSource(metadata.id);
 
   setNoLog(metadata.id, metadata.noLog === true);
 

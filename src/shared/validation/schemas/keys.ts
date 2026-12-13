@@ -8,6 +8,7 @@ import { MAX_REQUEST_BODY_LIMIT_MB, MIN_REQUEST_BODY_LIMIT_MB } from "@/shared/c
 import { COMBO_CONFIG_MODES } from "@/shared/constants/comboConfigMode";
 import { providerAllowsOptionalApiKey } from "@/shared/constants/providers";
 import { HIDEABLE_SIDEBAR_ITEM_IDS } from "@/shared/constants/sidebarVisibility";
+import { API_KEY_USAGE_SOURCES } from "@/shared/constants/usageSource";
 import {
   isForbiddenUpstreamHeaderName,
   isForbiddenCustomHeaderName,
@@ -118,6 +119,9 @@ export const updateKeyPermissionsSchema = z
     dailyUsageLimitUsd: z.coerce.number().min(0).optional().nullable(),
     weeklyUsageLimitUsd: z.coerce.number().min(0).optional().nullable(),
     chaosModeEnabled: z.boolean().optional(),
+    // Stamp every usage row this key writes as probe traffic (kept out of selector evidence);
+    // null clears it. Only the existing probe source is accepted.
+    usageSource: z.enum(API_KEY_USAGE_SOURCES).nullable().optional(),
   })
   .superRefine((value, ctx) => {
     if (
@@ -142,7 +146,8 @@ export const updateKeyPermissionsSchema = z
       value.usageLimitEnabled === undefined &&
       value.dailyUsageLimitUsd === undefined &&
       value.weeklyUsageLimitUsd === undefined &&
-      value.chaosModeEnabled === undefined
+      value.chaosModeEnabled === undefined &&
+      value.usageSource === undefined
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

@@ -97,6 +97,8 @@ export interface ApiKeyMetadata {
   usageLimitEnabled?: boolean;
   dailyUsageLimitUsd?: number | null;
   weeklyUsageLimitUsd?: number | null;
+  /** Source stamped on every usage row this key writes (null/absent = ordinary traffic). */
+  usageSource?: string | null;
 }
 
 /**
