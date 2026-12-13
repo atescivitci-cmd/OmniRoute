@@ -289,7 +289,13 @@ import {
   calculateResetWindowAffinity,
   type ResetWindowConfig,
 } from "./combo/quotaScoring.ts";
-import { fetchResetAwareQuotaWithCache, preScreenTargets } from "./combo/quotaStrategies.ts";
+import {
+  fetchResetAwareQuotaWithCache,
+  isQuotaSwrEnabled,
+  preScreenTargets,
+  quotaForSelection,
+} from "./combo/quotaStrategies.ts";
+import { phaseMark, phaseNow } from "./combo/selectionPhaseTiming.ts";
 import {
   buildAutoQuotaThresholds,
   resolveQuotaExhaustionCutoffForTarget,
@@ -440,11 +446,13 @@ export async function buildAutoCandidates(
   } else if (durableRequestClass && requestClassFamily(durableRequestClass)) {
     try {
       const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
+      const durablePhaseT0 = phaseNow();
       const durableRows = await getModelEvidenceRows({
         windowHours: DURABLE_EVIDENCE_WINDOW_HOURS,
         maxRows: 20000,
         emptyAnswerAsFailure: true,
       });
+      phaseMark("candidates.durable_evidence_rows", durablePhaseT0);
       const durable = aggregateDurableEvidence(
         // ROUTING_CANARY_NOT_EVIDENCE: probe rows are not ranking evidence.
         canaryNotEvidence ? durableRows.filter(notCanary) : durableRows,
@@ -477,6 +485,7 @@ export async function buildAutoCandidates(
   if (!durableActive) {
     try {
       const { getModelLatencyStats } = await import("../../src/lib/usageDb");
+      const latencyPhaseT0 = phaseNow();
       historicalLatencyStats = await getModelLatencyStats({
         windowHours: 24,
         minSamples: 3,
@@ -489,6 +498,7 @@ export async function buildAutoCandidates(
         // ROUTING_CANARY_NOT_EVIDENCE (default off): absent unless on, so the default call is unchanged.
         ...(canaryNotEvidence ? { excludeRoutingCanary: true } : {}),
       });
+      phaseMark("candidates.latency_stats", latencyPhaseT0);
     } catch {
       // keep empty stats — auto-combo will use runtime + bootstrap signals
     }
@@ -502,11 +512,13 @@ export async function buildAutoCandidates(
   if (fairSettings.classEvidence) {
     try {
       const { getModelOutcomeRows } = await import("../../src/lib/usageDb");
+      const outcomePhaseT0 = phaseNow();
       const outcomeRows = await getModelOutcomeRows({
         windowHours: 24,
         maxRows: 20000,
         emptyAnswerAsFailure: true,
       });
+      phaseMark("candidates.class_outcome_rows", outcomePhaseT0);
       classEvidencePool = aggregateOutcomeRows(
         canaryNotEvidence ? outcomeRows.filter(notCanary) : outcomeRows,
         { outcomeQuality: fairSettings.outcomeQuality }
@@ -544,6 +556,7 @@ export async function buildAutoCandidates(
   let sampleCounts: Map<string, number> | null = null;
   try {
     const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
+    const evidenceRowsPhaseT0 = phaseNow();
     const evidenceRows = await getModelEvidenceRows(
       speedRecordsActive
         ? {
@@ -559,6 +572,7 @@ export async function buildAutoCandidates(
             withFirstTextTiming: fairSettings.classSlowTextDemotion,
           }
     );
+    phaseMark("candidates.model_evidence_rows", evidenceRowsPhaseT0);
     if (speedRecordsActive) {
       speedEvidence = computeSpeedEvidence(evidenceRows, {
         requestClass: evidenceOptions.requestClass ?? null,
@@ -604,6 +618,7 @@ export async function buildAutoCandidates(
   const connectionPoolCounts = new Map<string, number>();
   const connectionsByProvider = new Map<string, Array<Record<string, unknown>>>();
   const connectionById = new Map<string, Record<string, unknown>>();
+  const connectionsPhaseT0 = phaseNow();
   await Promise.all(
     uniqueProviders.map(async (provider) => {
       try {
@@ -625,6 +640,7 @@ export async function buildAutoCandidates(
       }
     })
   );
+  phaseMark("candidates.connections", connectionsPhaseT0);
 
   const expandedTargets = expandPromptCacheAffinityTargetsFromConnections(
     targets,
@@ -644,7 +660,10 @@ export async function buildAutoCandidates(
 
   // One pricing snapshot for the whole selection (see createPricingLookup). A failed read keeps
   // the default cost for every candidate, as a failed per-candidate read did.
+  const pricingPhaseT0 = phaseNow();
   const lookupPricing = await createPricingLookup().catch(() => () => null);
+  phaseMark("candidates.pricing_lookup", pricingPhaseT0);
+  const perTargetPhaseT0 = phaseNow();
   const candidates = await Promise.all(
     fingerprintExpandedTargets.map(async (target) => {
       const modelStr = target.modelStr;
@@ -764,20 +783,34 @@ export async function buildAutoCandidates(
       if (!bypassQuotaPolicy && fetcher && target.connectionId) {
         const quotaKey = `${provider}:${target.connectionId}`;
         if (!quotaPromises.has(quotaKey)) {
-          quotaPromises.set(
-            quotaKey,
+          const startQuotaFetch = () =>
             fetchResetAwareQuotaWithCache({
               provider,
-              connectionId: target.connectionId,
+              connectionId: target.connectionId!,
               connection,
               fetcher,
               config: resetWindowConfig,
               log: {},
               comboName,
-            })
+            });
+          // ROUTING_QUOTA_SWR (default off): off = exactly the awaited fetch below, unchanged.
+          quotaPromises.set(
+            quotaKey,
+            isQuotaSwrEnabled()
+              ? quotaForSelection({
+                  key: quotaKey,
+                  fetch: startQuotaFetch,
+                  quotaCutoffEnabled,
+                })
+              : startQuotaFetch()
           );
         }
+        const quotaPhaseT0 = phaseNow();
         const quota = await quotaPromises.get(quotaKey)!;
+        phaseMark("candidates.quota_fetch", quotaPhaseT0, {
+          provider,
+          connectionId: target.connectionId,
+        });
         quotaEvidence = quota;
         resetWindowAffinity = calculateResetWindowAffinity(quota, resetWindowConfig);
         if (!quotaCutoffBlocked) {
@@ -867,6 +900,8 @@ export async function buildAutoCandidates(
       };
     })
   );
+
+  phaseMark("candidates.per_target_build", perTargetPhaseT0);
 
   // Named auto combos also expand logical models into concrete connections.
   // Remove current exact-pair evidence before ranking AND building the fallback
