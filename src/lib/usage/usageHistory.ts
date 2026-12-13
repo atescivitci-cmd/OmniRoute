@@ -1182,6 +1182,12 @@ export async function getModelEvidenceRows(
     emptyAnswerAsFailure?: boolean;
     /** Also return first_text_delta_ms per row (ROUTING_CLASS_SLOW_TEXT_DEMOTION). Default off. */
     withFirstTextTiming?: boolean;
+    /**
+     * The instant the window is measured from (epoch ms). Default: now. A caller that narrows a
+     * wider read back to a shorter window passes the SAME value to both, so the narrowed rows are
+     * exactly what a shorter read at that instant returns (see legacyEvidenceRows).
+     */
+    nowMs?: number;
   } = {}
 ): Promise<
   Array<{
@@ -1202,7 +1208,9 @@ export async function getModelEvidenceRows(
 > {
   const windowHours = resolvePositiveOption(options.windowHours, 168);
   const maxRows = resolvePositiveOption(options.maxRows, 20000);
-  const sinceIso = new Date(Date.now() - windowHours * 60 * 60 * 1000).toISOString();
+  const sinceIso = new Date(
+    (options.nowMs ?? Date.now()) - windowHours * 60 * 60 * 1000
+  ).toISOString();
   const db = getDbInstance();
   const classColumn = hasRequestClassColumn(db) ? "request_class" : "NULL AS request_class";
   const withFirstText = options.withFirstTextTiming === true;

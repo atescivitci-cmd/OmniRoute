@@ -923,6 +923,7 @@ test("F: with no setting every part is off and the ranking equals the old rankin
     qualityFirst: false,
     canaryNotEvidence: false,
     qualityBand: 0,
+    qualityBandFirstText: false,
     toolsFromCatalog: false,
     classStallerDemotion: false,
     classSlowTextDemotion: false,

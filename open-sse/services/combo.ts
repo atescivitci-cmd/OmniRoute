@@ -272,6 +272,11 @@ import {
   computeFailureAvoidance,
   type FailureAvoidance,
 } from "./autoCombo/failureEvidence.ts";
+import {
+  computeClassFirstText,
+  legacyEvidenceRows,
+  type FirstTextEvidence,
+} from "./autoCombo/firstTextEvidence.ts";
 import { USAGE_SOURCE_ROUTING_CANARY } from "../../src/shared/constants/usageSource.ts";
 import { getKnownContextOverflow } from "./combo/knownContextOverflow.ts";
 import {
@@ -542,6 +547,8 @@ export async function buildAutoCandidates(
   // A read failure fails open (nothing excluded or demoted for history), but loudly.
   let recentRealFailures: Map<string, number> | null = null;
   let failureAvoidance: Map<string, FailureAvoidance> = new Map();
+  // ROUTING_QUALITY_BAND_FIRST_TEXT: per-model first-text evidence for the request class, or null.
+  let firstTextEvidence: Map<string, FirstTextEvidence> | null = null;
   // ROUTING_TIERED_WEIGHTS (on top of quality-first only): the same read covers 7 days so the
   // speed evidence can fall back from 24 h to 7 d. The two readers below window by timestamp
   // themselves, and rows come newest first, so their 24 h / 30 min rows are the same rows.
@@ -557,21 +564,40 @@ export async function buildAutoCandidates(
   try {
     const { getModelEvidenceRows } = await import("../../src/lib/usageDb");
     const evidenceRowsPhaseT0 = phaseNow();
-    const evidenceRows = await getModelEvidenceRows(
-      speedRecordsActive
+    // ROUTING_QUALITY_BAND_FIRST_TEXT needs 7 days of first-text rows even when the speed flags
+    // (which already widen this read) are off. One wider read serves it; every OTHER reader then
+    // gets exactly the rows the legacy 24 h / 20 000 read would have given it (legacyEvidenceRows).
+    // Most readers also window by timestamp, so the row cap is what narrowing really preserves.
+    const widenForFirstText = fairSettings.qualityBandFirstText && !speedRecordsActive;
+    // One instant for the read and the narrowing: the legacy window start is then exact.
+    const evidenceReadNowMs = widenForFirstText ? Date.now() : undefined;
+    const wideRead = speedRecordsActive || widenForFirstText;
+    const evidenceRowsAll = await getModelEvidenceRows(
+      wideRead
         ? {
             windowHours: SPEED_LONG_WINDOW_MS / 3_600_000,
             maxRows: 50000,
             emptyAnswerAsFailure: true,
-            withFirstTextTiming: fairSettings.classSlowTextDemotion,
+            withFirstTextTiming:
+              fairSettings.classSlowTextDemotion || fairSettings.qualityBandFirstText,
+            ...(widenForFirstText ? { nowMs: evidenceReadNowMs } : {}),
           }
         : {
             windowHours: CLASS_EVIDENCE_WINDOW_MS / 3_600_000,
             maxRows: 20000,
             emptyAnswerAsFailure: true,
-            withFirstTextTiming: fairSettings.classSlowTextDemotion,
+            withFirstTextTiming:
+              fairSettings.classSlowTextDemotion || fairSettings.qualityBandFirstText,
           }
     );
+    const evidenceRows =
+      evidenceReadNowMs !== undefined
+        ? legacyEvidenceRows(evidenceRowsAll, {
+            nowMs: evidenceReadNowMs,
+            windowMs: CLASS_EVIDENCE_WINDOW_MS,
+            maxRows: 20000,
+          })
+        : evidenceRowsAll;
     phaseMark("candidates.model_evidence_rows", evidenceRowsPhaseT0);
     if (speedRecordsActive) {
       speedEvidence = computeSpeedEvidence(evidenceRows, {
@@ -594,6 +620,12 @@ export async function buildAutoCandidates(
     }
     if (fairSettings.qualityFirst) {
       recentRealFailures = countRecentRealFailures(evidenceRows, {
+        excludeRoutingCanary: canaryNotEvidence,
+      });
+    }
+    if (fairSettings.qualityBandFirstText) {
+      firstTextEvidence = computeClassFirstText(evidenceRowsAll, {
+        requestClass: evidenceOptions.requestClass ?? null,
         excludeRoutingCanary: canaryNotEvidence,
       });
     }
@@ -884,6 +916,9 @@ export async function buildAutoCandidates(
         ...(classEvidenceStatus && { classEvidenceStatus }),
         ...(durableEvidence && { durableEvidence }),
         failureAvoidance: failureAvoidance.get(historicalKey) ?? null,
+        ...(firstTextEvidence && {
+          firstTextEvidence: firstTextEvidence.get(historicalKey) ?? null,
+        }),
         ...(speedEvidence && { speedEvidence: speedEvidence.get(historicalKey) ?? null }),
         ...(speedPriors && { speedPriorMs: speedPriors.get(historicalKey) ?? null }),
         ...(sampleCounts && { measurementSamples: sampleCounts.get(historicalKey) ?? 0 }),
