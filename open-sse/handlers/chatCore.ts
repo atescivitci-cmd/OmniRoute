@@ -6150,6 +6150,17 @@ async function handleChatCoreRequest({
     persistFailureUsage(statusCode, errorCode);
   };
 
+  // Every stream callback below can fire from outside the request's async context: a socket
+  // closing, the client's abort signal being fired by its owner, a stream pump. The usage row and
+  // the call log row are both written by those callbacks and both read the provenance tag from the
+  // async context, so each entry point binds the tag captured at request start. Without this a
+  // marked key's mid-stream disconnect wrote its call log row untagged.
+  const bindRequestSource = <A extends unknown[], R>(fn: (...args: A) => R) =>
+    requestUsageSource
+      ? (...args: A): R => runWithUsageSource(requestUsageSource, () => fn(...args))
+      : fn;
+  const onStreamCompleteBound = bindRequestSource(onStreamComplete);
+
   const streamFailureFinalizers = streamFailure.createStreamFailureFinalizers({
     isFailureCompletionRecorded: () => streamFailureCompletionRecorded,
     isStreamCompletionRecorded: () => streamCompletionRecorded,
@@ -6157,8 +6168,8 @@ async function handleChatCoreRequest({
     persistFailureUsage: persistStreamFailureUsage,
     onStreamFailure,
   });
-  const handleStreamFailure = streamFailureFinalizers.handleStreamFailure;
-  onPipelineStreamError = streamFailureFinalizers.onPipelineStreamError;
+  const handleStreamFailure = bindRequestSource(streamFailureFinalizers.handleStreamFailure);
+  onPipelineStreamError = bindRequestSource(streamFailureFinalizers.onPipelineStreamError);
   onClientDisconnectFinalize = (event) => {
     streamDisconnectReason = event.reason;
     return handleStreamFailure({
@@ -6190,7 +6201,7 @@ async function handleChatCoreRequest({
       model,
       connectionId,
       streamStateBody,
-      onStreamComplete,
+      onStreamCompleteBound,
       apiKeyInfo,
       handleStreamFailure,
       copilotCompatibleReasoning,
@@ -6214,7 +6225,7 @@ async function handleChatCoreRequest({
       model,
       connectionId,
       streamStateBody,
-      onStreamComplete,
+      onStreamCompleteBound,
       apiKeyInfo,
       handleStreamFailure,
       copilotCompatibleReasoning,
@@ -6242,7 +6253,7 @@ async function handleChatCoreRequest({
       model,
       connectionId,
       streamStateBody,
-      onStreamComplete,
+      onStreamCompleteBound,
       apiKeyInfo,
       handleStreamFailure,
       clientResponseFormat,

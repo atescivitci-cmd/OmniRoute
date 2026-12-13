@@ -307,7 +307,13 @@ async function resolveKeyUsageSource(request: any): Promise<string | null> {
     if (!apiKey) return null;
     const meta = await getApiKeyMetadata(apiKey);
     return parseApiKeyUsageSource(meta?.usageSource);
-  } catch {
+  } catch (error) {
+    // Fail open (the request is served, just untagged), but say so: a probe key whose rows quietly
+    // lose their tag would feed the selector evidence it was meant to be kept out of. The message
+    // only; the key and the request are never logged.
+    log.warn("USAGE_SOURCE", "Per-key usage source lookup failed; request served untagged", {
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }

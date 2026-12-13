@@ -14,6 +14,18 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// The pino logger writes from a worker thread, so its output cannot be captured from this
+// process. Point its file target at a temp file before anything imports the logger, and read that.
+const appLogPath = path.join(
+  fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-usage-source-log-")),
+  "app.log"
+);
+process.env.APP_LOG_TO_FILE = "true";
+process.env.APP_LOG_FILE_PATH = appLogPath;
 
 import { createChatPipelineHarness } from "../integration/_chatPipelineHarness.ts";
 
@@ -429,6 +441,102 @@ test("a marked key's client abort mid-stream is tagged", async () => {
     assert.equal(row.source, USAGE_SOURCE_ROUTING_CANARY);
     assert.equal(row.api_key_id, key.id);
   }
+});
+
+// A disconnect is signalled from outside the request: a socket close, an abort fired by the caller,
+// a stream cancelled by the consumer. Those callbacks do not run inside the request's async
+// context, so the tag only sticks where the handler binds it again. The harness calls handleChat
+// directly, so a signal aborted from test code (never from inside handleChat) is a foreign
+// context exactly like a socket that closes.
+async function foreignDisconnect(mode: "signal-abort" | "reader-cancel") {
+  await seedConnection("openai", { apiKey: `sk-openai-usage-source-${mode}` });
+  const key = await markedKey(`probe-helper-${mode}`);
+  const encoder = new TextEncoder();
+  globalThis.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(sseChunk({ role: "assistant", content: "hel" })));
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } }
+    );
+
+  const ac = new AbortController();
+  const req = new Request("http://localhost/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key.key}` },
+    body: JSON.stringify(chatBody({ stream: true })),
+    signal: ac.signal,
+  });
+  const res = await handleChat(req);
+  const reader = res.body!.getReader();
+  await reader.read();
+  // Leave the request's async context entirely before the client goes away.
+  await new Promise<void>((resolve) => {
+    setTimeout(() => {
+      if (mode === "signal-abort") ac.abort(new Error("client gone"));
+      else void reader.cancel("client left");
+      resolve();
+    }, 20);
+  });
+  const usage = await waitForRows("usage", 1, 5000);
+  const calls = await waitForRows("calls", 1, 5000);
+  return { key, usage, calls };
+}
+
+for (const mode of ["signal-abort", "reader-cancel"] as const) {
+  test(`a marked key's foreign-context disconnect (${mode}) tags usage AND call log rows`, async () => {
+    const { key, usage, calls } = await foreignDisconnect(mode);
+    assert.ok(usage.length >= 1, "the disconnect wrote a usage row");
+    assert.ok(calls.length >= 1, "the disconnect wrote a call log row");
+    for (const [table, rows] of [
+      ["usage_history", usage],
+      ["call_logs", calls],
+    ] as const) {
+      for (const row of rows) {
+        assert.equal(row.source, USAGE_SOURCE_ROUTING_CANARY, `${table} row is tagged`);
+        assert.equal(row.api_key_id, key.id, `${table} row keeps its key`);
+      }
+    }
+  });
+}
+
+test("a failing key metadata lookup logs a warning, serves the request untagged and leaks no key", async () => {
+  await seedConnection("openai", { apiKey: "sk-openai-usage-source-lookup" });
+  const key = await markedKey("probe-helper-lookup");
+  globalThis.fetch = async () => buildOpenAIResponse("served");
+
+  // A transient database error (a busy lock) on the setting lookup, once. The next read works, so
+  // the request itself is served normally: only the tag is lost, and that must be said out loud.
+  const database = db() as any;
+  const realPrepare = database.prepare.bind(database);
+  let failures = 0;
+  database.prepare = (sql: string) => {
+    if (failures === 0 && /key_value/.test(sql) && /apiKeyUsageSource|namespace/.test(sql)) {
+      failures += 1;
+      throw new Error("SQLITE_BUSY: database is locked");
+    }
+    return realPrepare(sql);
+  };
+  let res: Response;
+  try {
+    res = await handleChat(buildRequest({ authKey: key.key, body: chatBody() }));
+  } finally {
+    database.prepare = realPrepare;
+  }
+  assert.equal(failures, 1, "the lookup failed once");
+  assert.equal(res.status, 200, "fail open: the request is still served");
+  await res.text();
+
+  let logged = "";
+  for (let i = 0; i < 80 && !logged.includes("Per-key usage source lookup failed"); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    logged = fs.existsSync(appLogPath) ? fs.readFileSync(appLogPath, "utf8") : "";
+  }
+  assert.match(logged, /Per-key usage source lookup failed/, "a warning is logged");
+  assert.match(logged, /SQLITE_BUSY/, "with the error message");
+  assert.ok(!logged.includes(key.key), "the key itself is never logged");
 });
 
 test("a marked key's policy refusal makes no upstream call and leaves no untagged row", async () => {
