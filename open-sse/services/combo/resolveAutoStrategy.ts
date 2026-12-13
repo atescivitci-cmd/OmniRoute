@@ -24,6 +24,7 @@ import { fairSelectionSettings } from "../autoCombo/fairSelectionSettings.ts";
 import { deriveRequestClass } from "../autoCombo/requestClass.ts";
 import { guardQualityIntent } from "../autoCombo/qualityIntentGuard.ts";
 import { randomUUID } from "node:crypto";
+import { phaseMark, phaseNow } from "./selectionPhaseTiming.ts";
 import {
   errorResponse,
   unavailableResponse,
@@ -238,7 +239,9 @@ export async function resolveAutoStrategyOrder(
   } = deps;
   deps.signal?.throwIfAborted();
   // Shared zero-additional-cost provider list: refreshed (TTL-bounded) before any reader below.
+  const sharedZeroCostPhaseT0 = phaseNow();
   await refreshSharedZeroCostProviders();
+  phaseMark("selection.refresh_shared_zero_cost", sharedZeroCostPhaseT0);
   // ROUTING_SELECTION_TIMINGS (stage A baseline, 2026-11-30): phase timings recorded in the
   // routing decision's factors. Observation only; nothing reads them for routing.
   const selectionStartedAt = performance.now();
@@ -262,7 +265,9 @@ export async function resolveAutoStrategyOrder(
   // request capability filter. Filtering the empty placeholder first caused every
   // Claude Code request carrying tools to fail with a false capability_mismatch
   // before a provider/model candidate was even considered.
+  const expandPoolPhaseT0 = phaseNow();
   eligibleTargets = await expandAutoCandidatePool(eligibleTargets, combo);
+  phaseMark("selection.expand_candidate_pool", expandPoolPhaseT0);
 
   // Item 12: different-family review filter. Applied here (after catalog expansion)
   // because model-free auto combos expand their real candidate pool from the catalog
@@ -496,14 +501,17 @@ export async function resolveAutoStrategyOrder(
   }
 
   let lastKnownGoodProvider: string | undefined;
+  const lkgpPhaseT0 = phaseNow();
   try {
     const { getLKGP } = await import("../../../src/lib/localDb");
     const lkgp = await getLKGP(combo.name, combo.id || combo.name);
     if (lkgp) lastKnownGoodProvider = lkgp.provider;
+    phaseMark("selection.lkgp", lkgpPhaseT0);
   } catch (err) {
     log.warn("COMBO", "Failed to retrieve Last Known Good Provider. This is non-fatal.", { err });
   }
 
+  const buildCandidatesPhaseT0 = phaseNow();
   let candidates = await buildAutoCandidates(
     eligibleTargets,
     combo.name,
@@ -516,6 +524,7 @@ export async function resolveAutoStrategyOrder(
     { requestClass: deriveRequestClass(body) }
   );
   candidatesReadyAt = performance.now();
+  phaseMark("selection.build_candidates", buildCandidatesPhaseT0);
   const expandedCandidates = candidates;
   // Candidates refused by the account cost admission below. They never reach the ranker, so they
   // are added to the decision's exclusions explicitly; before 2026-11-26 they vanished silently
@@ -636,6 +645,7 @@ export async function resolveAutoStrategyOrder(
         };
       }
 
+      const availabilityPhaseT0 = phaseNow();
       const availability = await Promise.all(
         routableCandidates.map(async (candidate) => {
           const target = targetForCandidate(candidate, eligibleTargets);
@@ -656,12 +666,14 @@ export async function resolveAutoStrategyOrder(
           }
         })
       );
+      phaseMark("selection.model_availability", availabilityPhaseT0);
       const availableCandidates = routableCandidates.filter(
         (_candidate, index) => availability[index].available
       );
       deps.signal?.throwIfAborted();
       const deterministicTask = inferFitFirstTaskType(body, intent);
       structuralTask = classifyTask(body);
+      const taskProfilePhaseT0 = phaseNow();
       const taskProfile = await resolveTaskProfile({
         body,
         fallback: {
@@ -676,6 +688,7 @@ export async function resolveAutoStrategyOrder(
         signal: deps.signal,
         budgetMs: deps.taskInterpretationBudgetMs,
       });
+      phaseMark("selection.task_profile", taskProfilePhaseT0);
       const answerQuality = answerQualityEvidence(
         typeof relayOptions?.qualityOwnerId === "string" ? relayOptions.qualityOwnerId : null,
         combo.name,
@@ -706,12 +719,14 @@ export async function resolveAutoStrategyOrder(
         fitFirstDecision.ranked[0]?.factors.rankingPolicy === "quality_first" ||
         fitFirstDecision.ranked[0]?.factors.rankingPolicy === "tiered_quality_speed";
       if (!qualityFirstRanking && isPressedTextRequest(combo.name, body)) {
+        const pressedPhaseT0 = phaseNow();
         await applyPressedResponsiveness(
           fitFirstDecision.ranked,
           combo.name,
           strictCentralPolicy.localFallbackPolicy,
           relayOptions?.routingRequestId
         );
+        phaseMark("selection.pressed_responsiveness", pressedPhaseT0);
         deps.signal?.throwIfAborted();
         // The responsiveness reorder may not lift a failure-demoted candidate above a healthy one.
         demoteAvoidedCandidates(fitFirstDecision.ranked, (provider) =>
@@ -723,6 +738,7 @@ export async function resolveAutoStrategyOrder(
         : resolveDeadlineRoutingPolicy(combo.config, body);
       if (deadlinePolicy) {
         const before = new Map(fitFirstDecision.ranked.map((entry, index) => [entry, index + 1]));
+        const deadlinePhaseT0 = phaseNow();
         await applyDeadlineAwareRouting(
           fitFirstDecision.ranked,
           combo.name,
@@ -730,6 +746,7 @@ export async function resolveAutoStrategyOrder(
           strictCentralPolicy.localFallbackPolicy,
           relayOptions?.routingRequestId
         );
+        phaseMark("selection.deadline_aware_routing", deadlinePhaseT0);
         deps.signal?.throwIfAborted();
         // Nor may the deadline-aware reorder (the trace below records the final order).
         demoteAvoidedCandidates(fitFirstDecision.ranked, (provider) =>
@@ -906,6 +923,7 @@ export async function resolveAutoStrategyOrder(
           String(candidate.circuitBreakerState || "CLOSED").toUpperCase() !== "OPEN"
         );
       });
+      const healthChecksPhaseT0 = phaseNow();
       const healthChecks = await Promise.all(
         staticallyHealthyKnownCandidates.map(async (candidate) => {
           const target =
@@ -939,6 +957,7 @@ export async function resolveAutoStrategyOrder(
           return true;
         })
       );
+      phaseMark("selection.health_checks", healthChecksPhaseT0);
       const healthyKnownCandidates = staticallyHealthyKnownCandidates.filter(
         (_candidate, index) => healthChecks[index]
       );

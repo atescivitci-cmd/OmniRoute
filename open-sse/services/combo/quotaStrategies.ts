@@ -24,6 +24,7 @@
 import { getRuntimeProviderProfile, type ProviderProfile } from "../accountFallback.ts";
 import { PRE_SCREEN_CONCURRENCY } from "../comboConfig.ts";
 import { getQuotaFetcher } from "../quotaPreflight.ts";
+import { logger } from "../../utils/logger.ts";
 import { getCircuitBreaker } from "../../../src/shared/utils/circuitBreaker";
 import { getCachedProviderConnections } from "../../../src/lib/db/readCache";
 import { MAX_RR_COUNTERS, rrCounters } from "./rrState.ts";
@@ -412,6 +413,185 @@ export async function fetchResetAwareQuotaWithCache({
   }
 
   return refresh();
+}
+
+// ── ROUTING_QUOTA_SWR (default off) ─────────────────────────────────────────────────────────────
+// Live 2026-12: the auto candidate build awaited one live quota fetch per connection on the request
+// path (resetWindowQuotaCacheTtlMs/MaxStale default to 0, so fetchResetAwareQuotaWithCache bypasses
+// its own cache; only each fetcher's 45-60 s TTL helps). After an idle minute every entry expired
+// at once and one Busola request spent 9015 ms in the "candidates" phase.
+//
+// With the flag on, `quotaForSelection` replaces that blocking await:
+//   - a last-known quota younger than the cap is returned at once, and the refresh continues in
+//     the background (at most one in flight per key; errors are logged and swallowed);
+//   - with no usable last-known value, the fetch is raced against QUOTA_SWR_COLD_RACE_MS and a
+//     timeout yields null, which is exactly today's fail-open "quota unknown" result
+//     (quotaRemaining 100, resetWindowAffinity 0.5, evaluateQuotaCutoff proceeds, provenance null).
+//     The fetch that lost the race still completes and fills the last-known map.
+// Scoring, the candidate set and every pin or exclusion are untouched: only WHEN the quota value is
+// read changes, never what is done with it.
+//
+// Staleness cap: QUOTA_SWR_LAST_KNOWN_TTL_MS (10 min) normally. When the combo has the hard quota
+// cutoff on (resilience quotaPreflight.enabled), a stale "has headroom" reading could let a request
+// reach an exhausted connection, so the cap drops to QUOTA_SWR_CUTOFF_TTL_MS (60 s). The cutoff
+// stays in force on whatever value is used; SWR is never skipped silently, only its age is capped.
+// Behaviour by reading age (cap = 60 s with the cutoff on, else 10 min):
+//   - younger than the cap: returned at once, refresh continues in the background;
+//   - older than the cap, younger than 10 min: not returned up front; the fetch is raced against
+//     1500 ms. On timeout an EXHAUSTED reading (limitReached, or percentUsed at 100% overall or in
+//     any window) is still returned, because a stale "blocked" is the conservative direction and
+//     matches what flag-off does (it waits and blocks). A stale HEADROOM reading is NOT returned:
+//     it resolves null (today's fail-open "unknown");
+//   - 10 min or older, or never seen: the race ends in null.
+// A refresh that was replaced after 30 s (superseded) never writes the last-known map.
+export const ROUTING_QUOTA_SWR_ENV = "ROUTING_QUOTA_SWR";
+export const QUOTA_SWR_LAST_KNOWN_TTL_MS = 600_000;
+export const QUOTA_SWR_CUTOFF_TTL_MS = 60_000;
+export const QUOTA_SWR_COLD_RACE_MS = 1500;
+export const QUOTA_SWR_MAX_ENTRIES = 512;
+// A refresh that has not settled after this long (a fetcher with no timeout) is replaced, so one
+// hung fetch cannot pin a key forever.
+const QUOTA_SWR_INFLIGHT_MAX_AGE_MS = 30_000;
+
+export function isQuotaSwrEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const raw = (env[ROUTING_QUOTA_SWR_ENV] ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+const swrLogger = logger("COMBO");
+const swrDefaultLog = {
+  warn: (_tag: string, message: string, meta?: Record<string, unknown>) =>
+    swrLogger.warn(message, meta),
+};
+const lastKnownQuota = new Map<string, { quota: unknown; at: number; startedAt: number }>();
+const inflightQuotaRefresh = new Map<string, { promise: Promise<unknown>; startedAt: number }>();
+
+/** Test-only: clear the SWR state between tests. */
+export function __resetQuotaSwrForTests(): void {
+  lastKnownQuota.clear();
+  inflightQuotaRefresh.clear();
+}
+
+/** Test-only: sizes of the two SWR maps. */
+export function __quotaSwrSizesForTests(): { lastKnown: number; inflight: number } {
+  return { lastKnown: lastKnownQuota.size, inflight: inflightQuotaRefresh.size };
+}
+
+function boundedSet<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key))
+    map.delete(key); // re-insert so the oldest entry is the least recently written
+  else if (map.size >= QUOTA_SWR_MAX_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+/** True for a reading that says the connection is out of quota (the conservative direction). */
+function isExhaustedQuota(quota: unknown): boolean {
+  if (!quota || typeof quota !== "object") return false;
+  const record = quota as Record<string, unknown>;
+  if (record.limitReached === true) return true;
+  if (Number(record.percentUsed) >= 1) return true;
+  const windows = record.windows;
+  if (windows && typeof windows === "object" && !Array.isArray(windows)) {
+    for (const info of Object.values(windows as Record<string, unknown>)) {
+      if (
+        info &&
+        typeof info === "object" &&
+        Number((info as Record<string, unknown>).percentUsed) >= 1
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
+export function quotaForSelection({
+  key,
+  fetch: fetchQuota,
+  quotaCutoffEnabled,
+  log,
+  now = Date.now,
+  coldRaceMs = QUOTA_SWR_COLD_RACE_MS,
+}: {
+  key: string;
+  /** Starts the real fetch (normally fetchResetAwareQuotaWithCache). Called at most once per key at a time. */
+  fetch: () => Promise<unknown>;
+  quotaCutoffEnabled: boolean;
+  log?: { warn?: (...args: unknown[]) => void };
+  now?: () => number;
+  coldRaceMs?: number;
+}): Promise<unknown> {
+  const startedNow = now();
+
+  let refresh: Promise<unknown>;
+  const existing = inflightQuotaRefresh.get(key);
+  if (existing && startedNow - existing.startedAt < QUOTA_SWR_INFLIGHT_MAX_AGE_MS) {
+    refresh = existing.promise;
+  } else {
+    let started: Promise<unknown>;
+    try {
+      started = Promise.resolve(fetchQuota());
+    } catch (error) {
+      started = Promise.reject(error);
+    }
+    refresh = started
+      .then((quota) => {
+        // A null/empty result is never remembered: it would turn "unknown" into a stale value.
+        // A superseded refresh (replaced after 30 s, so another refresh now owns the key) never
+        // writes (it also does not when no entry is left for the key: the newer refresh already
+        // finished or failed, or this key was evicted from the 512-entry in-flight map), and
+        // neither does one that started before the stored value's fetch.
+        const current = inflightQuotaRefresh.get(key);
+        const superseded = current?.promise !== refresh;
+        const stored = lastKnownQuota.get(key);
+        if (quota && !superseded && (!stored || startedNow >= stored.startedAt)) {
+          boundedSet(lastKnownQuota, key, { quota, at: now(), startedAt: startedNow });
+        }
+        return quota ?? null;
+      })
+      .catch((error) => {
+        try {
+          // Key is provider:connectionId (no secrets); the message is cut so a long upstream
+          // body cannot reach the log.
+          (log ?? swrDefaultLog).warn?.("COMBO", "Quota SWR refresh failed.", {
+            operation: "quotaSwrRefresh",
+            key,
+            err: String((error as Error)?.message ?? error).slice(0, 200),
+          });
+        } catch {
+          // logging must never produce an unhandled rejection
+        }
+        return null;
+      })
+      .finally(() => {
+        if (inflightQuotaRefresh.get(key)?.promise === refresh) inflightQuotaRefresh.delete(key);
+      });
+    boundedSet(inflightQuotaRefresh, key, { promise: refresh, startedAt: startedNow });
+  }
+
+  const maxAgeMs = quotaCutoffEnabled ? QUOTA_SWR_CUTOFF_TTL_MS : QUOTA_SWR_LAST_KNOWN_TTL_MS;
+  const last = lastKnownQuota.get(key);
+  let timeoutFallback: unknown = null;
+  if (last) {
+    const ageMs = startedNow - last.at;
+    if (ageMs < maxAgeMs) return Promise.resolve(last.quota);
+    if (ageMs >= QUOTA_SWR_LAST_KNOWN_TTL_MS) lastKnownQuota.delete(key);
+    // Past the cap but under 10 min: not served up front. On a slow refresh only an EXHAUSTED
+    // reading is returned (flag off would have waited and cut the connection off, so a known
+    // limitReached must not turn into fail-open null). A stale headroom reading resolves null.
+    else if (isExhaustedQuota(last.quota)) timeoutFallback = last.quota;
+  }
+
+  return new Promise<unknown>((resolve) => {
+    const timer = setTimeout(() => resolve(timeoutFallback), coldRaceMs);
+    timer.unref?.();
+    refresh.then((quota) => {
+      clearTimeout(timer);
+      resolve(quota);
+    });
+  });
 }
 
 export type PreScreenResult = { profile: ProviderProfile | null; available: boolean };

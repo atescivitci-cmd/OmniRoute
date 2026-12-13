@@ -74,6 +74,15 @@ export const FLAG_QUALITY_BAND = "ROUTING_QUALITY_BAND";
 export const FLAG_TOOLS_FROM_CATALOG = "ROUTING_TOOLS_FROM_CATALOG";
 export const FLAG_CLASS_STALLER_DEMOTION = "ROUTING_CLASS_STALLER_DEMOTION";
 export const FLAG_CLASS_SLOW_TEXT_DEMOTION = "ROUTING_CLASS_SLOW_TEXT_DEMOTION";
+/**
+ * ROUTING_QUALITY_BAND_FIRST_TEXT 1|0 (needs ROUTING_QUALITY_FIRST and ROUTING_QUALITY_BAND): inside the
+ * quality band, a conversation with NO prior model orders the band members by their measured
+ * first-text time for the request class instead of the conversation hash, but only when every
+ * member has at least FIRST_TEXT_MIN_SAMPLES timed rows of that class (else the hash order stays
+ * for the whole band). A conversation that has a prior model is unchanged. Default off: byte-
+ * identical to a build without it.
+ */
+export const FLAG_QUALITY_BAND_FIRST_TEXT = "ROUTING_QUALITY_BAND_FIRST_TEXT";
 /** Hard ceiling for ROUTING_QUALITY_BAND. */
 export const MAX_QUALITY_BAND = 0.1;
 
@@ -98,6 +107,7 @@ export interface FairSelectionSettings {
   toolsFromCatalog: boolean;
   classStallerDemotion: boolean;
   classSlowTextDemotion: boolean;
+  qualityBandFirstText: boolean;
 }
 
 function flag(env: NodeJS.ProcessEnv, name: string): boolean {
@@ -136,5 +146,6 @@ export function fairSelectionSettings(env: NodeJS.ProcessEnv = process.env): Fai
     toolsFromCatalog: flag(env, FLAG_TOOLS_FROM_CATALOG),
     classStallerDemotion: flag(env, FLAG_CLASS_STALLER_DEMOTION),
     classSlowTextDemotion: flag(env, FLAG_CLASS_SLOW_TEXT_DEMOTION),
+    qualityBandFirstText: flag(env, FLAG_QUALITY_BAND_FIRST_TEXT),
   };
 }

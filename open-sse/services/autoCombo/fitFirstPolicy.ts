@@ -51,6 +51,7 @@ import {
   failureAvoidanceTier,
   type FailureAvoidance,
 } from "./failureEvidence.ts";
+import { FIRST_TEXT_MIN_SAMPLES } from "./firstTextEvidence.ts";
 import { getCatalogToolCallVerdict } from "../../../src/lib/db/catalogToolEvidence.ts";
 import { ageHours as qualityAgeHours, QUALITY_STALE_AFTER_HOURS } from "./qualityAge.ts";
 import type { ProviderCandidate } from "./scoring.ts";
@@ -123,6 +124,11 @@ export interface FitFirstCandidate extends ProviderCandidate {
    * or unreliable for this class. Ordered after every candidate without one; never excluded.
    */
   failureAvoidance?: FailureAvoidance | null;
+  /**
+   * ROUTING_QUALITY_BAND_FIRST_TEXT only, set by assembly: this model's measured median time to the
+   * first text delta for the request class, with its row count; null or absent: no evidence.
+   */
+  firstTextEvidence?: { medianMs: number; samples: number } | null;
   /** ROUTING_TIERED_WEIGHTS only, set by assembly: any-class expected time (exploration prior). */
   speedPriorMs?: number | null;
   /** ROUTING_MODEL_MEASUREMENT only, set by assembly: outcomes toward a speed record (0 = none yet). */
@@ -247,6 +253,10 @@ export interface FitFirstFactors {
   qualityBandWinner?: string;
   /** Set when the conversation had a prior model: true when it was kept as the band winner. */
   qualityBandKeptPrior?: boolean;
+  /** ROUTING_QUALITY_BAND_FIRST_TEXT on: how the band was ordered, and each member's first-text evidence. */
+  qualityBandOrder?: "hash" | "first_text";
+  qualityBandFirstTextMs?: number;
+  qualityBandFirstTextSamples?: number;
   /** Quality-first could not rank this request on quality and used the blended ranking. */
   qualityFallback?: "no_measured_candidates";
   /** Demoted for failures (failureEvidence.ts): ordered after every candidate without this. */
@@ -1828,6 +1838,24 @@ export function rankFitFirstFreeCandidates(args: {
     // between turns (general -> debugging -> review), which moves the band and the hash; without
     // this a terminal hopped models (and lost its prompt cache) on about half its turns.
     const prior = args.priorModel ? args.priorModel.toLowerCase() : null;
+    // ROUTING_QUALITY_BAND_FIRST_TEXT: a conversation with NO prior model (a fresh one, or a combo
+    // that keeps no conversation pin) orders the band by measured first-text time for the request
+    // class instead of the hash. All-or-nothing: one member without enough timed rows and the whole
+    // band keeps the hash order, so two different metrics are never compared. Ties keep the hash
+    // order (stable sort over the hash-ordered list). A conversation WITH a prior is not touched.
+    let bandOrder: "hash" | "first_text" = "hash";
+    if (fair.qualityBandFirstText === true && !prior && members.length > 1) {
+      const timed = members.map((entry) => entry.candidate.firstTextEvidence ?? null);
+      if (timed.every((e) => e !== null && e.samples >= FIRST_TEXT_MIN_SAMPLES)) {
+        const order = new Map(members.map((entry, index) => [entry, index]));
+        members.sort(
+          (a, b) =>
+            a.candidate.firstTextEvidence!.medianMs - b.candidate.firstTextEvidence!.medianMs ||
+            order.get(a)! - order.get(b)!
+        );
+        bandOrder = "first_text";
+      }
+    }
     const priorIndex = prior
       ? members.findIndex((entry) => candidateModelString(entry.candidate).toLowerCase() === prior)
       : -1;
@@ -1840,6 +1868,14 @@ export function rankFitFirstFreeCandidates(args: {
       entry.factors.qualityBandMember = memberSet.has(entry);
       entry.factors.qualityBandWinner = winner;
       if (prior) entry.factors.qualityBandKeptPrior = priorIndex >= 0;
+      if (fair.qualityBandFirstText === true) {
+        entry.factors.qualityBandOrder = bandOrder;
+        const timed = entry.candidate.firstTextEvidence;
+        if (timed) {
+          entry.factors.qualityBandFirstTextMs = timed.medianMs;
+          entry.factors.qualityBandFirstTextSamples = timed.samples;
+        }
+      }
     }
     ranked.splice(0, ranked.length, ...reordered);
   }
