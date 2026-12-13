@@ -200,6 +200,60 @@ test("a stored value that is not a known source is ignored, never applied", asyn
   assert.equal((await apiKeysDb.getApiKeyMetadata(key.key))?.usageSource, null);
 });
 
+test("updateApiKeyPermissions: scopes-only, usageSource-only, both and neither", async () => {
+  const key = await seedApiKey({ name: "update-matrix" });
+
+  // scopes only: must still be stored (regression: it was once swallowed by the usageSource branch)
+  assert.equal(await apiKeysDb.updateApiKeyPermissions(key.id, { scopes: ["manage"] }), true);
+  let row = await apiKeysDb.getApiKeyById(key.id);
+  assert.deepEqual(row?.scopes, ["manage"]);
+  assert.equal(row?.usageSource, null);
+
+  // usageSource only: stored, scopes untouched
+  assert.equal(
+    await apiKeysDb.updateApiKeyPermissions(key.id, { usageSource: USAGE_SOURCE_ROUTING_CANARY }),
+    true
+  );
+  row = await apiKeysDb.getApiKeyById(key.id);
+  assert.deepEqual(row?.scopes, ["manage"]);
+  assert.equal(row?.usageSource, USAGE_SOURCE_ROUTING_CANARY);
+
+  // both together
+  assert.equal(
+    await apiKeysDb.updateApiKeyPermissions(key.id, { scopes: [], usageSource: null }),
+    true
+  );
+  row = await apiKeysDb.getApiKeyById(key.id);
+  assert.deepEqual(row?.scopes, []);
+  assert.equal(row?.usageSource, null);
+  assert.equal(
+    await apiKeysDb.updateApiKeyPermissions(key.id, {
+      scopes: ["manage"],
+      usageSource: USAGE_SOURCE_ROUTING_CANARY,
+    }),
+    true
+  );
+  row = await apiKeysDb.getApiKeyById(key.id);
+  assert.deepEqual(row?.scopes, ["manage"]);
+  assert.equal(row?.usageSource, USAGE_SOURCE_ROUTING_CANARY);
+
+  // neither: nothing to do
+  assert.equal(await apiKeysDb.updateApiKeyPermissions(key.id, {}), false);
+
+  // scopes-only through the PATCH route as well
+  const res = await keyRoute.PATCH(
+    new Request(`http://localhost/api/keys/${key.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scopes: ["read"] }),
+    }),
+    { params: Promise.resolve({ id: key.id }) }
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual((await apiKeysDb.getApiKeyById(key.id))?.scopes, ["read"]);
+  assert.equal((await apiKeysDb.getApiKeyById(key.id))?.usageSource, USAGE_SOURCE_ROUTING_CANARY);
+});
+
 test("PATCH /api/keys/[id] sets and clears it; GET /api/keys and GET /api/keys/[id] show it", async () => {
   const key = await seedApiKey({ name: "api-roundtrip" });
   const other = await seedApiKey({ name: "api-untouched" });

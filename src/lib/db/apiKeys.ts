@@ -988,7 +988,7 @@ export async function updateApiKeyPermissions(
   // nodeSqliteAdapter fall-back per v3.8.1 db driver cascade).
   let previousScopes: string[] = [];
   let changedRows = 0;
-  if (updates.length === 0) {
+  if (updates.length === 0 && scopesUpdate === undefined) {
     // Only the key_value-backed usage source was sent: nothing to UPDATE in api_keys, but the key
     // must exist (a patch for an unknown id must not leave a setting row behind).
     const exists = getPreparedStatements(db).getKeyById.get(id);
