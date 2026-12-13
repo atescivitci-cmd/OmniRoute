@@ -359,6 +359,7 @@ export {
 } from "./db/quotaSnapshots";
 
 export * from "./db/sessionAccountAffinity";
+export * from "./db/apiKeyUsageSource";
 export * from "./db/routingShadowDecisions";
 export * from "./db/quotaResetEvents";
 
