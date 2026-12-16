@@ -115,7 +115,8 @@ export function collectDeclaredClaudeToolNames(
 class DeclaredCaseToolNameMap extends Map<string, string> {
   constructor(
     entries: Map<string, string> | null,
-    private readonly declared: ReadonlyMap<string, unknown>
+    private readonly declared: ReadonlyMap<string, unknown>,
+    private readonly onRestore?: ToolNameRestoreObserver
   ) {
     super(entries ?? undefined);
   }
@@ -124,19 +125,33 @@ class DeclaredCaseToolNameMap extends Map<string, string> {
     const explicit = super.get(name);
     if (explicit !== undefined) return explicit;
     const resolved = resolveDeclaredToolName(name, this.declared);
-    return resolved !== null && resolved !== name ? resolved : undefined;
+    if (resolved === null || resolved === name) return undefined;
+    if (this.onRestore) {
+      try {
+        this.onRestore(name, resolved);
+      } catch {
+        // An observer must never change or break the response.
+      }
+    }
+    return resolved;
   }
 }
 
+/** Called once per rename (raw upstream name, declared name), only when a rewrite happens. */
+export type ToolNameRestoreObserver = (rawName: string, restoredName: string) => void;
+
 /**
  * Wrap the response tool-name map with the declared-name case fallback. Flag off, or nothing
- * declared: returns `toolNameMap` itself (same instance), so behaviour is byte-identical.
+ * declared: returns `toolNameMap` itself (same instance), so behaviour is byte-identical and
+ * `onRestore` is never involved. `onRestore` observes each rename (stored call logs only keep the
+ * restored name, so this is the only record of the raw upstream casing); its errors are swallowed.
  */
 export function restoreDeclaredToolNameCase(
   toolNameMap: Map<string, string> | null,
   declaredToolNames: ReadonlyMap<string, unknown> | null,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  onRestore?: ToolNameRestoreObserver
 ): Map<string, string> | null {
   if (!declaredToolNames || !isClaudePassthroughToolNameRestoreEnabled(env)) return toolNameMap;
-  return new DeclaredCaseToolNameMap(toolNameMap, declaredToolNames);
+  return new DeclaredCaseToolNameMap(toolNameMap, declaredToolNames, onRestore);
 }

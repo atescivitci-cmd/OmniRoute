@@ -173,7 +173,7 @@ function claudeSseToolUse(toolName) {
   return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
 }
 
-async function invoke({ stream, tools, upstreamToolName, flag }) {
+async function invoke({ stream, tools, upstreamToolName, flag, makeResponse, log }) {
   setFlag(flag);
   const upstreamCalls = [];
   globalThis.fetch = async (url, init = {}) => {
@@ -181,6 +181,7 @@ async function invoke({ stream, tools, upstreamToolName, flag }) {
       url: String(url),
       body: init.body ? JSON.parse(String(init.body)) : null,
     });
+    if (makeResponse) return makeResponse();
     return stream ? claudeSseToolUse(upstreamToolName) : claudeJsonToolUse(upstreamToolName);
   };
   const body = {
@@ -195,7 +196,7 @@ async function invoke({ stream, tools, upstreamToolName, flag }) {
       body: structuredClone(body),
       modelInfo: { provider: "claude", model: "claude-opus-5", extendedContext: false },
       credentials: { apiKey: "claude-key", providerSpecificData: {} },
-      log: noopLog(),
+      log: log ?? noopLog(),
       clientRawRequest: {
         endpoint: "/v1/messages",
         body: structuredClone(body),
@@ -236,6 +237,16 @@ function sseToolStarts(text) {
 }
 
 const ON = "1";
+
+// The gateway appends SSE comment trailers (": x-omniroute-latency-ms=N" and
+// ": x-omniroute-decision=...; latency_ms=N") whose N varies with load. Compare only the event and
+// data frames, so a run-to-run timing difference cannot fail a byte comparison of the stream.
+function eventFrames(text) {
+  return text
+    .split("\n")
+    .filter((line) => !(line.startsWith(":") && /x-omniroute-|latency_ms=/.test(line)))
+    .join("\n");
+}
 
 // ---------------------------------------------------------------- non-streaming
 
@@ -399,7 +410,7 @@ test("streaming: correct-case Bash is forwarded byte-for-byte", async () => {
     upstreamToolName: "Bash",
     flag: undefined,
   });
-  assert.equal(on.text, off.text);
+  assert.equal(eventFrames(on.text), eventFrames(off.text));
   assert.equal(sseToolStarts(on.text)[0].name, "Bash");
 });
 
@@ -440,7 +451,182 @@ test("streaming: flag off forwards the upstream lowercase name unchanged", async
     upstreamToolName: "bash",
     flag: ON,
   });
-  assert.equal(off.text, reference.text);
+  assert.equal(eventFrames(off.text), eventFrames(reference.text));
+});
+
+// ------------------------------------------------------------ chunk-split streams
+
+function splitStreamResponse(fullText, cuts) {
+  const bytes = new TextEncoder().encode(fullText);
+  const pieces = [];
+  let prev = 0;
+  for (const cut of [...cuts, bytes.length]) {
+    pieces.push(bytes.slice(prev, cut));
+    prev = cut;
+  }
+  const body = new ReadableStream({
+    async start(controller) {
+      for (const piece of pieces) {
+        controller.enqueue(piece);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+}
+
+test("streaming: a chunk boundary inside the tool_use name still restores it", async () => {
+  const full = await claudeSseToolUse("bash").text();
+  const idx = full.indexOf('"name":"bash"');
+  for (const offset of [3, 8, 10, 11, 13]) {
+    const { text } = await invoke({
+      stream: true,
+      tools: declaredTools("Bash"),
+      flag: ON,
+      makeResponse: () => splitStreamResponse(full, [idx + offset]),
+    });
+    assert.equal(sseToolStarts(text)[0].name, "Bash", `cut at +${offset}`);
+  }
+});
+
+test("streaming: the whole stream cut every 7 bytes still restores it", async () => {
+  const full = await claudeSseToolUse("bash").text();
+  const cuts = [];
+  for (let i = 5; i < full.length; i += 7) cuts.push(i);
+  const { text } = await invoke({
+    stream: true,
+    tools: declaredTools("Bash"),
+    flag: ON,
+    makeResponse: () => splitStreamResponse(full, cuts),
+  });
+  assert.equal(sseToolStarts(text)[0].name, "Bash");
+});
+
+test("streaming: thinking block and three tool_use blocks are each restored", async () => {
+  const start = (index, id, name) =>
+    sse("content_block_start", {
+      type: "content_block_start",
+      index,
+      content_block: { type: "tool_use", id, name, input: {} },
+    }) + sse("content_block_stop", { type: "content_block_stop", index });
+  const full =
+    sse("message_start", {
+      type: "message_start",
+      message: { id: "m", type: "message", role: "assistant", model: "x", content: [] },
+    }) +
+    sse("content_block_start", {
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "thinking", thinking: "" },
+    }) +
+    sse("content_block_delta", {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "thinking_delta", thinking: "hmm" },
+    }) +
+    sse("content_block_stop", { type: "content_block_stop", index: 0 }) +
+    start(1, "t1", "bash") +
+    start(2, "t2", "read") +
+    start(3, "t3", "mcp__one_brain__brain_search") +
+    sse("message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: "tool_use" },
+      usage: { output_tokens: 3 },
+    }) +
+    sse("message_stop", { type: "message_stop" });
+  const { text } = await invoke({
+    stream: true,
+    tools: declaredTools("Bash", "Read", "mcp__One_Brain__brain_search"),
+    flag: ON,
+    makeResponse: () => splitStreamResponse(full, [40, 333, 777]),
+  });
+  assert.deepEqual(
+    sseToolStarts(text).map((b) => b.name),
+    ["Bash", "Read", "mcp__One_Brain__brain_search"]
+  );
+  assert.ok(text.includes('"thinking":"hmm"'));
+});
+
+// ------------------------------------------------------- restore observability
+
+function captureLog() {
+  const lines = [];
+  return {
+    lines,
+    log: {
+      debug() {},
+      info: (tag, message) => lines.push({ tag, message: String(message) }),
+      warn() {},
+      error() {},
+    },
+  };
+}
+
+const restoreLines = (lines) => lines.filter((line) => line.tag === "TOOLNAME_RESTORE");
+
+test("log: a non-streaming restore emits one TOOLNAME_RESTORE line with raw and restored name", async () => {
+  const { lines, log } = captureLog();
+  await invoke({
+    stream: false,
+    tools: declaredTools("Bash"),
+    upstreamToolName: "bash",
+    flag: ON,
+    log,
+  });
+  const found = restoreLines(lines);
+  assert.equal(found.length, 1);
+  assert.match(found[0].message, /provider=claude model=claude-opus-5 /);
+  assert.match(found[0].message, /from="bash" to="Bash" count=1$/);
+  // No request or response content in the line.
+  assert.equal(found[0].message.includes("list files"), false);
+  assert.equal(found[0].message.includes("Running it"), false);
+});
+
+test("log: a streaming restore emits one TOOLNAME_RESTORE line", async () => {
+  const { lines, log } = captureLog();
+  await invoke({
+    stream: true,
+    tools: declaredTools("Bash"),
+    upstreamToolName: "bash",
+    flag: ON,
+    log,
+  });
+  const found = restoreLines(lines);
+  assert.equal(found.length, 1);
+  assert.match(found[0].message, /from="bash" to="Bash" count=1$/);
+});
+
+test("log: no line when nothing is renamed or the flag is off", async () => {
+  const cases = [
+    { upstreamToolName: "Bash", tools: declaredTools("Bash"), flag: ON }, // correct case
+    { upstreamToolName: "bash", tools: declaredTools("Read"), flag: ON }, // undeclared
+    { upstreamToolName: "bash", tools: declaredTools("Bash", "bASH"), flag: ON }, // ambiguous
+    { upstreamToolName: "bash", tools: declaredTools("Bash"), flag: undefined }, // flag off
+    { upstreamToolName: "bash", tools: declaredTools("Bash"), flag: "0" }, // flag off
+  ];
+  for (const stream of [false, true]) {
+    for (const testCase of cases) {
+      const { lines, log } = captureLog();
+      await invoke({ stream, log, ...testCase });
+      assert.equal(restoreLines(lines).length, 0, JSON.stringify({ stream, ...testCase }));
+    }
+  }
+});
+
+test("log: an observer that throws cannot break the restore (helper)", () => {
+  const declared = collectDeclaredClaudeToolNames({ tools: declaredTools("Bash") });
+  const calls = [];
+  const map = restoreDeclaredToolNameCase(null, declared, { [FLAG]: "1" }, (raw, restored) => {
+    calls.push([raw, restored]);
+    throw new Error("observer failure");
+  });
+  assert.equal(map.get("bash"), "Bash");
+  assert.deepEqual(calls, [["bash", "Bash"]]);
+  // Not called for non-renames.
+  assert.equal(map.get("Bash"), undefined);
+  assert.equal(map.get("other"), undefined);
+  assert.equal(calls.length, 1);
 });
 
 // ------------------------------------------------------------------ helper units
