@@ -107,6 +107,11 @@ import {
   toUsageContentTimingFields,
   type StreamContentTimer,
 } from "./chatCore/streamContentTiming.ts";
+import {
+  classifyStreamDisconnectStall,
+  isStreamDisconnectStallMarkEnabled,
+  resolveStreamDisconnectStallMinMs,
+} from "./chatCore/streamDisconnectStall.ts";
 import { resolveRequestedMaxTokens } from "./chatCore/requestedMaxTokens.ts";
 import { sanitizeChatRequestBody } from "./chatCore/sanitization.ts";
 import {
@@ -6168,6 +6173,23 @@ async function handleChatCoreRequest({
       runWithUsageSource(requestUsageSource, () =>
         persistFailureUsage(HTTP_STATUS.GATEWAY_TIMEOUT, "probe_deadline")
       );
+      return;
+    }
+    // ROUTING_STREAM_DISCONNECT_STALL_MARK (default off): a close with no content ever seen, after
+    // a stall-length wait, or cut by the gateway's own routing deadline, is the model's stall and
+    // is written as the stall row the readers already consume (see streamDisconnectStall.ts).
+    // Flag off: classifyStreamDisconnectStall returns null without reading anything else.
+    const disconnectStall = classifyStreamDisconnectStall({
+      enabled: isStreamDisconnectStallMarkEnabled(),
+      statusCode,
+      errorCode,
+      timing: contentTimer ? contentTimer.snapshot() : null,
+      waitedMs: Date.now() - startTime,
+      minWaitMs: resolveStreamDisconnectStallMinMs(),
+      deadlineKind: routingDeadlineKind(clientRawRequest?.signal?.reason),
+    });
+    if (disconnectStall) {
+      persistFailureUsage(disconnectStall.status, disconnectStall.code);
       return;
     }
     persistFailureUsage(statusCode, errorCode);
