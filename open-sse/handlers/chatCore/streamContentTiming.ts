@@ -75,6 +75,20 @@ export function isContentTimingEnabled(env: NodeJS.ProcessEnv = process.env): bo
   return !(raw === "0" || raw === "false" || raw === "no" || raw === "off");
 }
 
+/**
+ * USAGE_TTFT_FIRST_CONTENT (default OFF; 1, true, yes, on). A streamed success row's
+ * usage_history.ttft_ms is the time to the first content-bearing event when it is known, else
+ * the first upstream event, else NULL (see streamingUsageStats.ts). Off: ttft_ms is what it has
+ * always been, the total latency, because the stream completion passes no time to first token and
+ * the usage writer stores the total in its place. Read at call time.
+ */
+export function isUsageTtftFirstContentEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = String(env.USAGE_TTFT_FIRST_CONTENT ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
 type Kind = "none" | "content" | "text";
 
 function nonEmptyString(value: unknown): boolean {
