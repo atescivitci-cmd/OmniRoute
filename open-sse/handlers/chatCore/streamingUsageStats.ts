@@ -50,18 +50,30 @@ export type RecordStreamingUsageStatsContext = {
  * USAGE_TTFT_FIRST_CONTENT: the time to first token fields of a streamed row.
  * Off (default): the caller's `ttft` as always, which the stream completion leaves unset on a
  * success, so the usage writer stores the total latency in ttft_ms.
- * On: the first content-bearing event, else the first upstream event, else unknown (NULL). A value
- * is never invented and the total latency is never substituted.
+ * On, in this order, never anything else:
+ *   1. the first content-bearing event, when the content timer measured it;
+ *   2. the first upstream event, only when the timer says content WAS seen but its time is missing;
+ *   3. unknown (NULL).
+ * A stream that ended without content, and a stream whose content is not known (no timer, timing
+ * unknown) is unknown: the first event of such a stream is a protocol event (about 1 s on Claude),
+ * which would flatter a stream that produced nothing. Zero is never invented and the total latency
+ * is never substituted. This also covers the safeguards relay, which passes its total as `ttft`
+ * and is ignored here when the flag is on.
  */
 function resolveStreamingTtft(ctx: RecordStreamingUsageStatsContext): {
   timeToFirstTokenMs?: number;
   ttftUnknown?: true;
 } {
   if (!isUsageTtftFirstContentEnabled()) return { timeToFirstTokenMs: ctx.ttft };
-  const known = [ctx.contentTiming?.firstContentMs, ctx.firstEventMs].find(
-    (value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0
-  );
-  return known === undefined ? { ttftUnknown: true } : { timeToFirstTokenMs: known };
+  const valid = (value: unknown): value is number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const timing = ctx.contentTiming;
+  if (timing?.endedWithoutContent === true) return { ttftUnknown: true };
+  if (valid(timing?.firstContentMs)) return { timeToFirstTokenMs: timing.firstContentMs };
+  if (timing?.endedWithoutContent === false && valid(ctx.firstEventMs)) {
+    return { timeToFirstTokenMs: ctx.firstEventMs };
+  }
+  return { ttftUnknown: true };
 }
 
 function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsContext): void {

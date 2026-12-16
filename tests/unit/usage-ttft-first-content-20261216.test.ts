@@ -111,18 +111,42 @@ test("flag on: ttft_ms is the time to the first content-bearing event", async ()
   assert.ok(row.latency_ms >= 5000, "latency_ms is still the total");
 });
 
-test("flag on: first content unknown falls back to the first upstream event", async () => {
+test("flag on: first content time missing but content seen falls back to the first upstream event", async () => {
   process.env[FLAG] = "1";
   recordStreamingUsageStats(
     USAGE,
     ctx("on-event", {
-      contentTiming: { firstContentMs: null, firstTextDeltaMs: null, endedWithoutContent: null },
+      contentTiming: { firstContentMs: null, firstTextDeltaMs: null, endedWithoutContent: false },
       firstEventMs: 300,
     })
   );
   assert.equal((await rowFor("on-event")).ttft_ms, 300);
-  recordStreamingUsageStats(USAGE, ctx("on-event-notiming", { firstEventMs: 450 }));
-  assert.equal((await rowFor("on-event-notiming")).ttft_ms, 450);
+});
+
+test("flag on: a stream that ended without content stores NULL, not the flattering first event", async () => {
+  process.env[FLAG] = "1";
+  recordStreamingUsageStats(
+    USAGE,
+    ctx("on-empty", {
+      contentTiming: { firstContentMs: null, firstTextDeltaMs: null, endedWithoutContent: true },
+      firstEventMs: 300,
+    })
+  );
+  assert.equal((await rowFor("on-empty")).ttft_ms, null);
+});
+
+test("flag on: content seen is not known (no timer, or timing unknown) stores NULL, never the first event", async () => {
+  process.env[FLAG] = "1";
+  recordStreamingUsageStats(USAGE, ctx("on-notiming", { firstEventMs: 450 }));
+  assert.equal((await rowFor("on-notiming")).ttft_ms, null);
+  recordStreamingUsageStats(
+    USAGE,
+    ctx("on-unknown-timing", {
+      contentTiming: { firstContentMs: null, firstTextDeltaMs: null, endedWithoutContent: null },
+      firstEventMs: 300,
+    })
+  );
+  assert.equal((await rowFor("on-unknown-timing")).ttft_ms, null);
 });
 
 test("flag on: nothing known stores NULL, never zero and never the total", async () => {
@@ -130,7 +154,13 @@ test("flag on: nothing known stores NULL, never zero and never the total", async
   recordStreamingUsageStats(USAGE, ctx("on-unknown"));
   const row = await rowFor("on-unknown");
   assert.equal(row.ttft_ms, null);
-  recordStreamingUsageStats(USAGE, ctx("on-unknown-null-event", { firstEventMs: null }));
+  recordStreamingUsageStats(
+    USAGE,
+    ctx("on-unknown-null-event", {
+      contentTiming: { firstContentMs: null, firstTextDeltaMs: null, endedWithoutContent: false },
+      firstEventMs: null,
+    })
+  );
   assert.equal((await rowFor("on-unknown-null-event")).ttft_ms, null);
 });
 
@@ -143,4 +173,33 @@ test("flag on: a first content of 0 ms is a real value, not unknown", async () =
     })
   );
   assert.equal((await rowFor("on-zero")).ttft_ms, 0);
+});
+
+test("flag on: the safeguards relay path (explicit ttft = total) gets the same treatment", async () => {
+  const { recordSafeguardsRelayUsage } =
+    await import("../../open-sse/handlers/chatCore/safeguardsRelayUsage.ts");
+  const relayCtx = (model: string, contentTiming?: Record<string, unknown>) => ({
+    status: 200,
+    provider: "ttft-prov",
+    model,
+    startTime: Date.now() - 5000,
+    connectionId: "conn-ttft",
+    apiKeyInfo: { id: "key-ttft", name: "Key" },
+    effectiveServiceTier: "standard" as const,
+    isCombo: false,
+    comboStrategy: null,
+    contentTiming,
+    calculateCost: async () => 0,
+    recordCost: () => undefined,
+  });
+  // Flag off: the relay stores its explicit total, as before.
+  recordSafeguardsRelayUsage(USAGE, relayCtx("relay-off", TIMING) as never);
+  const off = await rowFor("relay-off");
+  assert.equal(off.ttft_ms, off.latency_ms);
+  // Flag on: first content when known, NULL when the relay has no content timing.
+  process.env[FLAG] = "1";
+  recordSafeguardsRelayUsage(USAGE, relayCtx("relay-on", TIMING) as never);
+  assert.equal((await rowFor("relay-on")).ttft_ms, 800);
+  recordSafeguardsRelayUsage(USAGE, relayCtx("relay-on-untimed") as never);
+  assert.equal((await rowFor("relay-on-untimed")).ttft_ms, null);
 });
