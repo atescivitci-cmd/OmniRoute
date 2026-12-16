@@ -333,6 +333,8 @@ import {
   buildClaudePassthroughToolNameMap,
   restoreClaudePassthroughToolNames,
   mergeResponseToolNameMap,
+  collectDeclaredClaudeToolNames,
+  restoreDeclaredToolNameCase,
 } from "./chatCore/passthroughToolNames.ts";
 import { resolveCompressionSettings } from "./chatCore/compressionSettings.ts";
 import { isCompressionExcluded } from "../services/compression/exclusions.ts";
@@ -2656,6 +2658,9 @@ async function handleChatCoreRequest({
       ? translatedAliasMap
       : nativeClaudeToolNameMap;
   delete translatedBody._disableToolPrefix;
+  // ROUTING_CLAUDE_PASSTHROUGH_TOOLNAME_RESTORE: tool names the client declared, used to put a
+  // case-drifted tool_use name ("bash") back to the declared one ("Bash"). Claude passthrough only.
+  const claudeDeclaredToolNames = isClaudePassthrough ? collectDeclaredClaudeToolNames(body) : null;
 
   // Update model in body — use resolved alias so the provider gets the correct model ID (#472)
   // Strip provider/alias prefix if it exactly matches the routing prefix so upstream receives the raw model name (#1261)
@@ -5237,9 +5242,12 @@ async function handleChatCoreRequest({
       }
     }
 
-    const responseToolNameMap = mergeResponseToolNameMap(
-      toolNameMap,
-      (finalBody as Record<string, unknown> | null | undefined) ?? null
+    const responseToolNameMap = restoreDeclaredToolNameCase(
+      mergeResponseToolNameMap(
+        toolNameMap,
+        (finalBody as Record<string, unknown> | null | undefined) ?? null
+      ),
+      claudeDeclaredToolNames
     );
 
     if (sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.CLAUDE) {
@@ -5931,9 +5939,12 @@ async function handleChatCoreRequest({
 
   // Create transform stream with logger for streaming response
   let transformStream;
-  const responseToolNameMap = mergeResponseToolNameMap(
-    toolNameMap,
-    (finalBody as Record<string, unknown> | null | undefined) ?? null
+  const responseToolNameMap = restoreDeclaredToolNameCase(
+    mergeResponseToolNameMap(
+      toolNameMap,
+      (finalBody as Record<string, unknown> | null | undefined) ?? null
+    ),
+    claudeDeclaredToolNames
   );
 
   let streamCompletionRecorded = false;
