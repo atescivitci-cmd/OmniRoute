@@ -14,7 +14,10 @@ import { saveRequestUsage } from "@/lib/usageDb";
 import { recordTokenUsage } from "../../services/tokenLimitCounter.ts";
 import { computeBillableTokens } from "./upstreamTimeouts.ts";
 import { type EffectiveServiceTier } from "./serviceTier.ts";
-import type { UsageContentTimingFields } from "./streamContentTiming.ts";
+import {
+  isUsageTtftFirstContentEnabled,
+  type UsageContentTimingFields,
+} from "./streamContentTiming.ts";
 import {
   isStreamIncompleteMarkerEnabled,
   STREAM_INCOMPLETE_CODE,
@@ -43,8 +46,26 @@ export type RecordStreamingUsageStatsContext = {
   maxTokens?: number | null;
 };
 
+/**
+ * USAGE_TTFT_FIRST_CONTENT: the time to first token fields of a streamed row.
+ * Off (default): the caller's `ttft` as always, which the stream completion leaves unset on a
+ * success, so the usage writer stores the total latency in ttft_ms.
+ * On: the first content-bearing event, else the first upstream event, else unknown (NULL). A value
+ * is never invented and the total latency is never substituted.
+ */
+function resolveStreamingTtft(ctx: RecordStreamingUsageStatsContext): {
+  timeToFirstTokenMs?: number;
+  ttftUnknown?: true;
+} {
+  if (!isUsageTtftFirstContentEnabled()) return { timeToFirstTokenMs: ctx.ttft };
+  const known = [ctx.contentTiming?.firstContentMs, ctx.firstEventMs].find(
+    (value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0
+  );
+  return known === undefined ? { ttftUnknown: true } : { timeToFirstTokenMs: known };
+}
+
 function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsContext): void {
-  const { provider, model, streamStatus, startTime, ttft, streamErrorCode } = ctx;
+  const { provider, model, streamStatus, startTime, streamErrorCode } = ctx;
   saveRequestUsage({
     provider: provider || "unknown",
     model: model || "unknown",
@@ -52,7 +73,7 @@ function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsC
     status: String(streamStatus),
     success: streamStatus === 200,
     latencyMs: Date.now() - startTime,
-    timeToFirstTokenMs: ttft,
+    ...resolveStreamingTtft(ctx),
     errorCode:
       streamStatus === 200
         ? ctx.streamIncomplete === true && isStreamIncompleteMarkerEnabled()
