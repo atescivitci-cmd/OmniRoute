@@ -602,6 +602,11 @@ export interface UsageEntry {
   success?: boolean;
   latencyMs?: number;
   timeToFirstTokenMs?: number;
+  /**
+   * USAGE_TTFT_FIRST_CONTENT: the time to first token is unknown, so ttft_ms is stored NULL. Without
+   * it a missing timeToFirstTokenMs is stored as the total latency (the long-standing behaviour).
+   */
+  ttftUnknown?: boolean;
   errorCode?: string | null;
   /** ISO timestamp; defaults to `new Date().toISOString()` when omitted. */
   timestamp?: string;
@@ -792,11 +797,13 @@ export async function saveRequestUsage(entry: UsageEntry) {
         entry.status || null,
         entry.success === false ? 0 : 1,
         Number.isFinite(Number(entry.latencyMs)) ? Number(entry.latencyMs) : 0,
-        Number.isFinite(Number(entry.timeToFirstTokenMs))
-          ? Number(entry.timeToFirstTokenMs)
-          : Number.isFinite(Number(entry.latencyMs))
-            ? Number(entry.latencyMs)
-            : 0,
+        entry.ttftUnknown === true
+          ? null
+          : Number.isFinite(Number(entry.timeToFirstTokenMs))
+            ? Number(entry.timeToFirstTokenMs)
+            : Number.isFinite(Number(entry.latencyMs))
+              ? Number(entry.latencyMs)
+              : 0,
         entry.errorCode || null,
         entry.comboStrategy || entry.combo_strategy || null,
         entry.endpoint || null,
