@@ -37,6 +37,13 @@ export type StreamContentTimer = {
   /** Upstream closed cleanly: process any unterminated final line and mark the stream closed. */
   close(): void;
   snapshot(): StreamContentTiming;
+  /**
+   * True only when the observation can be trusted to say "no content": the observer never failed,
+   * at least one SSE `data:` line was seen (so the stream is SSE at all), and no line was skipped
+   * for size. A false answer means "unknown", never "no content". A consumer that needs the
+   * negative claim (ROUTING_STREAM_DISCONNECT_STALL_MARK) must treat a missing method as false.
+   */
+  isReliable?(): boolean;
 };
 
 /** The three usage_history columns written from a timer (null = not observed). */
@@ -207,6 +214,9 @@ export function createStreamContentTimer(
   let carry = "";
   let disabled = false;
   let closed = false;
+  // The negative claim ("no content") is only as good as what the tap could read: see isReliable.
+  let sawDataLine = false;
+  let lossy = false;
 
   const mark = (kind: Kind): void => {
     if (kind === "none") return;
@@ -217,9 +227,13 @@ export function createStreamContentTimer(
 
   const handleLine = (rawLine: string): void => {
     if (firstContentMs !== null && firstTextDeltaMs !== null) return;
-    if (rawLine.length > MAX_LINE_CHARS) return;
+    if (rawLine.length > MAX_LINE_CHARS) {
+      lossy = true;
+      return;
+    }
     const line = rawLine.trim();
     if (!line.startsWith("data:")) return;
+    sawDataLine = true;
     const payload = line.slice(5).trim();
     if (!payload || payload === "[DONE]" || payload[0] !== "{") return;
     let parsed: unknown;
@@ -239,12 +253,18 @@ export function createStreamContentTimer(
         carry += text;
         const lastNewline = carry.lastIndexOf("\n");
         if (lastNewline < 0) {
-          if (carry.length > MAX_CARRY_CHARS) carry = "";
+          if (carry.length > MAX_CARRY_CHARS) {
+            carry = "";
+            lossy = true;
+          }
           return;
         }
         const complete = carry.slice(0, lastNewline);
         carry = carry.slice(lastNewline + 1);
-        if (carry.length > MAX_CARRY_CHARS) carry = "";
+        if (carry.length > MAX_CARRY_CHARS) {
+          carry = "";
+          lossy = true;
+        }
         for (const line of complete.split("\n")) handleLine(line);
       } catch {
         disabled = true;
@@ -262,6 +282,9 @@ export function createStreamContentTimer(
       } catch {
         disabled = true;
       }
+    },
+    isReliable(): boolean {
+      return !disabled && !lossy && sawDataLine;
     },
     snapshot(): StreamContentTiming {
       return {

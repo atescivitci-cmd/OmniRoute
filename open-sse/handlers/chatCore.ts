@@ -325,7 +325,7 @@ import { adaptBodyForCompression } from "../services/compression/bodyAdapter.ts"
 import { ensureEngineBreakdown } from "../services/compression/engineBreakdown.ts";
 import { handleBypassRequest } from "../utils/bypassHandler.ts";
 import { saveRequestUsage, trackPendingRequest, appendRequestLog } from "@/lib/usageDb";
-import { runWithRequestClass } from "@/lib/usage/requestClassContext";
+import { getRequestClass, runWithRequestClass } from "@/lib/usage/requestClassContext";
 import { deriveRequestClass } from "../services/autoCombo/requestClass.ts";
 import { fairSelectionSettings } from "../services/autoCombo/fairSelectionSettings.ts";
 import { isLearnableContextRejection, recordContextRejection } from "@/lib/db/learnedContextCaps";
@@ -746,6 +746,9 @@ async function handleChatCoreRequest({
   // request's own signal must also be aborted, because the abort branches match by message and
   // would otherwise label a local stream glitch ("controller is already closed") a deadline.
   const requestUsageSource = getUsageSource();
+  // The request class, captured now for the same reason: the stream abort callbacks that write the
+  // disconnect rows run outside this request's async context, where it reads back as null.
+  const requestClassAtStart = getRequestClass();
   // The same holds for a request OmniRoute's own routing deadline cuts BEFORE any response (combo
   // or target deadline): the provider did not answer in time, so the model's usage record must say
   // so, or the router never learns that it stalls and keeps choosing it. A stream that was already
@@ -6183,13 +6186,23 @@ async function handleChatCoreRequest({
       enabled: isStreamDisconnectStallMarkEnabled(),
       statusCode,
       errorCode,
-      timing: contentTimer ? contentTimer.snapshot() : null,
+      timing: contentTimer
+        ? {
+            sawContent: contentTimer.snapshot().sawContent,
+            // A timer without isReliable cannot vouch for a negative: unknown, never "no content".
+            reliable: contentTimer.isReliable ? contentTimer.isReliable() : false,
+          }
+        : null,
+      requestClass: requestClassAtStart,
       waitedMs: Date.now() - startTime,
       minWaitMs: resolveStreamDisconnectStallMinMs(),
       deadlineKind: routingDeadlineKind(clientRawRequest?.signal?.reason),
     });
     if (disconnectStall) {
-      persistFailureUsage(disconnectStall.status, disconnectStall.code);
+      // Bind the class captured at start: the row is written from the abort callback.
+      runWithRequestClass(disconnectStall.requestClass, () =>
+        persistFailureUsage(disconnectStall.status, disconnectStall.code)
+      );
       return;
     }
     persistFailureUsage(statusCode, errorCode);
