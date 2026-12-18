@@ -107,6 +107,11 @@ import {
   toUsageContentTimingFields,
   type StreamContentTimer,
 } from "./chatCore/streamContentTiming.ts";
+import {
+  classifyStreamDisconnectStall,
+  isStreamDisconnectStallMarkEnabled,
+  resolveStreamDisconnectStallMinMs,
+} from "./chatCore/streamDisconnectStall.ts";
 import { resolveRequestedMaxTokens } from "./chatCore/requestedMaxTokens.ts";
 import { sanitizeChatRequestBody } from "./chatCore/sanitization.ts";
 import {
@@ -320,7 +325,7 @@ import { adaptBodyForCompression } from "../services/compression/bodyAdapter.ts"
 import { ensureEngineBreakdown } from "../services/compression/engineBreakdown.ts";
 import { handleBypassRequest } from "../utils/bypassHandler.ts";
 import { saveRequestUsage, trackPendingRequest, appendRequestLog } from "@/lib/usageDb";
-import { runWithRequestClass } from "@/lib/usage/requestClassContext";
+import { getRequestClass, runWithRequestClass } from "@/lib/usage/requestClassContext";
 import { deriveRequestClass } from "../services/autoCombo/requestClass.ts";
 import { fairSelectionSettings } from "../services/autoCombo/fairSelectionSettings.ts";
 import { isLearnableContextRejection, recordContextRejection } from "@/lib/db/learnedContextCaps";
@@ -741,6 +746,9 @@ async function handleChatCoreRequest({
   // request's own signal must also be aborted, because the abort branches match by message and
   // would otherwise label a local stream glitch ("controller is already closed") a deadline.
   const requestUsageSource = getUsageSource();
+  // The request class, captured now for the same reason: the stream abort callbacks that write the
+  // disconnect rows run outside this request's async context, where it reads back as null.
+  const requestClassAtStart = getRequestClass();
   // The same holds for a request OmniRoute's own routing deadline cuts BEFORE any response (combo
   // or target deadline): the provider did not answer in time, so the model's usage record must say
   // so, or the router never learns that it stalls and keeps choosing it. A stream that was already
@@ -6167,6 +6175,33 @@ async function handleChatCoreRequest({
       // Bind the tag for the write itself: the abort callback may run outside the probe's context.
       runWithUsageSource(requestUsageSource, () =>
         persistFailureUsage(HTTP_STATUS.GATEWAY_TIMEOUT, "probe_deadline")
+      );
+      return;
+    }
+    // ROUTING_STREAM_DISCONNECT_STALL_MARK (default off): a close with no content ever seen, after
+    // a stall-length wait, or cut by the gateway's own routing deadline, is the model's stall and
+    // is written as the stall row the readers already consume (see streamDisconnectStall.ts).
+    // Flag off: classifyStreamDisconnectStall returns null without reading anything else.
+    const disconnectStall = classifyStreamDisconnectStall({
+      enabled: isStreamDisconnectStallMarkEnabled(),
+      statusCode,
+      errorCode,
+      timing: contentTimer
+        ? {
+            sawContent: contentTimer.snapshot().sawContent,
+            // A timer without isReliable cannot vouch for a negative: unknown, never "no content".
+            reliable: contentTimer.isReliable ? contentTimer.isReliable() : false,
+          }
+        : null,
+      requestClass: requestClassAtStart,
+      waitedMs: Date.now() - startTime,
+      minWaitMs: resolveStreamDisconnectStallMinMs(),
+      deadlineKind: routingDeadlineKind(clientRawRequest?.signal?.reason),
+    });
+    if (disconnectStall) {
+      // Bind the class captured at start: the row is written from the abort callback.
+      runWithRequestClass(disconnectStall.requestClass, () =>
+        persistFailureUsage(disconnectStall.status, disconnectStall.code)
       );
       return;
     }
