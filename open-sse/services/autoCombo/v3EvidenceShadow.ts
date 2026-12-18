@@ -18,10 +18,17 @@
  * Evidence file (env ROUTING_V3_EVIDENCE_FILE):
  *   {"version":1,"source":"...","generated":"...","params":{"k":0.3,"clamp":0.03,"shrink_ks":40},
  *    "models":{"provider/model":{"rate":0.978,"n":45,"banded":true,"ci":[lo,hi],"v3_id":"..."}}}
- * Keys are BASE ids. A live candidate is matched to an entry in this order: exact lower-cased key,
- * the entry's `v3_id` alias, then the key with any `@suffix` removed and its trailing effort word
- * removed (effortVariant, the same rule that collapses effort variants in the ranking). Every
- * candidate that resolves to the same entry gets the same delta.
+ * Keys are BASE ids. The hook keys each live candidate by its canonical `provider/model` (provider
+ * aliases such as cx/cc resolved by resolveCanonicalProviderModel, the same call tieIdentity() uses),
+ * falling back to the raw combo string. A key is matched to an entry in this order: exact
+ * lower-cased key, the entry's `v3_id` or one of its optional explicit `aliases` (an array of
+ * provider/model strings, validated like v3_id: an alias that is another entry's key or alias, or
+ * is repeated, rejects the whole file), then progressively shortened forms of the key: with a
+ * trailing `@suffix` removed, then a trailing `__tier_<word>`, then a trailing `[..]` bracket suffix
+ * (e.g. `[1m]`), then a trailing `-thinking`, then a trailing effort word (effortVariant, the same
+ * rule that collapses effort variants in the ranking). Each step is tried once, in that order, and
+ * only at the END of the id, so `__tier_` in the middle of an id is never stripped. No fuzzy or
+ * prefix matching exists. Every candidate that resolves to the same entry gets the same delta.
  * Validated strictly; invalid or missing = shadow does nothing, with ONE warning per distinct file
  * state. Loaded at first use; mtime and size are re-checked at most every 60 s (one stat per
  * minute, one read only when either changed). Never read per request.
@@ -48,6 +55,9 @@ export const MAX_V3_K = 1;
 export const MAX_V3_CLAMP = 0.1;
 export const MAX_V3_SHRINK_KS = 10_000;
 export const MAX_V3_MODELS = 5_000;
+export const MAX_V3_ALIASES_PER_MODEL = 16;
+/** Live ids longer than this never match (and never cost regex time); real model ids are far shorter. */
+export const MAX_RESOLVE_ID_LENGTH = 512;
 export const MAX_EVIDENCE_FILE_BYTES = 1024 * 1024;
 /** After this many decisions with evidence loaded, log once which file keys matched no candidate. */
 export const UNMATCHED_REPORT_AFTER_DECISIONS = 200;
@@ -71,6 +81,8 @@ export interface V3ModelEvidence {
   ci?: [number, number];
   /** Optional alias (lower-cased): the id V3 measured, when it differs from the base key. */
   v3Id?: string;
+  /** Optional extra aliases (lower-cased provider/model ids) that map to this entry. */
+  aliases?: string[];
 }
 
 export interface V3Evidence {
@@ -146,6 +158,25 @@ export function parseEvidenceFile(text: string): V3Parse {
     const rawAlias = value.v3_id;
     if (rawAlias !== undefined && (typeof rawAlias !== "string" || !rawAlias.includes("/")))
       return { ok: false, reason: `model "${key.slice(0, 80)}" v3_id invalid` };
+    const rawAliases = value.aliases;
+    let extraAliases: string[] | undefined;
+    if (rawAliases !== undefined) {
+      if (!Array.isArray(rawAliases) || rawAliases.length > MAX_V3_ALIASES_PER_MODEL)
+        return { ok: false, reason: `model "${key.slice(0, 80)}" aliases invalid` };
+      extraAliases = [];
+      for (const alias of rawAliases) {
+        const normalized = typeof alias === "string" ? alias.trim().toLowerCase() : "";
+        if (
+          !normalized ||
+          normalized.length > MAX_RESOLVE_ID_LENGTH ||
+          !normalized.includes("/") ||
+          normalized.startsWith("/") ||
+          normalized.endsWith("/")
+        )
+          return { ok: false, reason: `model "${key.slice(0, 80)}" aliases invalid` };
+        extraAliases.push(normalized);
+      }
+    }
     if (!isFiniteNumber(rate) || rate < 0 || rate > 1)
       return { ok: false, reason: `model "${key.slice(0, 80)}" rate not in [0,1]` };
     if (!isFiniteNumber(n) || n < 0 || !Number.isInteger(n))
@@ -172,15 +203,19 @@ export function parseEvidenceFile(text: string): V3Parse {
       banded,
       ...(interval && { ci: interval }),
       ...(typeof rawAlias === "string" && { v3Id: rawAlias.trim().toLowerCase() }),
+      ...(extraAliases && extraAliases.length > 0 && { aliases: extraAliases }),
     });
   }
-  // An alias must be unambiguous: not another entry's key and not shared by two entries.
+  // An alias (v3_id or aliases[]) must be unambiguous: not another entry's key and not claimed twice.
+  // An alias equal to its own entry's key is a harmless no-op and is skipped.
   const aliasOwner = new Map<string, string>();
   for (const [key, value] of models) {
-    if (!value.v3Id || value.v3Id === key) continue;
-    if (models.has(value.v3Id) || aliasOwner.has(value.v3Id))
-      return { ok: false, reason: `v3_id "${value.v3Id.slice(0, 80)}" is ambiguous` };
-    aliasOwner.set(value.v3Id, key);
+    for (const alias of [value.v3Id, ...(value.aliases ?? [])]) {
+      if (!alias || alias === key) continue;
+      if (models.has(alias) || aliasOwner.has(alias))
+        return { ok: false, reason: `alias "${alias.slice(0, 80)}" is ambiguous` };
+      aliasOwner.set(alias, key);
+    }
   }
   const str = (value: unknown) => (typeof value === "string" ? value.slice(0, 200) : null);
   return {
@@ -213,7 +248,7 @@ export function nudgeDelta(shrunk: number, meanShrunk: number, k: number, clamp:
   return delta === 0 ? 0 : delta; // never -0
 }
 
-export type MatchVia = "exact" | "v3_id" | "base";
+export type MatchVia = "exact" | "v3_id" | "alias" | "base";
 
 export interface V3Resolution {
   /** The evidence file key this candidate resolved to. */
@@ -231,37 +266,72 @@ export interface V3DeltaTable {
   banded: number;
   /** Every key in the file, scored or not. */
   fileKeys: string[];
-  /** Match a live candidate id to a file entry: exact, then v3_id, then effort-stripped base. */
+  /** Every key whose entry has banded=true, whether or not its delta is exactly 0. */
+  bandedKeys: string[];
+  /**
+   * Match a live candidate id to a file entry: exact, then v3_id / aliases, then progressively
+   * shortened forms (see the header). Never throws; anything that is not a short string is null.
+   */
   resolve(candidateKey: string): V3Resolution | null;
 }
 
 const MAX_RESOLVE_CACHE = 10_000;
-const stripConnectionSuffix = (key: string) => key.replace(/@[^/@]*$/, "");
+const CONNECTION_SUFFIX = /@[^/@]*$/;
+const TIER_SUFFIX = /__tier_[a-z0-9]{1,16}$/;
+const BRACKET_SUFFIX = /\[[^[\]/]{0,16}\]$/;
+const THINKING_SUFFIX = /-thinking$/;
+
+/**
+ * The id with its trailing decorations removed one kind at a time, each tried once and only at the
+ * end of the id, most specific form first: the id itself, then without `@connection`, without
+ * `__tier_<word>`, without `[..]`, without `-thinking`, without the effort word. Pure; the input is
+ * already lower-cased and short (see MAX_RESOLVE_ID_LENGTH).
+ */
+function shortenedForms(id: string): string[] {
+  const forms = [id];
+  let current = id;
+  for (const step of [
+    (value: string) => value.replace(CONNECTION_SUFFIX, ""),
+    (value: string) => value.replace(TIER_SUFFIX, ""),
+    (value: string) => value.replace(BRACKET_SUFFIX, ""),
+    (value: string) => value.replace(THINKING_SUFFIX, ""),
+    (value: string) => effortVariant(value).base.toLowerCase(),
+  ]) {
+    const next = step(current);
+    if (next !== current && next) {
+      forms.push(next);
+      current = next;
+    }
+  }
+  return forms;
+}
 
 /** Per-model deltas for every banded model in the file; every other model is absent (delta 0). */
 export function buildDeltaTable(evidence: V3Evidence): V3DeltaTable {
   const banded = [...evidence.models.entries()].filter(([, value]) => value.banded);
   const deltas = new Map<string, number>();
-  const aliases = new Map<string, string>();
+  // v3_id first, then aliases[]; parseEvidenceFile guarantees no alias is claimed twice.
+  const aliases = new Map<string, { fileKey: string; via: "v3_id" | "alias" }>();
   for (const [key, value] of evidence.models) {
-    if (value.v3Id && value.v3Id !== key) aliases.set(value.v3Id, key);
+    if (value.v3Id && value.v3Id !== key) aliases.set(value.v3Id, { fileKey: key, via: "v3_id" });
+    for (const alias of value.aliases ?? [])
+      if (alias !== key && !aliases.has(alias)) aliases.set(alias, { fileKey: key, via: "alias" });
   }
   const cache = new Map<string, V3Resolution | null>();
   const resolveUncached = (candidateKey: string): { fileKey: string; via: MatchVia } | null => {
-    if (evidence.models.has(candidateKey)) return { fileKey: candidateKey, via: "exact" };
-    const alias = aliases.get(candidateKey);
-    if (alias) return { fileKey: alias, via: "v3_id" };
-    const stripped = stripConnectionSuffix(candidateKey);
-    const base = effortVariant(stripped).base.toLowerCase();
-    for (const probe of stripped === base ? [stripped] : [stripped, base]) {
-      if (evidence.models.has(probe)) return { fileKey: probe, via: "base" };
-      const viaAlias = aliases.get(probe);
-      if (viaAlias) return { fileKey: viaAlias, via: "v3_id" };
+    const forms = shortenedForms(candidateKey);
+    for (let i = 0; i < forms.length; i++) {
+      const form = forms[i];
+      if (evidence.models.has(form)) return { fileKey: form, via: i === 0 ? "exact" : "base" };
+      const alias = aliases.get(form);
+      if (alias) return alias;
     }
     return null;
   };
   const resolve = (candidateKey: string): V3Resolution | null => {
-    const key = candidateKey.toLowerCase();
+    if (typeof candidateKey !== "string") return null;
+    const key = candidateKey.trim().toLowerCase();
+    if (!key || key.length > MAX_RESOLVE_ID_LENGTH) return null;
     if (cache.has(key)) return cache.get(key)!;
     const hit = resolveUncached(key);
     const resolution = hit ? { ...hit, delta: deltas.get(hit.fileKey) ?? 0 } : null;
@@ -270,8 +340,9 @@ export function buildDeltaTable(evidence: V3Evidence): V3DeltaTable {
     return resolution;
   };
   const fileKeys = [...evidence.models.keys()];
+  const bandedKeys = banded.map(([key]) => key);
   if (!banded.length)
-    return { deltas, meanRate: null, meanShrunk: null, banded: 0, fileKeys, resolve };
+    return { deltas, meanRate: null, meanShrunk: null, banded: 0, fileKeys, bandedKeys, resolve };
   const meanRate = banded.reduce((sum, [, v]) => sum + v.rate, 0) / banded.length;
   const shrunk = banded.map(
     ([key, v]) => [key, shrunkRate(v.rate, v.n, meanRate, evidence.params.shrinkKs)] as const
@@ -281,7 +352,7 @@ export function buildDeltaTable(evidence: V3Evidence): V3DeltaTable {
     const delta = nudgeDelta(s, meanShrunk, evidence.params.k, evidence.params.clamp);
     if (delta !== 0) deltas.set(key, delta);
   }
-  return { deltas, meanRate, meanShrunk, banded: banded.length, fileKeys, resolve };
+  return { deltas, meanRate, meanShrunk, banded: banded.length, fileKeys, bandedKeys, resolve };
 }
 
 /** One ranked candidate as the comparator sees it. `group` is the lexicographic prefix. */
@@ -645,6 +716,7 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
         if (!unmatchedReported && decisionsSinceLoad >= UNMATCHED_REPORT_AFTER_DECISIONS) {
           unmatchedReported = true;
           const missing = table.fileKeys.filter((key) => !seenFileKeys.has(key));
+          const bandedKeySet = new Set(table.bandedKeys);
           enqueue(
             JSON.stringify({
               type: "unmatched",
@@ -653,7 +725,11 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
               evidenceVersion: evidenceVersionLabel,
               fileKeys: table.fileKeys.length,
               unmatchedFileKeys: missing.slice(0, 200),
-              unmatchedBanded: missing.filter((key) => table!.deltas.has(key)).slice(0, 200),
+              // Banded models with no matching live candidate, whatever their delta (a banded model
+              // with delta exactly 0 that went unmatched is still unmatched); the nonzero-delta
+              // subset is kept separately for the old view.
+              unmatchedBanded: missing.filter((key) => bandedKeySet.has(key)).slice(0, 200),
+              unmatchedBandedNonzero: missing.filter((key) => table!.deltas.has(key)).slice(0, 200),
             })
           );
         }
