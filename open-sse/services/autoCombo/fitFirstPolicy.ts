@@ -23,6 +23,7 @@ import {
   type CandidateProvenance,
 } from "./candidateProvenance.ts";
 import { classifyToolContinuation } from "./toolContinuation.ts";
+import { v3ShadowEnabled, v3ShadowRuntime } from "./v3EvidenceShadow.ts";
 import { createHash } from "node:crypto";
 import { effectiveZeroCostProviders } from "./sharedZeroCostProviders.ts";
 import { localFallbackTier } from "./localFallbackPolicy.ts";
@@ -1924,6 +1925,28 @@ export function rankFitFirstFreeCandidates(args: {
       localTier: localTierOf,
       unproven,
     });
+  }
+
+  // ROUTING_V3_EVIDENCE_SHADOW (default off): observation only. Computes what a bounded V3 evidence
+  // nudge WOULD have picked next to the real tiered pick and logs the difference. It reads `ranked`
+  // and returns nothing; any failure is swallowed, so it can never change the decision.
+  if (tiered && v3ShadowEnabled()) {
+    try {
+      v3ShadowRuntime().observe({
+        entries: ranked.map((entry) => ({
+          key: (candidateModelString(entry.candidate) || "").toLowerCase(),
+          group: [failureAvoidanceTier(entry.candidate), belowFloor(entry), unproven(entry)],
+          score: entry.factors.score,
+          tieBreaker: entry.tieBreaker,
+        })),
+        actualKey: (candidateModelString(ranked[0].candidate) || "").toLowerCase(),
+        tier,
+        requestClass: deriveRequestClass(args.body),
+        decisionKey: typeof fingerprint === "string" ? fingerprint.slice(0, 32) : null,
+      });
+    } catch {
+      /* shadow must never affect routing */
+    }
   }
 
   return {

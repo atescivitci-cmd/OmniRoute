@@ -1,0 +1,199 @@
+{
+ "version": 1,
+ "source": "V3 probe run 2026-12-17/18, analysis out_final (UNVERIFIED), pack core hash 43e839ef...",
+ "generated": "2026-12-18",
+ "params": {
+  "k": 0.3,
+  "clamp": 0.03,
+  "shrink_ks": 40
+ },
+ "models": {
+  "claude/claude-fable-5": {
+   "rate": 0.6,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.3575,
+    0.8018
+   ],
+   "capped_share": 0.4,
+   "v3_id": "claude/claude-fable-5"
+  },
+  "claude/claude-opus-4-6": {
+   "rate": 0.7333,
+   "n": 45,
+   "banded": true,
+   "ci": [
+    0.4805,
+    0.891
+   ],
+   "capped_share": 0.067,
+   "v3_id": "claude/claude-opus-4-6"
+  },
+  "claude/claude-opus-5": {
+   "rate": 0.6444,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.3969,
+    0.8331
+   ],
+   "capped_share": 0.4,
+   "v3_id": "claude/claude-opus-5"
+  },
+  "claude/claude-sonnet-5-5": {
+   "rate": 0.8,
+   "n": 45,
+   "banded": true,
+   "ci": [
+    0.5481,
+    0.9295
+   ],
+   "capped_share": 0.2,
+   "v3_id": "claude/claude-sonnet-5-5"
+  },
+  "codex/gpt-5.6-luna": {
+   "rate": 0.8667,
+   "n": 45,
+   "banded": true,
+   "ci": [
+    0.6212,
+    0.9626
+   ],
+   "capped_share": 0.0,
+   "v3_id": "codex/gpt-5.6-luna"
+  },
+  "codex/gpt-5.6-sol": {
+   "rate": 0.9778,
+   "n": 45,
+   "banded": true,
+   "ci": [
+    0.7624,
+    0.9983
+   ],
+   "capped_share": 0.0,
+   "v3_id": "codex/gpt-5.6-sol"
+  },
+  "codex/gpt-5.6-terra": {
+   "rate": 0.9778,
+   "n": 45,
+   "banded": true,
+   "ci": [
+    0.7624,
+    0.9983
+   ],
+   "capped_share": 0.0,
+   "v3_id": "codex/gpt-5.6-terra-high"
+  },
+  "gemini/gemini-3-flash-preview": {
+   "rate": 0.0889,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.0193,
+    0.3261
+   ],
+   "capped_share": 0.8,
+   "v3_id": "gemini/gemini-3-flash-preview"
+  },
+  "gemini/gemini-3.5-flash": {
+   "rate": 0.0889,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.0193,
+    0.3261
+   ],
+   "capped_share": 0.933,
+   "v3_id": "gemini/gemini-3.5-flash"
+  },
+  "nvidia/minimaxai/minimax-m3.1-flash": {
+   "rate": 0.3333,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.1518,
+    0.5829
+   ],
+   "capped_share": 0.667,
+   "v3_id": "nvidia/minimaxai/minimax-m3.1-flash"
+  },
+  "nvidia/nvidia/nemotron-3-ultra-550b-a55b": {
+   "rate": 0.1556,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.0477,
+    0.4039
+   ],
+   "capped_share": 0.822,
+   "v3_id": "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
+  },
+  "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b": {
+   "rate": 0.0,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.0,
+    0.2039
+   ],
+   "capped_share": 0.933,
+   "v3_id": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
+  },
+  "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b": {
+   "rate": 0.1333,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.0374,
+    0.3788
+   ],
+   "capped_share": 0.867,
+   "v3_id": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+  },
+  "nvidia/poolside/laguna-xs-2.1": {
+   "rate": 0.2444,
+   "n": 45,
+   "banded": true,
+   "ci": [
+    0.0956,
+    0.4975
+   ],
+   "capped_share": 0.044,
+   "v3_id": "nvidia/poolside/laguna-xs-2.1"
+  },
+  "nvidia/stepfun-ai/step-5-preview": {
+   "rate": 0.4222,
+   "n": 45,
+   "banded": false,
+   "ci": [
+    0.2145,
+    0.6617
+   ],
+   "capped_share": 0.578,
+   "v3_id": "nvidia/stepfun-ai/step-5-preview"
+  },
+  "nvidia/thinkingmachines/inkling-2-small": {
+   "rate": 0.2889,
+   "n": 43,
+   "banded": false,
+   "ci": [
+    0.1228,
+    0.5411
+   ],
+   "capped_share": 0.651,
+   "v3_id": "nvidia/thinkingmachines/inkling-2-small"
+  },
+  "xai/grok-4.20-0309-non-reasoning": {
+   "rate": 0.1778,
+   "n": 45,
+   "banded": true,
+   "ci": [
+    0.0588,
+    0.4282
+   ],
+   "capped_share": 0.089,
+   "v3_id": "xai/grok-4.20-0309-non-reasoning"
+  }
+ }
+}
