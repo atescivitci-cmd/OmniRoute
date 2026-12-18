@@ -160,7 +160,10 @@
     0.4975
    ],
    "capped_share": 0.044,
-   "v3_id": "nvidia/poolside/laguna-xs-2.1"
+   "v3_id": "nvidia/poolside/laguna-xs-2.1",
+   "aliases": [
+    "nv/poolside/laguna-xs-2.1"
+   ]
   },
   "nvidia/stepfun-ai/step-5-preview": {
    "rate": 0.4222,
@@ -193,7 +196,10 @@
     0.4282
    ],
    "capped_share": 0.089,
-   "v3_id": "xai/grok-4.20-0309-non-reasoning"
+   "v3_id": "xai/grok-4.20-0309-non-reasoning",
+   "aliases": [
+    "xai/grok-4.20-non-reasoning"
+   ]
   }
  }
 }

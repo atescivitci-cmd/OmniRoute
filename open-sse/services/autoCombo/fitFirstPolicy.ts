@@ -891,6 +891,27 @@ function candidateModelString(candidate: FitFirstCandidate): string {
   return candidate.modelStr || `${candidate.provider}/${candidate.model}`;
 }
 
+/**
+ * Key the V3 evidence shadow uses for a candidate: the canonical `provider/model` (provider alias
+ * resolved exactly as tieIdentity() does, so a combo string with a provider alias reaches the
+ * provider's own id), lower-cased; the raw combo string when canonicalisation yields no provider or model. Pure, never
+ * throws. Only called from the flag-on shadow hook.
+ */
+export function v3ShadowKey(candidate: FitFirstCandidate): string {
+  try {
+    const canonical = resolveCanonicalProviderModel(candidate.provider, candidate.model);
+    if (canonical.provider && canonical.model)
+      return `${canonical.provider}/${canonical.model}`.toLowerCase();
+  } catch {
+    /* fall back to the raw string */
+  }
+  try {
+    return (candidateModelString(candidate) || "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
 function isNonGenerativeSpecialtyModel(candidate: FitFirstCandidate): boolean {
   const model = candidateModelString(candidate).toLowerCase();
   return (
@@ -1934,12 +1955,12 @@ export function rankFitFirstFreeCandidates(args: {
     try {
       v3ShadowRuntime().observe({
         entries: ranked.map((entry) => ({
-          key: (candidateModelString(entry.candidate) || "").toLowerCase(),
+          key: v3ShadowKey(entry.candidate),
           group: [failureAvoidanceTier(entry.candidate), belowFloor(entry), unproven(entry)],
           score: entry.factors.score,
           tieBreaker: entry.tieBreaker,
         })),
-        actualKey: (candidateModelString(ranked[0].candidate) || "").toLowerCase(),
+        actualKey: v3ShadowKey(ranked[0].candidate),
         tier,
         requestClass: deriveRequestClass(args.body),
         decisionKey: typeof fingerprint === "string" ? fingerprint.slice(0, 32) : null,
