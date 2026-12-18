@@ -6,11 +6,16 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import nodeFs from "node:fs";
+import nodePath from "node:path";
+import { resolveDataDir } from "../../src/lib/dataPaths.ts";
 import {
   DEFAULT_V3_CLAMP,
   EVIDENCE_RECHECK_MS,
   LOG_BUFFER_MAX_LINES,
   LOG_CAP_BYTES,
+  MAX_EVIDENCE_FILE_BYTES,
+  UNMATCHED_REPORT_AFTER_DECISIONS,
   buildDeltaTable,
   compareShadow,
   createShadowRuntime,
@@ -472,7 +477,9 @@ test("log cap: at 20 MB the file rolls over to a single `.1` and keeps writing",
 test("buffer is bounded: a stalled disk cannot grow memory without limit", () => {
   const { runtime } = rig(FLIPPING);
   for (let i = 0; i < LOG_BUFFER_MAX_LINES + 50; i++) runtime.observe(input());
-  assert.equal(runtime.counters().logLinesDropped, 50);
+  // 50 overflow drops, plus at most one more when the one-off "unmatched" line is itself evicted.
+  const dropped = runtime.counters().logLinesDropped;
+  assert.ok(dropped >= 50 && dropped <= 51, `dropped ${dropped}`);
 });
 
 test("a periodic counters line is written at most every 5 minutes and only when decisions changed", async () => {
@@ -485,4 +492,237 @@ test("a periodic counters line is written at most every 5 minutes and only when 
   const counters = lines.filter((l) => l.type === "counters");
   assert.equal(counters.length, 1);
   assert.equal(counters[0].decisions, 2);
+});
+
+// ───────────────────────── round 2: live-id matching (D1) ─────────────────────────
+
+const REAL_FILE_TEXT = nodeFs.readFileSync(
+  nodePath.join(import.meta.dirname, "../fixtures/v3/v3_evidence_20261218.json"),
+  "utf8"
+);
+function realTable() {
+  const parsed = parseEvidenceFile(REAL_FILE_TEXT);
+  assert.ok(parsed.ok, parsed.ok ? "" : parsed.reason);
+  if (!parsed.ok) throw new Error("unreachable");
+  return buildDeltaTable(parsed.evidence);
+}
+
+test("real evidence file: every live id resolves (exact, v3_id alias, effort-stripped base)", () => {
+  const table = realTable();
+  const expectations: Array<[string, string, string, number]> = [
+    // live id, expected file key, via, expected delta sign
+    ["codex/gpt-5.6-terra", "codex/gpt-5.6-terra", "exact", 1],
+    ["codex/gpt-5.6-terra-high", "codex/gpt-5.6-terra", "v3_id", 1],
+    ["codex/gpt-5.6-terra-xhigh", "codex/gpt-5.6-terra", "base", 1],
+    ["codex/gpt-5.6-terra-medium", "codex/gpt-5.6-terra", "base", 1],
+    ["codex/gpt-5.6-terra-max", "codex/gpt-5.6-terra", "base", 1],
+    ["codex/gpt-5.6-terra-ultra", "codex/gpt-5.6-terra", "base", 1],
+    ["codex/gpt-5.6-sol", "codex/gpt-5.6-sol", "exact", 1],
+    ["codex/gpt-5.6-sol-high", "codex/gpt-5.6-sol", "base", 1],
+    ["codex/gpt-5.6-sol-medium", "codex/gpt-5.6-sol", "base", 1],
+    ["codex/gpt-5.6-sol-low", "codex/gpt-5.6-sol", "base", 1],
+    ["codex/gpt-5.6-luna", "codex/gpt-5.6-luna", "exact", 1],
+    ["claude/claude-sonnet-5-5", "claude/claude-sonnet-5-5", "exact", 1],
+    ["claude/claude-opus-4-6", "claude/claude-opus-4-6", "exact", 1],
+    ["nvidia/poolside/laguna-xs-2.1", "nvidia/poolside/laguna-xs-2.1", "exact", -1],
+    ["xai/grok-4.20-0309-non-reasoning", "xai/grok-4.20-0309-non-reasoning", "exact", -1],
+    ["Codex/GPT-5.6-Terra-HIGH", "codex/gpt-5.6-terra", "v3_id", 1],
+    ["codex/gpt-5.6-sol-high@default", "codex/gpt-5.6-sol", "base", 1],
+    ["codex/gpt-5.6-terra-high@default", "codex/gpt-5.6-terra", "v3_id", 1],
+  ];
+  for (const [live, fileKey, via, sign] of expectations) {
+    const hit = table.resolve(live);
+    assert.ok(hit, `${live} did not match`);
+    assert.equal(hit.fileKey, fileKey, live);
+    assert.equal(hit.via, via, live);
+    assert.equal(Math.sign(hit.delta), sign, `${live} delta ${hit.delta}`);
+  }
+  // Same base, same delta, to the last bit.
+  const terra = ["codex/gpt-5.6-terra", "codex/gpt-5.6-terra-high", "codex/gpt-5.6-terra-xhigh"];
+  assert.equal(new Set(terra.map((id) => table.resolve(id)!.delta)).size, 1);
+  const sol = ["codex/gpt-5.6-sol", "codex/gpt-5.6-sol-high", "codex/gpt-5.6-sol-low"];
+  assert.equal(new Set(sol.map((id) => table.resolve(id)!.delta)).size, 1);
+});
+
+test("real evidence file: the deltas the challenger computed, banded=false and unknown models get none", () => {
+  const table = realTable();
+  const delta = (id: string) => table.resolve(id)!.delta;
+  assert.ok(Math.abs(delta("codex/gpt-5.6-sol") - 0.03) < 1e-9);
+  assert.ok(Math.abs(delta("codex/gpt-5.6-terra-high") - 0.03) < 1e-9);
+  assert.ok(Math.abs(delta("codex/gpt-5.6-luna") - 0.0292) < 5e-4);
+  assert.ok(Math.abs(delta("claude/claude-sonnet-5-5") - 0.0187) < 5e-4);
+  assert.ok(Math.abs(delta("claude/claude-opus-4-6") - 0.0081) < 5e-4);
+  assert.ok(Math.abs(delta("nvidia/poolside/laguna-xs-2.1") + 0.03) < 1e-9);
+  assert.ok(Math.abs(delta("xai/grok-4.20-0309-non-reasoning") + 0.03) < 1e-9);
+  // In the file but banded=false: resolves, never scored.
+  assert.equal(table.resolve("claude/claude-opus-5")!.delta, 0);
+  assert.equal(table.resolve("gemini/gemini-3.5-flash")!.delta, 0);
+  // Not in the file at all.
+  assert.equal(table.resolve("groq/openai/gpt-oss-120b"), null);
+  assert.equal(table.resolve("claude/claude-haiku-4-5-20251001"), null);
+  assert.equal(table.resolve(""), null);
+});
+
+test("matching order: exact key beats v3_id alias beats effort-stripped base", () => {
+  const parsed = parseEvidenceFile(
+    evidenceText({
+      "a/m": { ...model(0.99, 100), v3_id: "a/m-alias" },
+      "a/m-high": model(0.5, 100), // an exact key that also looks like base + effort
+      "b/n": { ...model(0.8, 100), v3_id: "b/n-high" },
+    })
+  );
+  assert.ok(parsed.ok);
+  if (!parsed.ok) return;
+  const table = buildDeltaTable(parsed.evidence);
+  assert.deepEqual(
+    [table.resolve("a/m-high")!.fileKey, table.resolve("a/m-high")!.via],
+    ["a/m-high", "exact"]
+  );
+  assert.deepEqual(
+    [table.resolve("a/m-alias")!.fileKey, table.resolve("a/m-alias")!.via],
+    ["a/m", "v3_id"]
+  );
+  assert.deepEqual(
+    [table.resolve("a/m-xhigh")!.fileKey, table.resolve("a/m-xhigh")!.via],
+    ["a/m", "base"]
+  );
+  assert.deepEqual(
+    [table.resolve("b/n-high")!.fileKey, table.resolve("b/n-high")!.via],
+    ["b/n", "v3_id"]
+  );
+});
+
+test("v3_id validation: must be a provider/model string, unambiguous", () => {
+  const withAlias = (alias: unknown, other?: Record<string, unknown>) =>
+    parseEvidenceFile(evidenceText({ "a/m": { ...model(0.9, 10), v3_id: alias }, ...other }));
+  assert.equal(withAlias("a/m-high").ok, true);
+  assert.equal(withAlias(5).ok, false);
+  assert.equal(withAlias("noslash").ok, false);
+  assert.equal(
+    withAlias("b/other", { "b/other": model(0.8, 10) }).ok,
+    false,
+    "alias is another key"
+  );
+  assert.equal(
+    withAlias("x/shared", { "b/n": { ...model(0.8, 10), v3_id: "x/shared" } }).ok,
+    false,
+    "alias shared by two entries"
+  );
+});
+
+test("observe with the real file: live ids match, flip line carries matched and matchedVia", async () => {
+  const fsx = fakeFs();
+  fsx.files.set(EV, { text: REAL_FILE_TEXT, mtimeMs: 1 });
+  const runtime = createShadowRuntime({
+    fs: fsx,
+    env: { ROUTING_V3_EVIDENCE_FILE: EV, ROUTING_V3_EVIDENCE_SHADOW_LOG: LOG },
+    autoFlush: false,
+  });
+  // laguna (-0.03) leads sol-high (+0.03) by 0.04: the nudge swaps them.
+  runtime.observe(
+    input(
+      [entry("nvidia/poolside/laguna-xs-2.1", 0.8), entry("codex/gpt-5.6-sol-high", 0.76)],
+      "nvidia/poolside/laguna-xs-2.1"
+    )
+  );
+  await runtime.flush();
+  const line = JSON.parse(fsx.appended[0].data.trim());
+  assert.equal(line.shadowPick, "codex/gpt-5.6-sol-high");
+  assert.equal(line.matched, 2);
+  assert.deepEqual(line.matchedVia, {
+    "nvidia/poolside/laguna-xs-2.1": "exact",
+    "codex/gpt-5.6-sol-high": "base",
+  });
+  assert.ok(line.deltas["codex/gpt-5.6-sol-high"] > 0);
+  const c = runtime.counters();
+  assert.equal(c.touched, 1);
+  assert.equal(c.noMatchDecisions, 0);
+});
+
+test("counters: noMatchDecisions (no candidate in the file) vs untouched (matched only unscored) vs touched", () => {
+  const fsx = fakeFs();
+  fsx.files.set(EV, { text: REAL_FILE_TEXT, mtimeMs: 1 });
+  const runtime = createShadowRuntime({
+    fs: fsx,
+    env: { ROUTING_V3_EVIDENCE_FILE: EV, ROUTING_V3_EVIDENCE_SHADOW_LOG: LOG },
+    autoFlush: false,
+  });
+  runtime.observe(
+    input([entry("groq/openai/gpt-oss-120b", 0.8), entry("x/y", 0.7)], "groq/openai/gpt-oss-120b")
+  );
+  runtime.observe(
+    input([entry("claude/claude-opus-5", 0.8), entry("x/y", 0.7)], "claude/claude-opus-5")
+  );
+  runtime.observe(input([entry("codex/gpt-5.6-sol", 0.8), entry("x/y", 0.7)], "codex/gpt-5.6-sol"));
+  const c = runtime.counters();
+  assert.equal(c.decisions, 3);
+  assert.equal(c.noMatchDecisions, 1);
+  assert.equal(c.touched, 1);
+  assert.equal(c.same, 3);
+});
+
+test("unmatched file keys are logged once, after N decisions, never per request", async () => {
+  const fsx = fakeFs();
+  fsx.files.set(EV, { text: REAL_FILE_TEXT, mtimeMs: 1 });
+  const runtime = createShadowRuntime({
+    fs: fsx,
+    env: { ROUTING_V3_EVIDENCE_FILE: EV, ROUTING_V3_EVIDENCE_SHADOW_LOG: LOG },
+    autoFlush: false,
+  });
+  const pool = [entry("codex/gpt-5.6-sol-high", 0.8), entry("claude/claude-sonnet-5-5", 0.7)];
+  for (let i = 0; i < UNMATCHED_REPORT_AFTER_DECISIONS - 1; i++)
+    runtime.observe(input(pool, "codex/gpt-5.6-sol-high"));
+  await runtime.flush();
+  assert.equal(fsx.appended.length, 0, "nothing before N decisions");
+  for (let i = 0; i < 50; i++) runtime.observe(input(pool, "codex/gpt-5.6-sol-high"));
+  await runtime.flush();
+  const lines = fsx.appended.flatMap((a) => a.data.trim().split("\n")).map((l) => JSON.parse(l));
+  const unmatched = lines.filter((l) => l.type === "unmatched");
+  assert.equal(unmatched.length, 1);
+  assert.ok(unmatched[0].unmatchedFileKeys.includes("codex/gpt-5.6-luna"));
+  assert.ok(!unmatched[0].unmatchedFileKeys.includes("codex/gpt-5.6-sol"));
+  assert.ok(!unmatched[0].unmatchedFileKeys.includes("claude/claude-sonnet-5-5"));
+  assert.ok(unmatched[0].unmatchedBanded.includes("nvidia/poolside/laguna-xs-2.1"));
+});
+
+test("evidence file over 1 MB is rejected; a same-mtime change of size is detected; a clock step back re-checks", () => {
+  const fsx = fakeFs();
+  const warnings: string[] = [];
+  let clock = 1_000_000;
+  const runtime = createShadowRuntime({
+    fs: fsx,
+    now: () => clock,
+    warn: (m) => warnings.push(m),
+    env: { ROUTING_V3_EVIDENCE_FILE: EV, ROUTING_V3_EVIDENCE_SHADOW_LOG: LOG },
+    autoFlush: false,
+  });
+  const big = evidenceText({ "a/x": model(0.9, 10) }) + " ".repeat(MAX_EVIDENCE_FILE_BYTES);
+  fsx.files.set(EV, { text: big, mtimeMs: 5 });
+  runtime.observe(input());
+  assert.equal(fsx.readCalls, 0, "a too-large file is never read");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /too large/);
+  // Same mtime, different size and content: picked up.
+  clock += EVIDENCE_RECHECK_MS + 1;
+  fsx.files.set(EV, { text: evidenceText(FLIPPING), mtimeMs: 5 });
+  runtime.observe(input());
+  assert.equal(runtime.counters().flips, 1);
+  // Clock steps backwards: the next call re-checks instead of waiting for the old window.
+  const statsBefore = fsx.statCalls;
+  clock -= 10 * EVIDENCE_RECHECK_MS;
+  runtime.observe(input());
+  assert.equal(fsx.statCalls, statsBefore + 1);
+});
+
+test("default log path is the gateway data dir helper's", async () => {
+  const fsx = fakeFs();
+  fsx.files.set(EV, { text: evidenceText(FLIPPING), mtimeMs: 1 });
+  const runtime = createShadowRuntime({
+    fs: fsx,
+    env: { ROUTING_V3_EVIDENCE_FILE: EV },
+    autoFlush: false,
+  });
+  runtime.observe(input());
+  await runtime.flush();
+  assert.equal(fsx.appended[0].file, nodePath.join(resolveDataDir(), "v3_evidence_shadow.jsonl"));
 });

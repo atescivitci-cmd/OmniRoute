@@ -17,18 +17,24 @@
  *
  * Evidence file (env ROUTING_V3_EVIDENCE_FILE):
  *   {"version":1,"source":"...","generated":"...","params":{"k":0.3,"clamp":0.03,"shrink_ks":40},
- *    "models":{"provider/model":{"rate":0.978,"n":45,"banded":true,"ci":[lo,hi]}}}
+ *    "models":{"provider/model":{"rate":0.978,"n":45,"banded":true,"ci":[lo,hi],"v3_id":"..."}}}
+ * Keys are BASE ids. A live candidate is matched to an entry in this order: exact lower-cased key,
+ * the entry's `v3_id` alias, then the key with any `@suffix` removed and its trailing effort word
+ * removed (effortVariant, the same rule that collapses effort variants in the ranking). Every
+ * candidate that resolves to the same entry gets the same delta.
  * Validated strictly; invalid or missing = shadow does nothing, with ONE warning per distinct file
- * state. Loaded at first use; the mtime is re-checked at most every 60 s (one stat per minute, one
- * read only when the mtime changed). Never read per request.
+ * state. Loaded at first use; mtime and size are re-checked at most every 60 s (one stat per
+ * minute, one read only when either changed). Never read per request.
  *
- * Log (env ROUTING_V3_EVIDENCE_SHADOW_LOG, default ~/.omniroute/v3_evidence_shadow.jsonl): lines
+ * Log (env ROUTING_V3_EVIDENCE_SHADOW_LOG, default <data dir>/v3_evidence_shadow.jsonl): lines
  * are buffered in memory and appended by a short unref'd timer (async, non-blocking). 20 MB cap
  * with a single rollover file (`<log>.1`). Every failure is swallowed and counted.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { effortVariant } from "./tieredSelection.ts";
+import { resolveDataDir } from "../../../src/lib/dataPaths.ts";
 
 export const FLAG_V3_EVIDENCE_SHADOW = "ROUTING_V3_EVIDENCE_SHADOW";
 export const ENV_V3_EVIDENCE_FILE = "ROUTING_V3_EVIDENCE_FILE";
@@ -42,7 +48,9 @@ export const MAX_V3_K = 1;
 export const MAX_V3_CLAMP = 0.1;
 export const MAX_V3_SHRINK_KS = 10_000;
 export const MAX_V3_MODELS = 5_000;
-export const MAX_EVIDENCE_FILE_BYTES = 5 * 1024 * 1024;
+export const MAX_EVIDENCE_FILE_BYTES = 1024 * 1024;
+/** After this many decisions with evidence loaded, log once which file keys matched no candidate. */
+export const UNMATCHED_REPORT_AFTER_DECISIONS = 200;
 export const EVIDENCE_RECHECK_MS = 60_000;
 export const LOG_CAP_BYTES = 20 * 1024 * 1024;
 export const LOG_FLUSH_MS = 2_000;
@@ -61,6 +69,8 @@ export interface V3ModelEvidence {
   n: number;
   banded: boolean;
   ci?: [number, number];
+  /** Optional alias (lower-cased): the id V3 measured, when it differs from the base key. */
+  v3Id?: string;
 }
 
 export interface V3Evidence {
@@ -133,6 +143,9 @@ export function parseEvidenceFile(text: string): V3Parse {
     if (models.has(key)) return { ok: false, reason: `duplicate model key "${key.slice(0, 80)}"` };
     if (!isObject(value)) return { ok: false, reason: `model "${key.slice(0, 80)}" not an object` };
     const { rate, n, banded, ci } = value;
+    const rawAlias = value.v3_id;
+    if (rawAlias !== undefined && (typeof rawAlias !== "string" || !rawAlias.includes("/")))
+      return { ok: false, reason: `model "${key.slice(0, 80)}" v3_id invalid` };
     if (!isFiniteNumber(rate) || rate < 0 || rate > 1)
       return { ok: false, reason: `model "${key.slice(0, 80)}" rate not in [0,1]` };
     if (!isFiniteNumber(n) || n < 0 || !Number.isInteger(n))
@@ -153,7 +166,21 @@ export function parseEvidenceFile(text: string): V3Parse {
         return { ok: false, reason: `model "${key.slice(0, 80)}" ci invalid` };
       interval = [ci[0], ci[1]];
     }
-    models.set(key, { rate, n, banded, ...(interval && { ci: interval }) });
+    models.set(key, {
+      rate,
+      n,
+      banded,
+      ...(interval && { ci: interval }),
+      ...(typeof rawAlias === "string" && { v3Id: rawAlias.trim().toLowerCase() }),
+    });
+  }
+  // An alias must be unambiguous: not another entry's key and not shared by two entries.
+  const aliasOwner = new Map<string, string>();
+  for (const [key, value] of models) {
+    if (!value.v3Id || value.v3Id === key) continue;
+    if (models.has(value.v3Id) || aliasOwner.has(value.v3Id))
+      return { ok: false, reason: `v3_id "${value.v3Id.slice(0, 80)}" is ambiguous` };
+    aliasOwner.set(value.v3Id, key);
   }
   const str = (value: unknown) => (typeof value === "string" ? value.slice(0, 200) : null);
   return {
@@ -186,18 +213,65 @@ export function nudgeDelta(shrunk: number, meanShrunk: number, k: number, clamp:
   return delta === 0 ? 0 : delta; // never -0
 }
 
+export type MatchVia = "exact" | "v3_id" | "base";
+
+export interface V3Resolution {
+  /** The evidence file key this candidate resolved to. */
+  fileKey: string;
+  via: MatchVia;
+  /** 0 for banded=false entries and for entries whose clamped delta is exactly 0. */
+  delta: number;
+}
+
 export interface V3DeltaTable {
+  /** Delta per FILE key (base id) for every banded model whose delta is not 0. */
   deltas: Map<string, number>;
   meanRate: number | null;
   meanShrunk: number | null;
   banded: number;
+  /** Every key in the file, scored or not. */
+  fileKeys: string[];
+  /** Match a live candidate id to a file entry: exact, then v3_id, then effort-stripped base. */
+  resolve(candidateKey: string): V3Resolution | null;
 }
+
+const MAX_RESOLVE_CACHE = 10_000;
+const stripConnectionSuffix = (key: string) => key.replace(/@[^/@]*$/, "");
 
 /** Per-model deltas for every banded model in the file; every other model is absent (delta 0). */
 export function buildDeltaTable(evidence: V3Evidence): V3DeltaTable {
   const banded = [...evidence.models.entries()].filter(([, value]) => value.banded);
   const deltas = new Map<string, number>();
-  if (!banded.length) return { deltas, meanRate: null, meanShrunk: null, banded: 0 };
+  const aliases = new Map<string, string>();
+  for (const [key, value] of evidence.models) {
+    if (value.v3Id && value.v3Id !== key) aliases.set(value.v3Id, key);
+  }
+  const cache = new Map<string, V3Resolution | null>();
+  const resolveUncached = (candidateKey: string): { fileKey: string; via: MatchVia } | null => {
+    if (evidence.models.has(candidateKey)) return { fileKey: candidateKey, via: "exact" };
+    const alias = aliases.get(candidateKey);
+    if (alias) return { fileKey: alias, via: "v3_id" };
+    const stripped = stripConnectionSuffix(candidateKey);
+    const base = effortVariant(stripped).base.toLowerCase();
+    for (const probe of stripped === base ? [stripped] : [stripped, base]) {
+      if (evidence.models.has(probe)) return { fileKey: probe, via: "base" };
+      const viaAlias = aliases.get(probe);
+      if (viaAlias) return { fileKey: viaAlias, via: "v3_id" };
+    }
+    return null;
+  };
+  const resolve = (candidateKey: string): V3Resolution | null => {
+    const key = candidateKey.toLowerCase();
+    if (cache.has(key)) return cache.get(key)!;
+    const hit = resolveUncached(key);
+    const resolution = hit ? { ...hit, delta: deltas.get(hit.fileKey) ?? 0 } : null;
+    if (cache.size >= MAX_RESOLVE_CACHE) cache.clear();
+    cache.set(key, resolution);
+    return resolution;
+  };
+  const fileKeys = [...evidence.models.keys()];
+  if (!banded.length)
+    return { deltas, meanRate: null, meanShrunk: null, banded: 0, fileKeys, resolve };
   const meanRate = banded.reduce((sum, [, v]) => sum + v.rate, 0) / banded.length;
   const shrunk = banded.map(
     ([key, v]) => [key, shrunkRate(v.rate, v.n, meanRate, evidence.params.shrinkKs)] as const
@@ -207,7 +281,7 @@ export function buildDeltaTable(evidence: V3Evidence): V3DeltaTable {
     const delta = nudgeDelta(s, meanShrunk, evidence.params.k, evidence.params.clamp);
     if (delta !== 0) deltas.set(key, delta);
   }
-  return { deltas, meanRate, meanShrunk, banded: banded.length };
+  return { deltas, meanRate, meanShrunk, banded: banded.length, fileKeys, resolve };
 }
 
 /** One ranked candidate as the comparator sees it. `group` is the lexicographic prefix. */
@@ -294,6 +368,10 @@ export interface ShadowCounters {
   same: number;
   flips: number;
   overridden: number;
+  /** Decisions where at least one candidate had a nonzero delta (the flip-rate denominator). */
+  touched: number;
+  /** Decisions where NO candidate resolved to any evidence file entry. */
+  noMatchDecisions: number;
   noEvidence: number;
   logLinesWritten: number;
   logLinesDropped: number;
@@ -307,6 +385,8 @@ const emptyCounters = (): ShadowCounters => ({
   same: 0,
   flips: 0,
   overridden: 0,
+  touched: 0,
+  noMatchDecisions: 0,
   noEvidence: 0,
   logLinesWritten: 0,
   logLinesDropped: 0,
@@ -363,10 +443,15 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
   let evidenceFile: string | null = null;
   let lastCheckAt = Number.NEGATIVE_INFINITY;
   let lastMtime: number | null = null;
+  let lastSize: number | null = null;
   let lastFailureKey: string | null = null;
   let table: V3DeltaTable | null = null;
   let evidence: V3Evidence | null = null;
   let evidenceVersionLabel = "";
+  // File keys that resolved to at least one live candidate since the last load.
+  let seenFileKeys = new Set<string>();
+  let decisionsSinceLoad = 0;
+  let unmatchedReported = false;
   // Log buffer.
   let buffer: string[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -389,10 +474,12 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
     const env = envOf();
     const file = (env[ENV_V3_EVIDENCE_FILE] ?? "").trim();
     const t = now();
-    if (file === evidenceFile && t - lastCheckAt < EVIDENCE_RECHECK_MS) return;
+    // A clock step backwards (t < lastCheckAt) counts as due, so the re-check never stalls.
+    if (file === evidenceFile && t >= lastCheckAt && t - lastCheckAt < EVIDENCE_RECHECK_MS) return;
     if (file !== evidenceFile) {
       evidenceFile = file;
       lastMtime = null;
+      lastSize = null;
       lastFailureKey = null;
       table = null;
       evidence = null;
@@ -411,16 +498,19 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
       table = null;
       evidence = null;
       lastMtime = null;
+      lastSize = null;
       warnOnce(`missing:${file}`, `evidence file missing or unreadable (${path.basename(file)})`);
       return;
     }
-    if (stat.mtimeMs === lastMtime && (table || lastFailureKey)) return; // unchanged since last load
+    // Unchanged since the last load attempt (mtime AND size): nothing to do.
+    if (stat.mtimeMs === lastMtime && stat.size === lastSize && (table || lastFailureKey)) return;
     lastMtime = stat.mtimeMs;
+    lastSize = stat.size;
     lastFailureKey = null;
     if (stat.size > MAX_EVIDENCE_FILE_BYTES) {
       table = null;
       evidence = null;
-      warnOnce(`big:${stat.mtimeMs}`, "evidence file too large");
+      warnOnce(`big:${stat.mtimeMs}:${stat.size}`, "evidence file too large");
       return;
     }
     let text: string;
@@ -429,19 +519,22 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
     } catch {
       table = null;
       evidence = null;
-      warnOnce(`read:${stat.mtimeMs}`, "evidence file could not be read");
+      warnOnce(`read:${stat.mtimeMs}:${stat.size}`, "evidence file could not be read");
       return;
     }
     const parsed = parseEvidenceFile(text);
     if (!parsed.ok) {
       table = null;
       evidence = null;
-      warnOnce(`invalid:${stat.mtimeMs}`, `evidence file invalid: ${parsed.reason}`);
+      warnOnce(`invalid:${stat.mtimeMs}:${stat.size}`, `evidence file invalid: ${parsed.reason}`);
       return;
     }
     evidence = parsed.evidence;
     table = buildDeltaTable(parsed.evidence);
     evidenceVersionLabel = `${parsed.evidence.version}:${parsed.evidence.generated ?? ""}`;
+    seenFileKeys = new Set();
+    decisionsSinceLoad = 0;
+    unmatchedReported = false;
     counters.evidenceLoads += 1;
   };
 
@@ -465,7 +558,13 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
 
   const logPath = () => {
     const configured = (envOf()[ENV_V3_EVIDENCE_SHADOW_LOG] ?? "").trim();
-    return configured || path.join(os.homedir(), ".omniroute", "v3_evidence_shadow.jsonl");
+    if (configured) return configured;
+    try {
+      // The gateway's own data dir (DATA_DIR, else the default); a pure path resolver, no IO.
+      return path.join(resolveDataDir(), "v3_evidence_shadow.jsonl");
+    } catch {
+      return path.join(os.homedir(), ".omniroute", "v3_evidence_shadow.jsonl");
+    }
   };
 
   async function doFlush(): Promise<void> {
@@ -522,10 +621,42 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
           counters.noEvidence += 1;
           return;
         }
-        const comparison = compareShadow(input.entries, input.actualKey, table.deltas);
+        // Resolve every live candidate to an evidence entry (exact, v3_id, effort-stripped base).
+        const deltas = new Map<string, number>();
+        const via: Record<string, MatchVia> = {};
+        let resolved = 0;
+        for (const entry of input.entries) {
+          const hit = table.resolve(entry.key);
+          if (!hit) continue;
+          resolved += 1;
+          seenFileKeys.add(hit.fileKey);
+          if (hit.delta !== 0) {
+            deltas.set(entry.key, hit.delta);
+            via[entry.key] = hit.via;
+          }
+        }
+        const comparison = compareShadow(input.entries, input.actualKey, deltas);
         if (!comparison) return;
         counters.decisions += 1;
+        decisionsSinceLoad += 1;
+        if (resolved === 0) counters.noMatchDecisions += 1;
+        if (deltas.size > 0) counters.touched += 1;
         if (comparison.realPickOverridden) counters.overridden += 1;
+        if (!unmatchedReported && decisionsSinceLoad >= UNMATCHED_REPORT_AFTER_DECISIONS) {
+          unmatchedReported = true;
+          const missing = table.fileKeys.filter((key) => !seenFileKeys.has(key));
+          enqueue(
+            JSON.stringify({
+              type: "unmatched",
+              ts: new Date(now()).toISOString(),
+              afterDecisions: decisionsSinceLoad,
+              evidenceVersion: evidenceVersionLabel,
+              fileKeys: table.fileKeys.length,
+              unmatchedFileKeys: missing.slice(0, 200),
+              unmatchedBanded: missing.filter((key) => table!.deltas.has(key)).slice(0, 200),
+            })
+          );
+        }
         if (!comparison.flipped) {
           counters.same += 1;
           maybeCounterLine();
@@ -549,6 +680,8 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
             realPickOverridden: comparison.realPickOverridden,
             scoreGapActual: comparison.scoreGapActual,
             scoreGapShadow: comparison.scoreGapShadow,
+            matched: deltas.size,
+            matchedVia: via,
             deltas: comparison.deltasUsed,
             params: {
               k: evidence.params.k,
@@ -571,9 +704,13 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
       evidenceFile = null;
       lastCheckAt = Number.NEGATIVE_INFINITY;
       lastMtime = null;
+      lastSize = null;
       lastFailureKey = null;
       table = null;
       evidence = null;
+      seenFileKeys = new Set();
+      decisionsSinceLoad = 0;
+      unmatchedReported = false;
       buffer = [];
       logSize = null;
       if (timer) clearTimeout(timer);

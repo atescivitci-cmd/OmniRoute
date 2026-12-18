@@ -41,6 +41,10 @@ for (const file of [`${logPath}.1`, logPath]) {
 const flips = rows.filter((r) => r && r.type === "flip");
 const counterRows = rows.filter((r) => r && r.type === "counters");
 const latestCounters = counterRows.length ? counterRows[counterRows.length - 1] : null;
+const unmatchedRows = rows.filter((r) => r && r.type === "unmatched");
+const latestUnmatched = unmatchedRows.length ? unmatchedRows[unmatchedRows.length - 1] : null;
+// Counters are per gateway process: a restart resets them, so this reflects the latest process only.
+const num = (value) => (Number.isFinite(value) ? value : 0);
 
 const bump = (map, key) => map.set(key, (map.get(key) || 0) + 1);
 const byTier = new Map();
@@ -83,10 +87,26 @@ const summary = {
         decisions: latestCounters.decisions,
         same: latestCounters.same,
         flips: latestCounters.flips,
+        touched: num(latestCounters.touched),
+        untouched: num(latestCounters.decisions) - num(latestCounters.touched),
+        noMatchDecisions: num(latestCounters.noMatchDecisions),
+        // Flip rate is flips per TOUCHED decision (at least one candidate had a nonzero delta).
+        flipRateOfTouched: num(latestCounters.touched)
+          ? latestCounters.flips / latestCounters.touched
+          : null,
         overridden: latestCounters.overridden,
         noEvidence: latestCounters.noEvidence,
         logLinesDropped: latestCounters.logLinesDropped,
         ioErrors: latestCounters.ioErrors,
+      }
+    : null,
+  latestUnmatched: latestUnmatched
+    ? {
+        ts: latestUnmatched.ts,
+        afterDecisions: latestUnmatched.afterDecisions,
+        fileKeys: latestUnmatched.fileKeys,
+        unmatchedFileKeys: latestUnmatched.unmatchedFileKeys,
+        unmatchedBanded: latestUnmatched.unmatchedBanded,
       }
     : null,
 };
@@ -102,9 +122,14 @@ if (asJson) {
   if (summary.firstFlipAt) out.push(`window ${summary.firstFlipAt} .. ${summary.lastFlipAt}`);
   if (latestCounters) {
     const c = summary.latestCounters;
-    const rate = c.decisions ? ((100 * c.flips) / c.decisions).toFixed(2) : "n/a";
+    const rate = c.touched ? ((100 * c.flips) / c.touched).toFixed(2) : "n/a";
     out.push(
-      `counters @ ${c.ts}: decisions ${c.decisions}, same ${c.same}, flips ${c.flips} (${rate}%), ` +
+      `counters @ ${c.ts} (latest gateway process only): decisions ${c.decisions}, ` +
+        `touched ${c.touched}, untouched ${c.untouched} (of which no evidence match ${c.noMatchDecisions}), ` +
+        `same ${c.same}, flips ${c.flips}`
+    );
+    out.push(
+      `flip rate: ${rate}% of touched decisions (denominator is touched, not all decisions); ` +
         `real pick overridden ${c.overridden}, no evidence ${c.noEvidence}, dropped ${c.logLinesDropped}, io errors ${c.ioErrors}`
     );
   } else {
@@ -112,6 +137,17 @@ if (asJson) {
       "counters: no counters line yet (written at most every 5 minutes when decisions change)"
     );
   }
+  if (latestUnmatched) {
+    out.push(
+      `evidence keys never seen in the live pool after ${latestUnmatched.afterDecisions} decisions: ` +
+        `${latestUnmatched.unmatchedFileKeys.length} of ${latestUnmatched.fileKeys} ` +
+        `(scored ones: ${latestUnmatched.unmatchedBanded.length})`
+    );
+    for (const key of latestUnmatched.unmatchedBanded) out.push(`  unmatched scored key: ${key}`);
+  }
+  out.push(
+    "note: decisionKey is the hashed conversation key, shared by every turn of a conversation; it is not a request id."
+  );
   const section = (title, entries) => {
     out.push("", title);
     if (!entries.length) out.push("  (none)");
