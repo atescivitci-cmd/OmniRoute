@@ -52,9 +52,14 @@ import {
 import {
   createRoutingAttemptGuard,
   isRoutingTerminal,
+  isKnownNonDispatch,
   markKnownNonDispatch,
 } from "../../open-sse/services/combo/routingAttemptSafety.ts";
 import { getConnectionWireErrorEvidence } from "../../src/lib/db/providers.ts";
+import {
+  LOCAL_REFUSAL_NONDISPATCH_ENV,
+  markLocalRefusalIfNotDispatched,
+} from "../../open-sse/services/combo/localRefusalNonDispatch.ts";
 import { zeroCostErrorResponse } from "../../open-sse/services/autoCombo/zeroCostAdmission.ts";
 import { observeLocalOllama } from "../../open-sse/services/autoCombo/observeLocalOllama.ts";
 
@@ -471,9 +476,9 @@ test("B: one resident match, matching tags digest and a completion capability re
   });
 });
 
-// Every failure below returns null today. Table-driven so a future change that returns a reason
-// has to touch this table, and the todo test further down names the desired behavior.
-const FAILURE_CASES: Array<[string, () => Routes, Record<string, unknown>?]> = [
+// Every failure below used to return a bare null; since gap fix 1a each returns { reason } (still
+// no observation, so admission is unchanged). Table-driven; the expected reason is the 3rd element.
+const FAILURE_CASES: Array<[string, () => Routes]> = [
   ["ps: no resident match", () => ({ ...goodRoutes(), "/api/ps": json({ models: [] }) })],
   [
     "ps: two resident matches",
@@ -555,37 +560,66 @@ const FAILURE_CASES: Array<[string, () => Routes, Record<string, unknown>?]> = [
   ],
   ["show: malformed JSON", () => ({ ...goodRoutes(), "/api/show": json("<<<") })],
 ];
+const EXPECTED_REASON: Record<string, string> = {
+  "ps: no resident match": "model_not_resident",
+  "ps: two resident matches": "model_residency_ambiguous",
+  "ps: only a differently named model resident": "model_not_resident",
+  "ps: models is not an array": "metadata_invalid",
+  "ps: body is a JSON array": "metadata_invalid",
+  "ps: non-200 (500)": "metadata_http_error",
+  "ps: non-200 (404)": "metadata_http_error",
+  "ps: malformed JSON": "metadata_invalid",
+  "ps: context_length missing": "context_length_invalid",
+  "tags: no stored match": "model_not_stored",
+  "tags: digest differs from ps": "digest_mismatch",
+  "ps: remote_host set (cloud-proxied model)": "remote_model",
+  "tags: size missing": "stored_size_invalid",
+  "tags: size 0": "stored_size_invalid",
+  "ps and tags: digest not 64-hex (same on both)": "digest_invalid",
+  "ps: context_length not an integer": "context_length_invalid",
+  "ps: remote_model set": "remote_model",
+  "show: remote_host set": "remote_model",
+  "tags: non-200": "metadata_http_error",
+  "show: non-200": "metadata_http_error",
+  "show: no completion capability": "completion_capability_missing",
+  "show: malformed JSON": "metadata_invalid"
+};
+const isRefusal = (value: unknown): value is { reason: string } =>
+  !!value && typeof (value as { reason?: unknown }).reason === "string";
 for (const [name, routes] of FAILURE_CASES)
-  test(`B (today): ${name} -> null`, async () => {
-    assert.equal(await observe(routes()), null);
+  test(`B: ${name} -> reason ${EXPECTED_REASON[name]}`, async () => {
+    const result = await observe(routes());
+    assert.ok(isRefusal(result), `${name}: expected a refusal, got ${JSON.stringify(result)}`);
+    assert.equal("observation" in result, false, "a refusal never carries evidence");
+    assert.equal(result.reason, EXPECTED_REASON[name]);
   });
 
-test("B (today): connection refused (daemon down) -> null", async () => {
+test("B: connection refused (daemon down) -> reason daemon_unreachable", async () => {
   const port = await withDaemon({}, async (p) => p); // server is closed on return
-  assert.equal(
+  assert.deepEqual(
     await observeLocalOllama(requestFor() as ObsRequest, bindingFor(port) as ObsBinding),
-    null
+    { reason: "daemon_unreachable" }
   );
 });
 
-test("B (today): a hung /api/ps is cut by the 2 s absolute deadline -> null", async () => {
+test("B: a hung /api/ps is cut by the 2 s absolute deadline -> reason metadata_timeout", async () => {
   const started = Date.now();
   const result = await observe({ ...goodRoutes(), "/api/ps": () => {} }); // never responds
   const elapsed = Date.now() - started;
-  assert.equal(result, null);
+  assert.deepEqual(result, { reason: "metadata_timeout" });
   assert.ok(elapsed >= 1500 && elapsed < 6000, `deadline fired after ${elapsed} ms`);
 });
 
-test("B (today): a caller abort during a hung request -> null (not a rejection)", async () => {
+test("B: a caller abort during a hung request -> reason metadata_aborted (not a rejection)", async () => {
   const controller = new AbortController();
   setTimeout(() => controller.abort(), 100);
   const started = Date.now();
   const result = await observe({ ...goodRoutes(), "/api/ps": () => {} }, {}, controller.signal);
-  assert.equal(result, null);
+  assert.deepEqual(result, { reason: "metadata_aborted" });
   assert.ok(Date.now() - started < 1500, "abort cut it before the 2 s deadline");
 });
 
-test("B (today): precondition mismatches return null without any request", async () => {
+test("B (unchanged): precondition mismatches return null without any request", async () => {
   await withDaemon(goodRoutes(), async (port, hits) => {
     const binding = bindingFor(port) as ObsBinding;
     assert.equal(
@@ -615,40 +649,115 @@ test("B (today): precondition mismatches return null without any request", async
   });
 });
 
-test("B (today): every table row collapses to the same null, and the response builder replaces any code with zero_cost_admission_unavailable", async () => {
-  const outcomes = new Set<unknown>();
-  for (const [, routes] of FAILURE_CASES) outcomes.add(await observe(routes()));
-  assert.deepEqual(
-    [...outcomes],
-    [null],
-    `${FAILURE_CASES.length} table rows (some share a cause), one observable result`
-  );
-  // zeroCostErrorResponse alone (not the full admission path): any classification code is replaced.
+test("B: no table row yields an observation, and the response builder still replaces any code with zero_cost_admission_unavailable", async () => {
+  for (const [name, routes] of FAILURE_CASES) {
+    const result = await observe(routes());
+    assert.ok(isRefusal(result) && !("observation" in result), `${name}: no evidence on refusal`);
+  }
+  // Without an explicit reason the body is unchanged (code replaced, no details member).
   for (const code of ["model_not_resident", "resident_metadata_timeout", "anything_else"]) {
     const response = zeroCostErrorResponse(503, "fixture", { code });
     assert.equal(response.status, 503);
-    assert.equal((await response.json()).error.code, "zero_cost_admission_unavailable");
+    const body = await response.json();
+    assert.equal(body.error.code, "zero_cost_admission_unavailable");
+    assert.equal("details" in body.error, false);
   }
 });
 
-test(
-  "B (desired): each failure cause is distinguishable (a reason string, not a bare null)",
-  {
-    todo: "observeLocalOllama returns null for every failure; the 503 cannot say residency vs timeout vs capability",
-  },
-  async () => {
-    const reasons = new Set<string>();
-    for (const [name, routes] of FAILURE_CASES) {
-      const result = (await observe(routes())) as { reason?: unknown } | null;
-      assert.ok(
-        result && typeof result.reason === "string",
-        `${name}: expected a reason, got ${result}`
-      );
-      reasons.add(result.reason);
-    }
-    assert.ok(reasons.size >= 6, `expected several distinct reasons, got ${reasons.size}`);
+test("B (desired, gap 1a): each failure cause is distinguishable (a reason string, not a bare null)", async () => {
+  const reasons = new Set<string>();
+  for (const [name, routes] of FAILURE_CASES) {
+    const result = (await observe(routes())) as { reason?: unknown } | null;
+    assert.ok(
+      result && typeof result.reason === "string",
+      `${name}: expected a reason, got ${result}`
+    );
+    reasons.add(result.reason);
   }
-);
+  assert.ok(reasons.size >= 6, `expected several distinct reasons, got ${reasons.size}`);
+});
+
+// Gap 1a plumbing: the reason reaches the 503 body as error.details.reason (information only).
+test("B (gap 1a): zeroCostErrorResponse adds details.reason only for a known local reason", async () => {
+  const withReason = await zeroCostErrorResponse(503, "fixture", {
+    code: "zero_cost_admission_unavailable",
+    reason: "model_not_resident",
+  }).json();
+  assert.equal(withReason.error.code, "zero_cost_admission_unavailable");
+  assert.deepEqual(withReason.error.details, { reason: "model_not_resident" });
+  for (const reason of [undefined, "", "not a reason!", "x".repeat(65), 7 as unknown as string]) {
+    const body = await zeroCostErrorResponse(503, "fixture", {
+      code: "zero_cost_admission_unavailable",
+      reason,
+    }).json();
+    assert.equal("details" in body.error, false, `reason ${String(reason)} must be dropped`);
+  }
+});
+
+test("B (gap 1a): the configured resolver records the refusal reason for the connection, read once", async () => {
+  const { recordLocalAdmissionRefusal, takeLocalAdmissionRefusal } = await import(
+    "../../open-sse/services/autoCombo/localAdmissionRefusal.ts"
+  );
+  assert.equal(takeLocalAdmissionRefusal("conn-x"), undefined);
+  recordLocalAdmissionRefusal("conn-x", "model_not_resident");
+  assert.equal(takeLocalAdmissionRefusal("conn-x"), "model_not_resident");
+  assert.equal(takeLocalAdmissionRefusal("conn-x"), undefined, "read once");
+  for (let i = 0; i < 200; i++) recordLocalAdmissionRefusal(`c${i}`, "metadata_timeout");
+  assert.equal(takeLocalAdmissionRefusal("c0"), undefined, "bounded: oldest entries are evicted");
+  assert.equal(takeLocalAdmissionRefusal("c199"), "metadata_timeout");
+});
+
+test("B (gap 1a, production path): hasCurrentZeroCostAdmission on a real ollama-local connection denies AND records why, and the 503 carries it", async () => {
+  const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
+  const { hasCurrentZeroCostAdmission } = await import(
+    "../../open-sse/services/autoCombo/zeroCostAdmission.ts"
+  );
+  const { takeLocalAdmissionRefusal } = await import(
+    "../../open-sse/services/autoCombo/localAdmissionRefusal.ts"
+  );
+  const routesNotResident = { ...goodRoutes(), "/api/ps": json({ models: [] }) };
+  await withDaemon(routesNotResident, async (port) => {
+    const connection = (await createProviderConnection({
+      provider: "ollama-local",
+      authType: "apikey",
+      name: "gap1a-fixture",
+      isActive: true,
+      providerSpecificData: { baseUrl: `http://127.0.0.1:${port}/v1` },
+    })) as { id: string };
+    const request = {
+      provider: "ollama-local",
+      model: MODEL,
+      connectionId: connection.id,
+      body: { messages: [{ role: "user", content: "x" }] },
+    };
+    assert.equal(await hasCurrentZeroCostAdmission(request), false);
+    const reason = takeLocalAdmissionRefusal(connection.id);
+    assert.equal(reason, "model_not_resident");
+    const body = await zeroCostErrorResponse(503, "fixture", {
+      code: "zero_cost_admission_unavailable",
+      reason,
+    }).json();
+    assert.equal(body.error.code, "zero_cost_admission_unavailable");
+    assert.deepEqual(body.error.details, { reason: "model_not_resident" });
+  });
+  await withDaemon(goodRoutes(), async (port) => {
+    const connection = (await createProviderConnection({
+      provider: "ollama-local",
+      authType: "apikey",
+      name: "gap1a-fixture-ok",
+      isActive: true,
+      providerSpecificData: { baseUrl: `http://127.0.0.1:${port}/v1` },
+    })) as { id: string };
+    const request = {
+      provider: "ollama-local",
+      model: MODEL,
+      connectionId: connection.id,
+      body: { messages: [{ role: "user", content: "x" }] },
+    };
+    assert.equal(await hasCurrentZeroCostAdmission(request), true, "healthy daemon still admits");
+    assert.equal(takeLocalAdmissionRefusal(connection.id), undefined);
+  });
+});
 
 // ---------------------------------------------------------------------------------------------
 // Seam C: createRoutingAttemptGuard with the local residency refusal
@@ -677,7 +786,7 @@ const archiveCatches: ts.CatchClause[] = [];
   ts.forEachChild(node, visit);
 })(chatSource);
 
-test("C: chat.ts has exactly one archive catch block; it uses continuationFailure and does not mark non-dispatch", () => {
+test("C: chat.ts has exactly one archive catch block; it uses continuationFailure and marks non-dispatch only through the flag-gated helper", () => {
   assert.equal(archiveCatches.length, 1);
   const text = archiveCatches[0].getText(chatSource);
   assert.match(text, /archive\?\.continuationFailure\?\.\(error\)/);
@@ -685,7 +794,9 @@ test("C: chat.ts has exactly one archive catch block; it uses continuationFailur
     text,
     /return Response\.json\(\{ error: failure\.error \}, \{ status: failure\.status \}\)/
   );
-  // Premise of the todo test below, machine-checked: nothing in this block marks the response.
+  // The only marking is the flag-gated helper (ROUTING_LOCAL_REFUSAL_NONDISPATCH, default off);
+  // the block never calls the unconditional mark itself.
+  assert.match(text, /markLocalRefusalIfNotDispatched\(/);
   assert.equal(text.includes("markKnownNonDispatch"), false);
   assert.equal(text.includes("markDefiniteRejection"), false);
   assert.equal(text.includes("markRoutingTerminal"), false);
@@ -696,7 +807,7 @@ function runChatArchiveCatch(error: unknown): Response {
   const js = ts.transpileModule(`globalThis.handle = function (error, archive) ${block};`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
   }).outputText;
-  const context: Record<string, unknown> = { Response };
+  const context: Record<string, unknown> = { Response, markLocalRefusalIfNotDispatched };
   vm.runInNewContext(js, context, { timeout: 1000 });
   return (context.handle as (e: unknown, a: unknown) => Response)(error, { continuationFailure });
 }
@@ -750,7 +861,22 @@ test("C: the real residency refusal is a 503 local_context_unavailable that says
   assert.equal(error.details.execution_outcome, "not_dispatched");
 });
 
-test("C (today): a TOOL request whose local target fails residency STOPS and never reaches the second target", async () => {
+// The non-dispatch mark is behind ROUTING_LOCAL_REFUSAL_NONDISPATCH (default off). The "today"
+// tests run with it unset; the desired test turns it on for its own duration only.
+async function withNonDispatchFlag<T>(value: string | undefined, run: () => Promise<T>): Promise<T> {
+  const before = process.env[LOCAL_REFUSAL_NONDISPATCH_ENV];
+  if (value === undefined) delete process.env[LOCAL_REFUSAL_NONDISPATCH_ENV];
+  else process.env[LOCAL_REFUSAL_NONDISPATCH_ENV] = value;
+  try {
+    return await run();
+  } finally {
+    if (before === undefined) delete process.env[LOCAL_REFUSAL_NONDISPATCH_ENV];
+    else process.env[LOCAL_REFUSAL_NONDISPATCH_ENV] = before;
+  }
+}
+
+test("C (flag off, default): a TOOL request whose local target fails residency STOPS and never reaches the second target", async () => {
+  assert.equal(process.env[LOCAL_REFUSAL_NONDISPATCH_ENV], undefined, "default is unset");
   const { dispatched, second, events } = await drive(toolBody, realLocalResidencyRefusal);
   assert.deepEqual(dispatched, ["ollama-local/" + LOCAL_MODEL], "second target was not dispatched");
   assert.equal(second.status, 503);
@@ -788,14 +914,32 @@ test("C (today): a zero-cost admission 503 stops plain and tool requests alike (
   }
 });
 
-test(
-  "C (desired): a tool request advances when the local refusal says nothing was dispatched",
-  {
-    todo: "chat.ts returns the local_context_unavailable 503 unmarked, so tool requests stop (tool_replay_unqualified) although nothing was dispatched",
-  },
-  async () => {
+test("C (desired, gap 1b, flag on): a tool request advances when the local refusal says nothing was dispatched", async () => {
+  await withNonDispatchFlag("1", async () => {
     const { dispatched, second } = await drive(toolBody, realLocalResidencyRefusal);
     assert.deepEqual(dispatched, ["ollama-local/" + LOCAL_MODEL, "fixture-remote/m"]);
     assert.equal(second.status, 200);
-  }
-);
+  });
+});
+
+test("C (gap 1b): the mark needs BOTH the flag and the body's own execution_outcome not_dispatched", async () => {
+  const notDispatched = {
+    status: 503,
+    error: { code: "local_context_unavailable", details: { execution_outcome: "not_dispatched" } },
+  };
+  const unknownOutcome = { status: 503, error: { code: "x", details: { execution_outcome: "unknown" } } };
+  const noDetails = { status: 503, error: { code: "x" } };
+  const make = (failure: unknown) => Response.json({ error: (failure as { error: unknown }).error }, { status: 503 });
+  await withNonDispatchFlag(undefined, async () => {
+    const response = markLocalRefusalIfNotDispatched(make(notDispatched), notDispatched);
+    assert.equal(isKnownNonDispatch(response), false, "flag off: never marked");
+  });
+  await withNonDispatchFlag("1", async () => {
+    assert.equal(isKnownNonDispatch(markLocalRefusalIfNotDispatched(make(notDispatched), notDispatched)), true);
+    assert.equal(isKnownNonDispatch(markLocalRefusalIfNotDispatched(make(unknownOutcome), unknownOutcome)), false);
+    assert.equal(isKnownNonDispatch(markLocalRefusalIfNotDispatched(make(noDetails), noDetails)), false);
+  });
+  await withNonDispatchFlag("off", async () => {
+    assert.equal(isKnownNonDispatch(markLocalRefusalIfNotDispatched(make(notDispatched), notDispatched)), false);
+  });
+});
