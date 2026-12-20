@@ -177,12 +177,19 @@ export const LOCAL_COST_ERROR_CODES = new Set([
 export function zeroCostErrorResponse(
   status: number,
   message: string,
-  classification: { code: string }
+  classification: { code: string; reason?: string }
 ): Response {
   const code = LOCAL_COST_ERROR_CODES.has(classification.code)
     ? classification.code
     : "zero_cost_admission_unavailable";
-  return new Response(JSON.stringify({ error: { message, code, type: "local_cost_admission" } }), {
+  // Information only: a short machine-readable cause (for example model_not_resident or
+  // metadata_timeout). Anything that is not a plain snake_case token of at most 64 chars is dropped.
+  const reason =
+    typeof classification.reason === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(classification.reason)
+      ? classification.reason
+      : undefined;
+  const error = { message, code, type: "local_cost_admission", ...(reason ? { details: { reason } } : {}) };
+  return new Response(JSON.stringify({ error }), {
     status,
     headers: { "Content-Type": "application/json" },
   });

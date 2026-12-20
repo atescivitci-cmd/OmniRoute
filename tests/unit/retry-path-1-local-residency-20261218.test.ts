@@ -792,7 +792,7 @@ test("C: chat.ts has exactly one archive catch block; it uses continuationFailur
   assert.match(text, /archive\?\.continuationFailure\?\.\(error\)/);
   assert.match(
     text,
-    /return Response\.json\(\{ error: failure\.error \}, \{ status: failure\.status \}\)/
+    /Response\.json\(\{ error: failure\.error \}, \{ status: failure\.status \}\)/
   );
   // The only marking is the flag-gated helper (ROUTING_LOCAL_REFUSAL_NONDISPATCH, default off);
   // the block never calls the unconditional mark itself.

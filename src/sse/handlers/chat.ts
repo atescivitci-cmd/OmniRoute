@@ -14,6 +14,8 @@ import {
   isOverloadRefusal,
   markOverloadRefusal,
 } from "@omniroute/open-sse/services/combo/routingAttemptSafety.ts";
+import { markLocalRefusalIfNotDispatched } from "@omniroute/open-sse/services/combo/localRefusalNonDispatch.ts";
+import { takeLocalAdmissionRefusal } from "@omniroute/open-sse/services/autoCombo/localAdmissionRefusal.ts";
 import { MAX_GLOBAL_ATTEMPTS } from "@omniroute/open-sse/services/combo/comboPredicates.ts";
 import { buildTargetTimeoutRunner } from "@omniroute/open-sse/services/combo/targetTimeoutRunner.ts";
 import { resolveResilienceSettings } from "@/lib/resilience/settings";
@@ -1435,7 +1437,10 @@ async function handleSingleModelChat(
             "The local session archive could not be loaded safely. Preserve the original session and retry after archive repair.",
         },
       };
-      return Response.json({ error: failure.error }, { status: failure.status });
+      return markLocalRefusalIfNotDispatched(
+        Response.json({ error: failure.error }, { status: failure.status }),
+        failure
+      );
     }
   }
 
@@ -1715,6 +1720,7 @@ async function handleSingleModelChat(
   )
     return zeroCostErrorResponse(503, "Current account entitlement is unverified", {
       code: "zero_cost_admission_unavailable",
+      reason: takeLocalAdmissionRefusal(runtimeOptions.forcedConnectionId),
     });
 
   // 3. Credential retry loop
@@ -1973,6 +1979,7 @@ async function handleSingleModelChat(
       ) {
         return zeroCostErrorResponse(503, "Current model/account entitlement is unverified", {
           code: "zero_cost_admission_unavailable",
+          reason: takeLocalAdmissionRefusal(credentials.connectionId),
         });
       }
       const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
@@ -2033,6 +2040,7 @@ async function handleSingleModelChat(
       )
         return zeroCostErrorResponse(503, "Account admission expired or changed before dispatch", {
           code: "zero_cost_admission_unavailable",
+          reason: takeLocalAdmissionRefusal(credentials.connectionId),
         });
       const { result, tlsFingerprintUsed } = await executeChatWithBreaker({
         requireZeroCostAdmission: runtimeOptions.requireZeroCostAdmission === true,

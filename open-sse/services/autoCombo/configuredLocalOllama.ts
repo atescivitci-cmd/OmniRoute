@@ -1,4 +1,5 @@
-import { observeLocalOllama } from './observeLocalOllama.ts';
+import { observeLocalOllama, isLocalObservationRefusal } from './observeLocalOllama.ts';
+import { recordLocalAdmissionRefusal } from './localAdmissionRefusal.ts';
 import { resolveLocalOllamaEvidence, isLiteralLoopbackOllamaUrl } from './localOllamaAdmission.ts';
 import type { ZeroCostRequest } from './zeroCostAdmission.ts';
 
@@ -25,6 +26,7 @@ export async function resolveConfiguredLocalOllama(request: ZeroCostRequest) {
     directTransport:true,
   },request.signal);
   if (!result) return null;
+  if (isLocalObservationRefusal(result)) { recordLocalAdmissionRefusal(request.connectionId, result.reason); return null; }
   if (Array.isArray(request.body.tools) && request.body.tools.length > 0 && !result.capabilities.includes('tools')) return null;
   // At final dispatch use the actual native context, not a larger catalog default.
   // Keep the router's existing estimator (heuristic, not tokenizer proof), and
