@@ -61,6 +61,32 @@ export const EMERGENCY_FALLBACK_CONFIG: EmergencyFallbackConfig = {
   maxOutputTokens: 4096,
 };
 
+/**
+ * ROUTING_EMERGENCY_FALLBACK_STRICT (default OFF): narrows WHEN a keyword match may redirect.
+ * Off: today's behavior, unchanged (keywords match on any status; HTTP 402 always redirects).
+ * On (retry-path audit 2026-12-18, gap 4b-d):
+ *   - keywords are checked only on 400, 402, 403 and 429. A 200 or 5xx body that happens to say
+ *     "billing" or "quota exceeded" is not a budget refusal.
+ *   - on 429 only STRONG phrases match. "quota exceeded"/"quota_exceeded" (Gemini-style RPM/TPM
+ *     window messages) and the bare word "billing" (rate-limit text that links billing docs) are
+ *     weak: they say nothing about the wallet being empty, and a transient 429 would redirect to
+ *     the fixed emergency model. "exceeded your current quota" (OpenAI's insufficient-quota prose,
+ *     which today matches only through "billing") is added as strong so that case still redirects.
+ * HTTP 402 and the tool-request skip are untouched. The flag is read per call from the env: this
+ * function only runs on an already-failed request, so there is no hot-path cost.
+ */
+export const ROUTING_EMERGENCY_FALLBACK_STRICT_ENV = "ROUTING_EMERGENCY_FALLBACK_STRICT";
+const STRICT_KEYWORD_STATUSES = new Set([400, 402, 403, 429]);
+const WEAK_ON_429 = new Set(["quota exceeded", "quota_exceeded", "billing"]);
+const STRICT_EXTRA_429_KEYWORDS = ["exceeded your current quota"];
+
+function isStrictEmergencyFallbackEnabled(): boolean {
+  const raw = String(process.env[ROUTING_EMERGENCY_FALLBACK_STRICT_ENV] ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
 export interface FallbackDecision {
   shouldFallback: true;
   reason: string;
@@ -142,8 +168,19 @@ export function shouldUseFallback(
     };
   }
   if (config.triggerOnBudgetKeywords && errorBody) {
+    const strict = isStrictEmergencyFallbackEnabled();
+    if (strict && !STRICT_KEYWORD_STATUSES.has(status)) {
+      return { shouldFallback: false, reason: "no budget error detected" };
+    }
     const lowerBody = errorBody.toLowerCase();
-    const matched = config.budgetKeywords.find((kw) => lowerBody.includes(kw.toLowerCase()));
+    const keywords =
+      strict && status === 429
+        ? [
+            ...config.budgetKeywords.filter((kw) => !WEAK_ON_429.has(kw.toLowerCase())),
+            ...STRICT_EXTRA_429_KEYWORDS,
+          ]
+        : config.budgetKeywords;
+    const matched = keywords.find((kw) => lowerBody.includes(kw.toLowerCase()));
     if (matched) {
       return {
         shouldFallback: true,

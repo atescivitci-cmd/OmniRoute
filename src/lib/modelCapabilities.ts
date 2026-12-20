@@ -199,12 +199,46 @@ function resolveCapabilityInput(input: CapabilityInput) {
   };
 }
 
+/**
+ * ROUTING_CAPABILITY_NAME_STRICT (default OFF), two narrowings of the tool-calling NAME heuristic
+ * (retry-path audit 2026-12-18, capability gaps 5 and 6). It changes which models are eligible
+ * for tool requests, so it is a flag. Off: byte-for-byte today's behavior.
+ *  1. A pattern that ends in "-" ("veo-", "flux-") must start at a word boundary (string start or a
+ *     non-alphanumeric character before it), so "acme/cheveo-7b" and "reflux-7b" are not declared
+ *     incapable by a substring. Patterns without a trailing "-" keep plain substring matching
+ *     (a real "textembedding-gecko" stays blocked).
+ *  2. A static family spec that says supportsTools true no longer overrides the specialty-name
+ *     blocklist: "gpt-4o-mini-tts" prefix-matches the "gpt-4o-mini" family spec and was ranked for
+ *     tool requests. Explicit synced or registry metadata still wins over the name.
+ * The env is read only on the paths that already fall back to the name heuristic or a family spec,
+ * never when synced/registry metadata decides.
+ */
+export const ROUTING_CAPABILITY_NAME_STRICT_ENV = "ROUTING_CAPABILITY_NAME_STRICT";
+function capabilityNameStrictEnabled(): boolean {
+  const raw = String(process.env[ROUTING_CAPABILITY_NAME_STRICT_ENV] ?? "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+function patternMatchesAtBoundary(normalized: string, pattern: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = normalized.indexOf(pattern, from);
+    if (at === -1) return false;
+    if (at === 0 || !/[a-z0-9]/.test(normalized[at - 1])) return true;
+    from = at + 1;
+  }
+}
+
 function heuristicToolCalling(modelStr: string): boolean {
   const normalized = String(modelStr || "").toLowerCase();
   if (!normalized) return false;
+  const strict = capabilityNameStrictEnabled();
   const blocked = TOOL_CALLING_UNSUPPORTED_PATTERNS.some((pattern) => {
     if (normalized === pattern) return true;
     if (normalized.endsWith(`/${pattern}`)) return true;
+    if (strict && pattern.endsWith("-")) return patternMatchesAtBoundary(normalized, pattern);
     return normalized.includes(pattern);
   });
   return !blocked;
@@ -555,7 +589,13 @@ export function getResolvedModelCapabilities(input: CapabilityInput): ResolvedMo
   const supportsTools =
     synced?.tool_call ??
     (typeof registryModel?.toolCalling === "boolean" ? registryModel.toolCalling : null) ??
-    (typeof spec?.supportsTools === "boolean" ? spec.supportsTools : null) ??
+    (typeof spec?.supportsTools === "boolean"
+      ? spec.supportsTools === true &&
+        capabilityNameStrictEnabled() &&
+        !heuristicToolCalling(lookupKey)
+        ? false
+        : spec.supportsTools
+      : null) ??
     (providerDeniesTools ? false : null);
 
   const supportsThinking = reasoningDenied

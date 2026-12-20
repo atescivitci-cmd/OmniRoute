@@ -202,6 +202,8 @@ const REQUEST_SCOPED_UPSTREAM_ERROR_CODES = new Set([
   "nvidia_model_catalog_negative",
   "account_model_ineligible",
   "target_retry_after_pending",
+  // ROUTING_PAID_DISPATCH_CEILING refusal: a local per-request decision, never provider health.
+  "paid_dispatch_ceiling",
   "zero_cost_admission_unavailable",
   "connection_scope_empty",
   "connection_scope_mismatch",

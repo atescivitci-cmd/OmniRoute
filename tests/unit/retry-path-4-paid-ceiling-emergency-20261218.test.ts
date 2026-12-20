@@ -9,7 +9,8 @@
  * (b) The emergency fallback (open-sse/services/emergencyFallback.ts, called from
  *     src/sse/handlers/chat.ts) keys off HTTP 402 and a keyword list that includes the bare phrase
  *     "quota exceeded". Characterization tests assert today's decision per status/body; the
- *     `todo` tests assert that a 429 rate/quota-window message must not redirect.
+ *     DESIRED tests assert, behind ROUTING_EMERGENCY_FALLBACK_STRICT (closed 12-20), that a 429
+ *     rate/quota-window message and 200/5xx bodies must not redirect.
  * (c) Where the fallback model id comes from is read from the module and asserted.
  *
  * No network, no provider, no Ollama: fake dispatch functions only. DATA_DIR points at a temp
@@ -336,20 +337,298 @@ test("(a) comboPredicates exports no paid/cost/spend-named constant (name-based 
 // node:test does NOT flag a todo whose body starts passing: it still reports "todo", never "pass".
 // A human must rerun the todo bodies (for example by removing the `todo` option locally) to learn
 // that a gap has closed. Keep this in mind for every `{ todo: ... }` below.
-test(
-  "(a) DESIRED: 18 failing real per-token providers with retries stop before 30 provider dispatches (paid-dispatch ceiling)",
-  {
-    todo: "no total paid-dispatch ceiling below 30 exists; today all 30 attempts reach real providers",
-  },
-  async () => {
-    const { calls } = await runAllFailing(realTargets(18), { maxRetries: 2 });
+// Gap closed behind ROUTING_PAID_DISPATCH_CEILING (default off; value = max dispatches to a target
+// that is not provably free, request-wide). Flag unset keeps the 30 above (characterized earlier).
+async function withPaidCeiling<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const saved = process.env.ROUTING_PAID_DISPATCH_CEILING;
+  if (value === undefined) delete process.env.ROUTING_PAID_DISPATCH_CEILING;
+  else process.env.ROUTING_PAID_DISPATCH_CEILING = value;
+  try {
+    return await fn();
+  } finally {
+    if (saved === undefined) delete process.env.ROUTING_PAID_DISPATCH_CEILING;
+    else process.env.ROUTING_PAID_DISPATCH_CEILING = saved;
+  }
+}
+
+test("(a) DESIRED: 18 failing real per-token providers with retries stop before 30 provider dispatches (ROUTING_PAID_DISPATCH_CEILING=12)", async () => {
+  await withPaidCeiling("12", async () => {
+    const { calls, response, text } = await runAllFailing(realTargets(18), { maxRetries: 2 });
     assert.ok(
       calls.every((m) => REAL_API_PROVIDERS.includes(m.split("/")[0])),
       "real provider ids"
     );
-    assert.ok(calls.length < MAX_GLOBAL_ATTEMPTS, `dispatched ${calls.length}`);
+    assert.equal(calls.length, 12, `dispatched ${calls.length}`);
+    assert.ok(calls.length < MAX_GLOBAL_ATTEMPTS);
+    assert.equal(response.ok, false, "every target failed, so the request fails");
+    assert.ok(response.status >= 400, String(response.status));
+    assert.ok(text.length > 0);
+  });
+});
+
+test("(a) the paid ceiling is generic: the same number for any provider id, not per model", async () => {
+  await withPaidCeiling("5", async () => {
+    for (const target of ["openai/m0", "anthropic/m0", "nvidia/m0"]) {
+      const { calls } = await runAllFailing([target], { maxRetries: 40 });
+      assert.equal(calls.length, 5, target);
+    }
+  });
+});
+
+test("(a) the paid ceiling holds across a second combo call under the same guard", async () => {
+  await withPaidCeiling("12", async () => {
+    const guard = createRoutingAttemptGuard({
+      body: { stream: false, messages: [{ role: "user", content: "fixture" }] },
+      limit: MAX_GLOBAL_ATTEMPTS,
+    });
+    const calls: string[] = [];
+    const dispatch = guard.wrap(async (_b: unknown, model: string) => {
+      calls.push(model);
+      return failure(503);
+    });
+    await (
+      await handleComboChat(comboOptions(realTargets(10), dispatch, { maxRetries: 1 }) as never)
+    ).text();
+    await (
+      await handleComboChat(comboOptions(realTargets(10, 8), dispatch, { maxRetries: 1 }) as never)
+    ).text();
+    assert.equal(calls.length, 12);
+  });
+});
+
+// ── ceiling changes requested by the challenger (12-20): refuse only PAID attempts, and
+//    recognize a free provider when the guard is not told the connection ─────────────────────
+
+const OK_BODY = {
+  id: "chatcmpl-fixture",
+  object: "chat.completion",
+  choices: [
+    { index: 0, message: { role: "assistant", content: "fixture ok" }, finish_reason: "stop" },
+  ],
+  usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+};
+let freeSeq = 0;
+/** Insert one provider connection row; returns its id. */
+function insertConnection(provider: string, cashClass: string | null, active = 1): string {
+  const id = `gap-conn-${freeSeq++}`;
+  dbCore
+    .getDbInstance()
+    .prepare(
+      "INSERT INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,?,?,?,?)"
+    )
+    .run(id, provider, "apikey", active, JSON.stringify(cashClass ? { cashClass } : {}), "t", "t");
+  return id;
+}
+
+test("(a) PROBLEM A: a tripped ceiling refuses only PAID attempts; a provably free target after the trip still runs ([paid, paid, paid, free], N=2)", async () => {
+  insertConnection("zzfree", "free");
+  await withPaidCeiling("2", async () => {
+    const calls: string[] = [];
+    const handler = async (_b: unknown, model: string) => {
+      calls.push(model);
+      return model.startsWith("zzfree/") ? Response.json(OK_BODY) : failure(503);
+    };
+    const response = await handleComboChat(
+      comboOptions(["openai/m0", "anthropic/m1", "groq/m2", "zzfree/m3"], handler, {}) as never
+    );
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(calls, ["openai/m0", "anthropic/m1", "zzfree/m3"]);
+  });
+});
+
+test("(a) PROBLEM A at the guard: the refusal is not terminal, the guard stays open, a free attempt after it is dispatched", async () => {
+  const freeId = insertConnection("zzfree", "free");
+  await withPaidCeiling("1", async () => {
+    const guard = createRoutingAttemptGuard({
+      body: { stream: false, messages: [{ role: "user", content: "fixture" }] },
+      limit: MAX_GLOBAL_ATTEMPTS,
+    });
+    const calls: string[] = [];
+    const wrapped = guard.wrap(async (_b: unknown, model: string) => {
+      calls.push(model);
+      return failure(503);
+    });
+    const paid = { provider: "openai", connectionId: "nope" } as never;
+    await wrapped({}, "openai/a", paid);
+    const refused = await wrapped({}, "openai/b", paid);
+    assert.equal(isRoutingTerminal(refused), false, "refusal must not end the request");
+    assert.equal(guard.terminal(), null, "guard still open");
+    assert.deepEqual(calls, ["openai/a"], "the refused paid attempt was not dispatched");
+    await wrapped({}, "zzfree/c", { provider: "zzfree", connectionId: freeId } as never);
+    assert.deepEqual(calls, ["openai/a", "zzfree/c"]);
+    assert.equal(guard.attempts(), 2, "a refusal does not consume an attempt");
+  });
+});
+
+test("(a) PROBLEM A: when only paid targets remain after the trip, the request ends as a failure without dispatching more", async () => {
+  await withPaidCeiling("2", async () => {
+    const { calls, response } = await runAllFailing(
+      ["openai/m0", "anthropic/m1", "groq/m2", "mistral/m3"],
+      {}
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(response.ok, false);
+  });
+});
+
+test("(a) PROBLEM B: a priority combo passes no connection id; a provider whose every ACTIVE connection is free-class does not spend the ceiling", async () => {
+  insertConnection("zzfree", "free");
+  insertConnection("zzfree", "local");
+  insertConnection("zzfree", "metered", 0); // inactive: never selected, must be ignored
+  await withPaidCeiling("3", async () => {
+    // 1 target retried 20 times = 21 dispatches, far past N=3, all to a free provider.
+    const { calls } = await runAllFailing(["zzfree/m0"], { maxRetries: 20 });
+    assert.equal(calls.length, 21);
+  });
+});
+
+test("(a) PROBLEM B: provider-level classification (no connection id): all active free-class = not paid; one metered/unlabelled/none/no active connection = paid", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  insertConnection("zzp-allfree", "free");
+  insertConnection("zzp-allfree", "subscription");
+  insertConnection("zzp-mixed", "free");
+  insertConnection("zzp-mixed", "metered");
+  insertConnection("zzp-unlabelled", "free");
+  insertConnection("zzp-unlabelled", null);
+  insertConnection("zzp-inactiveonly", "free", 0);
+  const cache = new Map<string, boolean>();
+  const paid = (provider: string) => attemptCountsAsPaid({ provider }, cache);
+  assert.equal(await paid("zzp-allfree"), false);
+  assert.equal(await paid("zzp-mixed"), true);
+  assert.equal(await paid("zzp-unlabelled"), true);
+  assert.equal(await paid("zzp-inactiveonly"), true, "no active connection: cannot prove free");
+  assert.equal(await paid("zzp-none"), true);
+  // an explicit connection id still decides by that connection, not by its siblings
+  const freeInMixed = insertConnection("zzp-mixed", "free");
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzp-mixed", connectionId: freeInMixed }, cache),
+    false
+  );
+});
+
+test("(a) the classification cache is shared by every guard of one request (a fork does not repeat the lookup)", async () => {
+  insertConnection("zzfree", "free");
+  await withPaidCeiling("5", async () => {
+    const guard = createRoutingAttemptGuard({
+      body: { stream: false, messages: [{ role: "user", content: "fixture" }] },
+      limit: MAX_GLOBAL_ATTEMPTS,
+    });
+    const db = dbCore.getDbInstance();
+    let selects = 0;
+    const realPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: unknown }).prepare = (sql: string) => {
+      if (/cashClass/.test(sql)) selects++;
+      return realPrepare(sql);
+    };
+    try {
+      const run = (g: ReturnType<typeof createRoutingAttemptGuard>) =>
+        g.wrap(async () => failure(503))({}, "zzfree/a", { provider: "zzfree" } as never);
+      await run(guard);
+      await run(guard.fork({ messages: [] }, 5));
+      await run(guard.fork({ messages: [] }, 5));
+    } finally {
+      (db as unknown as { prepare: unknown }).prepare = realPrepare;
+    }
+    assert.equal(selects, 1, "one provider lookup for the whole request");
+  });
+});
+
+test("(a) the ceiling refusal is request-scoped: it must never poison provider cooldown, lockout or breaker state", () => {
+  assert.equal(
+    comboPredicates.isRequestScopedUpstreamFailure({ code: "paid_dispatch_ceiling" }),
+    true
+  );
+  assert.equal(
+    comboPredicates.isRequestScopedUpstreamFailure({ code: "upstream_unavailable" }),
+    false
+  );
+});
+
+// Mutant-killing tests (challenger survivors M4c, M4e).
+test("(a) a failed cash-class lookup counts as PAID (fail closed)", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const freeId = insertConnection("zzfail", "free");
+  const db = dbCore.getDbInstance();
+  db.exec("ALTER TABLE provider_connections RENAME TO provider_connections_hold");
+  try {
+    assert.equal(
+      await attemptCountsAsPaid({ provider: "zzfail", connectionId: freeId }, new Map()),
+      true
+    );
+    assert.equal(await attemptCountsAsPaid({ provider: "zzfail" }, new Map()), true);
+  } finally {
+    db.exec("ALTER TABLE provider_connections_hold RENAME TO provider_connections");
   }
-);
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzfail", connectionId: freeId }, new Map()),
+    false
+  );
+});
+
+test("(a) the classification cache is keyed by provider AND connection (same connection id under two providers)", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const id = insertConnection("zzkey-a", "free");
+  const cache = new Map<string, boolean>();
+  assert.equal(await attemptCountsAsPaid({ provider: "zzkey-a", connectionId: id }, cache), false);
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzkey-b", connectionId: id }, cache),
+    true,
+    "the connection belongs to zzkey-a only; asking as zzkey-b must not reuse the cached 'free'"
+  );
+});
+
+test("(a) flag unset, 0, or garbage: no paid ceiling, today's 30 is unchanged", async () => {
+  for (const value of [undefined, "0", "abc", "-3", "1.5", ""]) {
+    resetAllCircuitBreakers();
+    clearCooldownState();
+    clearAllModelLockouts();
+    await withPaidCeiling(value, async () => {
+      const { calls } = await runAllFailing(realTargets(18), { maxRetries: 2 });
+      assert.equal(calls.length, MAX_GLOBAL_ATTEMPTS, String(value));
+    });
+  }
+});
+
+test("(a) a connection labelled free/subscription/local does not spend the paid ceiling; unlabelled and metered do", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const db = dbCore.getDbInstance();
+  let n = 0;
+  const mk = async (cashClass?: string) => {
+    const id = `paid-ceiling-conn-${n++}`;
+    db.prepare(
+      "INSERT INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,1,?,?,?)"
+    ).run(id, "openai", "apikey", JSON.stringify(cashClass ? { cashClass } : {}), "t", "t");
+    return id;
+  };
+  const cache = new Map<string, boolean>();
+  for (const [cls, paid] of [
+    ["free", false],
+    ["subscription", false],
+    ["local", false],
+    ["metered", true],
+    [undefined, true],
+  ] as const) {
+    const id = await mk(cls);
+    assert.equal(
+      await attemptCountsAsPaid({ provider: "openai", connectionId: id }, cache),
+      paid,
+      String(cls)
+    );
+  }
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "openai" }, cache),
+    true,
+    "unknown connection counts as paid"
+  );
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "openai", connectionId: "nope" }, cache),
+    true
+  );
+});
 
 // ── (b) emergency fallback predicate ────────────────────────────────────────────────────────
 
@@ -488,34 +767,102 @@ test("(b) the keyword list holds the bare phrase 'quota exceeded', which is what
   assert.equal(EMERGENCY_FALLBACK_CONFIG.triggerOn402, true);
 });
 
-test(
-  "(b) DESIRED: a 429 rate/quota-window message with 'quota exceeded' must NOT trigger the emergency fallback model",
-  {
-    todo: "429 + 'quota exceeded' (Gemini-style RPM/TPM window) redirects to the hardcoded model today",
-  },
-  () => {
-    const result = shouldUseFallback(429, GEMINI_STYLE_429, false);
-    assert.equal(result.shouldFallback, false);
+// Gap closed behind ROUTING_EMERGENCY_FALLBACK_STRICT (default off). The TODAY table above is the
+// flag-off contract; these assert the flag-on behavior.
+function withStrict<T>(fn: () => T): T {
+  const saved = process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+  process.env.ROUTING_EMERGENCY_FALLBACK_STRICT = "1";
+  try {
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+    else process.env.ROUTING_EMERGENCY_FALLBACK_STRICT = saved;
   }
-);
+}
 
-test(
-  "(b) DESIRED: a transient 429 whose text merely mentions 'billing' must NOT trigger the emergency fallback model",
-  { todo: "the word 'billing' matches on any status; a transient 429 can redirect" },
-  () => {
+test("(b) DESIRED: a 429 rate/quota-window message with 'quota exceeded' must NOT trigger the emergency fallback model (strict flag)", () => {
+  withStrict(() => {
+    assert.equal(shouldUseFallback(429, GEMINI_STYLE_429, false).shouldFallback, false);
+    assert.equal(shouldUseFallback(429, "QUOTA_EXCEEDED", false).shouldFallback, false);
+  });
+});
+
+test("(b) DESIRED: a transient 429 whose text merely mentions 'billing' must NOT trigger the emergency fallback model (strict flag)", () => {
+  withStrict(() => {
     const result = shouldUseFallback(429, "Rate limit reached. See billing docs for tiers.", false);
     assert.equal(result.shouldFallback, false);
-  }
-);
+  });
+});
 
-test(
-  "(b) DESIRED: keyword matching on a 500 or 200 status must not redirect",
-  { todo: "keywords are checked on every status, including 200 and 5xx" },
-  () => {
-    assert.equal(shouldUseFallback(500, "quota exceeded", false).shouldFallback, false);
-    assert.equal(shouldUseFallback(200, "see billing page", false).shouldFallback, false);
+test("(b) DESIRED: keyword matching on a 500 or 200 status must not redirect (strict flag)", () => {
+  withStrict(() => {
+    for (const status of [200, 500, 502, 503, 0]) {
+      assert.equal(
+        shouldUseFallback(status, "quota exceeded", false).shouldFallback,
+        false,
+        String(status)
+      );
+      assert.equal(
+        shouldUseFallback(status, "see billing page", false).shouldFallback,
+        false,
+        String(status)
+      );
+      assert.equal(
+        shouldUseFallback(status, "insufficient funds", false).shouldFallback,
+        false,
+        String(status)
+      );
+    }
+  });
+});
+
+test("(b) strict flag keeps every real budget refusal: 402 always, OpenAI insufficient-quota 429, strong phrases on 429, all keywords on 400/403", () => {
+  withStrict(() => {
+    assert.equal(shouldUseFallback(402, "", false).shouldFallback, true);
+    assert.equal(shouldUseFallback(429, OPENAI_INSUFFICIENT_QUOTA_429, false).shouldFallback, true);
+    assert.equal(shouldUseFallback(429, "You are out of credits", false).shouldFallback, true);
+    assert.equal(
+      shouldUseFallback(429, "Monthly budget exceeded for this key", false).shouldFallback,
+      true
+    );
+    assert.equal(
+      shouldUseFallback(400, "Monthly budget exceeded for this key", false).shouldFallback,
+      true
+    );
+    assert.equal(shouldUseFallback(400, "billing hard limit reached", false).shouldFallback, true);
+    assert.equal(shouldUseFallback(403, "quota exceeded", false).shouldFallback, true);
+    // Rows that were already "no" stay "no".
+    assert.equal(
+      shouldUseFallback(429, "Rate limit reached for requests, retry after 20s", false)
+        .shouldFallback,
+      false
+    );
+    assert.equal(
+      shouldUseFallback(400, "thinking.budget_tokens must be less than max_tokens", false)
+        .shouldFallback,
+      false
+    );
+    // Tool requests still never hop.
+    assert.equal(shouldUseFallback(402, "", true).shouldFallback, false);
+  });
+});
+
+test("(b) strict flag: unset, 0 or garbage leaves today's table untouched (every TODAY row holds)", () => {
+  for (const v of [undefined, "0", "false", "maybe"]) {
+    if (v === undefined) delete process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+    else process.env.ROUTING_EMERGENCY_FALLBACK_STRICT = v;
+    try {
+      for (const row of TODAY)
+        assert.equal(
+          shouldUseFallback(row.status, row.body, false).shouldFallback,
+          row.fallback,
+          `${v}: ${row.name}`
+        );
+    } finally {
+      delete process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+    }
   }
-);
+});
 
 // ── (c) where the fallback model id comes from ──────────────────────────────────────────────
 

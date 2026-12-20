@@ -1165,6 +1165,30 @@ export function getActiveConnectionZeroCostEvidence(
  * the connection is inactive/unknown or carries no valid class. Reads only that one JSON field,
  * never a credential. Used by ROUTING_ZERO_COST_BY_CASH_CLASS (autoCombo/zeroCostAdmission.ts).
  */
+/**
+ * Cash classes of every ACTIVE connection of one provider (null entries for a missing or invalid
+ * class), reading only that one JSON field, never a credential. Used by
+ * ROUTING_PAID_DISPATCH_CEILING (combo/paidDispatchCeiling.ts) when the dispatching guard is not
+ * told which connection a target will use: if every active connection is free-class, whichever
+ * one is picked is free. An empty array means no active connection.
+ */
+export function getActiveProviderCashClasses(
+  provider: string
+): Array<"subscription" | "free" | "local" | "metered" | null> {
+  const rows = getDbInstance()
+    .prepare(
+      `SELECT json_extract(provider_specific_data, '$.cashClass') AS cash_class
+       FROM provider_connections WHERE provider=? AND is_active=1`
+    )
+    .all(provider) as Array<{ cash_class?: unknown }>;
+  return rows.map((row) => {
+    const value = row.cash_class;
+    return value === "subscription" || value === "free" || value === "local" || value === "metered"
+      ? value
+      : null;
+  });
+}
+
 export function getActiveConnectionCashClass(
   connectionId: string,
   provider: string

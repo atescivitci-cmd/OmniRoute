@@ -27,6 +27,7 @@ import {
 import { isOverloadFailoverEnabled, overloadFailoverRefusal } from "./overloadFailover.ts";
 import { wireErrorsUnqualified } from "./wireErrorEvidence.ts";
 import { emptyOutputFailoverRefusal, isEmptyOutputFailoverEnabled } from "./emptyOutputFailover.ts";
+import { attemptCountsAsPaid, resolvePaidDispatchCeiling } from "./paidDispatchCeiling.ts";
 
 // These capabilities are process-local. Wire headers/body fields cannot grant
 // replay permission or claim that an attempted provider operation did not run.
@@ -428,6 +429,11 @@ type AttemptBudget = {
   /** Empty-output failovers spent by this request (combo/emptyOutputFailover.ts), likewise. */
   emptyOutputFailovers?: number;
   limit: number;
+  /** ROUTING_PAID_DISPATCH_CEILING (combo/paidDispatchCeiling.ts): undefined = off. Shared likewise. */
+  paidLimit?: number;
+  paidAttempts?: number;
+  /** Classification cache for the paid ceiling, one per request (created only when it is on). */
+  paidCache?: Map<string, boolean>;
   deadlineMs?: number;
   signal?: AbortSignal | null;
 };
@@ -460,6 +466,11 @@ export function createRoutingAttemptGuard(options: {
     startedAt: Date.now(),
     attempts: 0,
     limit: options.limit,
+    // Read once per request, never per attempt; undefined (flag off) keeps wrap unchanged.
+    ...(() => {
+      const paidLimit = resolvePaidDispatchCeiling();
+      return paidLimit ? { paidLimit, paidCache: new Map<string, boolean>() } : {};
+    })(),
     deadlineMs: options.deadlineMs,
     signal: options.signal,
   };
@@ -794,6 +805,14 @@ export function createRoutingAttemptGuard(options: {
     wrap(dispatch: HandleSingleModel): HandleSingleModel {
       if (owners.get(dispatch) === guard) return dispatch;
       const wrapped: HandleSingleModel = async (body, model, target) => {
+        // Flag on only: classify this attempt before any synchronous state check below, so the
+        // check-and-set sequence after it stays atomic. Flag off: no await, nothing runs.
+        const paidAttempt = budget.paidLimit
+          ? await attemptCountsAsPaid(
+              target as { provider?: string; connectionId?: string } | undefined,
+              budget.paidCache!
+            )
+          : false;
         options.signal?.throwIfAborted();
         budget.signal?.throwIfAborted();
         target?.modelAbortSignal?.throwIfAborted();
@@ -807,6 +826,24 @@ export function createRoutingAttemptGuard(options: {
         if (attempts >= options.limit || budget.attempts >= budget.limit)
           return stop(routingFailure("routing_attempt_limit", 503), "attempt_limit");
         if (inFlight) return stop(routingFailure("concurrent_replay_blocked"), "concurrent_replay");
+        // ROUTING_PAID_DISPATCH_CEILING reached: refuse THIS paid attempt only. Nothing was sent
+        // and no attempt is consumed; the guard stays open so a free target can still run.
+        if (paidAttempt && (budget.paidAttempts ?? 0) >= (budget.paidLimit ?? Infinity)) {
+          emit({ event: "skip", reason: "paid_dispatch_ceiling", model: safeId(model) });
+          return markKnownNonDispatch(
+            Response.json(
+              {
+                error: {
+                  code: "paid_dispatch_ceiling",
+                  type: "rate_limit_error",
+                  message:
+                    "The per-request ceiling on paid dispatches is reached; a free target may still be selected.",
+                },
+              },
+              { status: 429 }
+            )
+          );
+        }
         const typed = target as { provider?: string; connectionId?: string } | undefined;
         const key = JSON.stringify([model, typed?.connectionId ?? null]);
         if ((retryNotBefore.get(key) ?? 0) > Date.now()) {
@@ -850,6 +887,7 @@ export function createRoutingAttemptGuard(options: {
         const token = makeToken(target?.modelAbortSignal ?? options.signal);
         attempts++;
         budget.attempts++;
+        if (paidAttempt) budget.paidAttempts = (budget.paidAttempts ?? 0) + 1;
         options.hooks?.onAttempt?.();
         inFlight = true;
         const start = Date.now();
