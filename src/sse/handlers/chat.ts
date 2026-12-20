@@ -14,6 +14,7 @@ import {
   isOverloadRefusal,
   markOverloadRefusal,
 } from "@omniroute/open-sse/services/combo/routingAttemptSafety.ts";
+import { skipEarlyEofRetryForDispatchedToken } from "@omniroute/open-sse/services/combo/earlyEofComboFailover.ts";
 import { markLocalRefusalIfNotDispatched } from "@omniroute/open-sse/services/combo/localRefusalNonDispatch.ts";
 import { takeLocalAdmissionRefusal } from "@omniroute/open-sse/services/autoCombo/localAdmissionRefusal.ts";
 import { MAX_GLOBAL_ATTEMPTS } from "@omniroute/open-sse/services/combo/comboPredicates.ts";
@@ -2161,7 +2162,10 @@ async function handleSingleModelChat(
         // for the early close.
         if (
           shouldRetryStreamEarlyEof(result.errorCode, streamEarlyEofRetries) &&
-          !hasForcedConnection
+          !hasForcedConnection &&
+          // ROUTING_EARLY_EOF_COMBO_FAILOVER (default off): a combo attempt whose one-dispatch
+          // token already dispatched cannot re-attempt; fall through to the plain 502 instead.
+          !skipEarlyEofRetryForDispatchedToken(runtimeOptions.routingAttemptToken)
         ) {
           streamEarlyEofRetries += 1;
           noteAccountFailure(null);

@@ -23,8 +23,8 @@
  * for an unpinned combo target it fires a retry that is certain to be refused. The result is a
  * terminal stop, a cooldown on a healthy account and no failover to the next target. That looks
  * likely unintended, but it is not provably a bug: the safety design may deliberately treat an EOF
- * after a 200 as execution-uncertain. The tests therefore pin today's behavior, and the `todo`
- * tests record the behavior that would be desirable, pending an owner decision.
+ * after a 200 as execution-uncertain. The tests therefore pin today's behavior (flag off), fixes 3b and 3c
+ * are tested behind ROUTING_EARLY_EOF_COMBO_FAILOVER, and 3a stays a `todo` pending an owner decision.
  *
  * A SECOND layer also blocks a second dispatch: the routing transport attempt ("Routing transport
  * attempt stopped; no automatic transport replay is permitted", stop reason execution_uncertain).
