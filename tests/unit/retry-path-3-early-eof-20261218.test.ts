@@ -23,8 +23,8 @@
  * for an unpinned combo target it fires a retry that is certain to be refused. The result is a
  * terminal stop, a cooldown on a healthy account and no failover to the next target. That looks
  * likely unintended, but it is not provably a bug: the safety design may deliberately treat an EOF
- * after a 200 as execution-uncertain. The tests therefore pin today's behavior, and the `todo`
- * tests record the behavior that would be desirable, pending an owner decision.
+ * after a 200 as execution-uncertain. The tests therefore pin today's behavior (flag off), fixes 3b and 3c
+ * are tested behind ROUTING_EARLY_EOF_COMBO_FAILOVER, and 3a stays a `todo` pending an owner decision.
  *
  * A SECOND layer also blocks a second dispatch: the routing transport attempt ("Routing transport
  * attempt stopped; no automatic transport replay is permitted", stop reason execution_uncertain).
@@ -313,17 +313,31 @@ test("(3) TODAY: combo, UNPINNED target early EOF: the account ends up unavailab
 });
 
 // ---------------------------------------------------------------------------
-// Desired behavior for case (3). Not what the code does today, so each is `todo`: the suite stays
-// green and the gap shows up in the node:test todo count.
-// Note on the first one: a second upstream dispatch is blocked by two layers (the routing attempt
-// token and the routing transport attempt, stop reason execution_uncertain), so recovery needs
-// both relaxed. The failover and account-marking todos only need the retry gated (comboOwnedAttempt).
+// Desired behavior for case (3), gap fixes 3b and 3c (flag ROUTING_EARLY_EOF_COMBO_FAILOVER).
+// With the flag on, an early EOF on a combo attempt whose routing token already dispatched skips
+// the same-connection retry that the token is certain to refuse, so the plain 502 comes back (as
+// for a pinned target), the combo fails over, and the account is not marked unavailable.
+// Gap 3a (single unpinned target RECOVERS with a second upstream attempt) stays a todo: see the
+// reason on that test. Flag off (default) is exactly the TODAY behavior pinned above.
 // ---------------------------------------------------------------------------
 
+const FLAG = "ROUTING_EARLY_EOF_COMBO_FAILOVER";
+async function withFlag<T>(value: string | undefined, fn: () => Promise<T>) {
+  const before = process.env[FLAG];
+  if (value === undefined) delete process.env[FLAG];
+  else process.env[FLAG] = value;
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) delete process.env[FLAG];
+    else process.env[FLAG] = before;
+  }
+}
+
 test(
-  "(3) DESIRED (needs token AND transport layer relaxed): combo, single UNPINNED target, early EOF then good stream recovers (2 attempts, one clean stream), as the direct path does",
+  "(3) DESIRED (gap 3a, NOT FIXED): combo, single UNPINNED target, early EOF then good stream recovers (2 attempts, one clean stream), as the direct path does",
   {
-    todo: "unpinned combo target: chat.ts early-EOF retry hits the one-dispatch routing token and ends in terminal nested_transport_retry_blocked",
+    todo: "needs BOTH the one-dispatch routing token and the routing transport attempt (execution_uncertain, no automatic transport replay) relaxed for a 200-then-EOF; owner decision needed on whether an EOF after HTTP 200 may be replayed inside a combo attempt. The failover (3b) and account-marking (3c) gaps are fixed behind ROUTING_EARLY_EOF_COMBO_FAILOVER.",
   },
   async () => {
     await seedOpenai();
@@ -337,12 +351,8 @@ test(
   }
 );
 
-test(
-  "(3) DESIRED: combo, UNPINNED first target early EOF must fail over to a healthy second target (never a terminal stop)",
-  {
-    todo: "unpinned combo target: early EOF is terminal nested_transport_retry_blocked, so combo failover to the next target never happens",
-  },
-  async () => {
+test("(3) DESIRED (gap 3b, flag on): combo, UNPINNED first target early EOF fails over to a healthy second target (never a terminal stop)", async () => {
+  await withFlag("1", async () => {
     await seedOpenai();
     await seedGroq();
     const model = await createCombo(["openai/gpt-4o", "groq/llama-3.3-70b-versatile"]);
@@ -352,21 +362,45 @@ test(
 
     assert.deepEqual(upstream.calls, ["openai", "groq"]);
     assertSingleCleanStream(response, text, "groq-content");
-  }
-);
+  });
+});
 
-test(
-  "(3) DESIRED: an early EOF on an UNPINNED combo target does not mark the account unavailable (same as direct and pinned)",
-  {
-    todo: "unpinned combo target: refused retry is recorded as an account failure (testStatus unavailable, backoff 1)",
-  },
-  async () => {
+test("(3) DESIRED (gap 3c, flag on): an early EOF on an UNPINNED combo target does not mark the account unavailable (same as direct and pinned)", async () => {
+  await withFlag("1", async () => {
     const conn = await seedOpenai();
     const model = await createCombo(["openai/gpt-4o"]);
     installFakeUpstream((_which, nth) => (nth === 1 ? "eof" : "ok"));
 
-    await ask(model, "desired no account marking");
+    const { response, text } = await ask(model, "desired no account marking");
 
     assert.deepEqual(await connectionState(conn.id), { testStatus: "active", backoffLevel: 0 });
+    // Single target, flag on: same plain 502 as the pinned target, not the terminal routing stop.
+    assertNothingCommitted(response, text);
+    assert.notEqual(errorOf(text).code, "nested_transport_retry_blocked");
+  });
+});
+
+test("(3) flag on does not touch the direct path: early EOF then a good stream still recovers with 2 attempts", async () => {
+  await withFlag("1", async () => {
+    const conn = await seedOpenai();
+    const upstream = installFakeUpstream((_which, nth) => (nth === 1 ? "eof" : "ok"));
+    const { response, text } = await ask("openai/gpt-4o", "direct with flag on");
+    assert.deepEqual(upstream.calls, ["openai", "openai"]);
+    assertSingleCleanStream(response, text, SECOND_ATTEMPT_CONTENT);
+    assert.deepEqual(await connectionState(conn.id), { testStatus: "active", backoffLevel: 0 });
+  });
+});
+
+test("(3) flag off values (unset, 0, off, junk) keep today's terminal nested_transport_retry_blocked", async () => {
+  for (const value of [undefined, "", "0", "off", "maybe"]) {
+    await resetStorage();
+    await settingsDb.updateSettings({ requestRetry: 0, maxRetryIntervalSec: 0 });
+    await withFlag(value, async () => {
+      await seedOpenai();
+      const model = await createCombo(["openai/gpt-4o"]);
+      installFakeUpstream((_which, nth) => (nth === 1 ? "eof" : "ok"));
+      const { text } = await ask(model, `flag value ${String(value)}`);
+      assert.equal(errorOf(text).code, "nested_transport_retry_blocked", `value ${String(value)}`);
+    });
   }
-);
+});

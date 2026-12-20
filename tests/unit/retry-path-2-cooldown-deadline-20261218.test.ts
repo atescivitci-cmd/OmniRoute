@@ -9,9 +9,8 @@
  *     -> waitForCooldownAwareRetry (src/sse/services/cooldownAwareRetry.ts)
  *   Limits come from DEFAULT_RESILIENCE_SETTINGS.comboCooldownWait (src/lib/resilience/settings.ts).
  *
- * Characterization tests assert what the code does TODAY. Tests marked `todo` assert the behavior
- * the audit says is desired; they are expected to fail until the source changes, and keep the
- * suite green while making the gap machine-visible.
+ * Characterization tests assert what the code does TODAY. Section E asserts the behavior
+ * the audit asked for (gap fixes 2a to 2c); E1b and E3 need their flags, the rest are on by default.
  *
  * Time is faked with node:test mock.timers (setTimeout + Date). Nothing sleeps for real.
  */
@@ -326,7 +325,7 @@ test("A4 direct (non-combo) request path uses the same 90 s x 5 / 300 s defaults
 // ───────── B. deadline shorter than the provider Retry-After (characterization) ─────────
 
 test(
-  "B1 comboTimeoutMs 2 s < Retry-After 30 s: the wait is cut at the deadline; caller gets a bare 504 routing_deadline with no Retry-After",
+  "B1 comboTimeoutMs 2 s < Retry-After 30 s: the wait is cut at the deadline; status stays 504 routing_deadline, now WITH the known retry hint (gap 2a/2b, information only)",
   withFakeClock(async () => {
     const { promise, calls } = run({
       dispatch: () => rateLimited(inMs(30_000)),
@@ -343,14 +342,31 @@ test(
       elapsedMs >= 2_000 && elapsedMs < 2_000 + 2 * STEP_MS,
       `cut at the deadline, not at 30 s (fake elapsed ${elapsedMs} ms)`
     );
-    // What the caller receives today:
-    assert.equal(res.status, 504);
-    assert.equal(
-      res.headers.get("retry-after"),
-      null,
-      "no Retry-After header on the deadline-cut response"
+    assert.equal(res.status, 504, "default status unchanged (429 is behind a flag, see E1b)");
+    const retryAfter = Number(res.headers.get("retry-after"));
+    assert.ok(
+      Number.isInteger(retryAfter) && retryAfter >= 28 && retryAfter <= 31,
+      `Retry-After header ${retryAfter}`
     );
     assert.equal(res.headers.get("content-type")?.includes("application/json"), true);
+    const body = await bodyOf(res);
+    assert.equal(body.error?.code, "routing_deadline", "existing code is kept");
+    assert.equal(body.error?.type, "routing_error", "existing type is kept");
+    assert.equal(body.error?.retry_after, retryAfter);
+  })
+);
+
+test(
+  "B1b a deadline cut with NO cooldown wait in progress stays the bare 504 (no Retry-After, original body)",
+  withFakeClock(async () => {
+    // The dispatch itself hangs past the deadline: nothing is waiting on a cooldown.
+    const { promise } = run({
+      dispatch: () => new Promise<Response>(() => {}),
+      config: { comboTimeoutMs: 2_000 },
+    });
+    const { value: res } = await drive(promise, 60_000);
+    assert.equal(res.status, 504);
+    assert.equal(res.headers.get("retry-after"), null);
     assert.deepEqual(await bodyOf(res), {
       error: {
         code: "routing_deadline",
@@ -729,20 +745,30 @@ test(
   })
 );
 
-// ───────── E. desired behavior (todo): actionable 429 with a retry hint, not a bare 504 ─────────
+// ───────── E. desired behavior (gap fixes 2a, 2b, 2c) ─────────
+
+const FLAG_429 = "ROUTING_DEADLINE_COOLDOWN_429";
+const FLAG_CEILING = "ROUTING_COMBO_WAIT_CEILING_MS";
+async function withEnv<T>(name: string, value: string | undefined, fn: () => Promise<T>) {
+  const before = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) delete process.env[name];
+    else process.env[name] = before;
+  }
+}
 
 test(
-  "E1 DESIRED: a deadline-cut cooldown wait returns 429 with a Retry-After hint, not a bare 504",
-  {
-    todo: "audit Row 11: combo.ts deadline cut returns routingFailure('routing_deadline', 504) with no Retry-After even though the upstream hint (30 s) is known",
-  },
+  "E1 DESIRED (2a): a deadline-cut cooldown wait carries a Retry-After hint (on by default, status unchanged)",
   withFakeClock(async () => {
     const { promise } = run({
       dispatch: () => rateLimited(inMs(30_000)),
       config: { comboTimeoutMs: 2_000 },
     });
     const { value: res } = await drive(promise, 60_000);
-    assert.equal(res.status, 429, "actionable status");
     const retryAfter = Number(res.headers.get("retry-after"));
     assert.ok(
       Number.isFinite(retryAfter) && retryAfter >= 28 && retryAfter <= 31,
@@ -752,10 +778,33 @@ test(
 );
 
 test(
-  "E2 DESIRED: the deadline-cut body names the cause (rate limit / cooldown) and carries retry_after, not the generic 'Routing stopped safely' message",
-  {
-    todo: "audit Row 11: body is {error:{code:'routing_deadline',type:'routing_error'}} only; caller cannot tell it was a cooldown nor how long to wait",
-  },
+  `E1b DESIRED (2a): with ${FLAG_429}=1 the same cut is an actionable 429 with Retry-After; flag off keeps 504`,
+  withFakeClock(async () => {
+    await withEnv(FLAG_429, "1", async () => {
+      const { promise } = run({
+        dispatch: () => rateLimited(inMs(30_000)),
+        config: { comboTimeoutMs: 2_000 },
+      });
+      const { value: res } = await drive(promise, 60_000);
+      assert.equal(res.status, 429, "actionable status");
+      const retryAfter = Number(res.headers.get("retry-after"));
+      assert.ok(retryAfter >= 28 && retryAfter <= 31, `Retry-After ${retryAfter}`);
+      assert.equal((await bodyOf(res)).error?.code, "routing_deadline");
+    });
+    clearAllModelLockouts();
+    await withEnv(FLAG_429, "off", async () => {
+      const { promise } = run({
+        dispatch: () => rateLimited(inMs(30_000)),
+        config: { comboTimeoutMs: 2_000 },
+      });
+      const { value: res } = await drive(promise, 60_000);
+      assert.equal(res.status, 504);
+    });
+  })
+);
+
+test(
+  "E2 DESIRED (2b): the deadline-cut body names the cause (cooldown / rate limit) and carries retry_after",
   withFakeClock(async () => {
     const { promise } = run({
       dispatch: () => rateLimited(inMs(30_000)),
@@ -767,18 +816,223 @@ test(
       body.error?.retry_after !== undefined || body.retryAfter !== undefined,
       "body should carry the retry hint"
     );
+    assert.equal((body.error as { cause?: string }).cause, "cooldown_wait");
+    assert.equal((body.error as { reason?: string }).reason, "rate_limit");
+    assert.match(body.error?.message ?? "", /cooldown/i);
   })
 );
 
 test(
-  "E3 DESIRED: a combo with no comboTimeoutMs should not silently hold a request for up to 270+ s of cooldown waits",
-  {
-    todo: "audit Row 11: combos without comboTimeoutMs rely only on the 90 s x 5 / 300 s defaults (settings.ts comboCooldownWait); desired: a default overall wait ceiling",
-  },
+  "E2b the decoration never applies once the wait finished: a deadline that hits the REDISPATCH is still the bare 504",
   withFakeClock(async () => {
-    const { promise } = run({ dispatch: () => rateLimited(inMs(89_950)) });
-    const { elapsedMs } = await drive(promise, 600_000);
-    // 120_000 is an arbitrary illustrative ceiling, not a documented or agreed limit.
-    assert.ok(elapsedMs <= 120_000, `caller was held ${elapsedMs} ms`);
+    // Wait ~30.05 s fits in a 40 s deadline; the redispatch then hangs until the deadline cuts it.
+    // Execution is uncertain at that point, so no retry hint and no cooldown wording.
+    const { promise, calls } = run({
+      dispatch: (n) => (n === 1 ? rateLimited(inMs(30_000)) : new Promise<Response>(() => {})),
+      config: { comboTimeoutMs: 40_000 },
+    });
+    const { value: res } = await drive(promise, 120_000);
+    assert.equal(calls.length, 2);
+    assert.equal(res.status, 504);
+    assert.equal(res.headers.get("retry-after"), null);
+    assert.equal((await bodyOf(res)).error?.retry_after, undefined);
   })
 );
+
+test(
+  `E3 DESIRED (2c): with ${FLAG_CEILING}=120000 a combo with no comboTimeoutMs is not held past the ceiling by cooldown waits`,
+  withFakeClock(async () => {
+    await withEnv(FLAG_CEILING, "120000", async () => {
+      const { promise, calls } = run({ dispatch: () => rateLimited(inMs(89_950)) });
+      const { value: res, elapsedMs } = await drive(promise, 600_000);
+      assert.ok(elapsedMs <= 120_000, `caller was held ${elapsedMs} ms`);
+      assert.equal(calls.length, 2, "one 90 s wait fits the 120 s ceiling, a second does not");
+      assert.equal(res.status, 429, "the upstream 429 with its Retry-After surfaces");
+      assert.ok(Number(res.headers.get("retry-after")) >= 89);
+    });
+  })
+);
+
+test(
+  `E3b ${FLAG_CEILING} unset (default) or invalid keeps today's 270 s worst case; an explicit comboTimeoutMs is untouched by the ceiling`,
+  withFakeClock(async () => {
+    for (const value of [undefined, "", "0", "-5", "abc", "off"]) {
+      clearAllModelLockouts();
+      await withEnv(FLAG_CEILING, value, async () => {
+        const { promise, calls } = run({ dispatch: () => rateLimited(inMs(89_950)) });
+        const { elapsedMs } = await drive(promise, 600_000);
+        assert.equal(calls.length, 4, `value ${JSON.stringify(value)}`);
+        assert.ok(elapsedMs >= 270_000, `elapsed ${elapsedMs}`);
+      });
+    }
+    clearAllModelLockouts();
+    // Explicit deadline wins: ceiling 5 s does not shorten a combo that set comboTimeoutMs 200 s.
+    await withEnv(FLAG_CEILING, "5000", async () => {
+      const { promise, calls } = run({
+        dispatch: (n) => (n === 1 ? rateLimited(inMs(30_000)) : ok()),
+        config: { comboTimeoutMs: 200_000 },
+      });
+      const { value: res } = await drive(promise, 120_000);
+      assert.equal(res.status, 200);
+      assert.equal(calls.length, 2);
+    });
+  })
+);
+
+// ───────── F. challenger follow-up (2026-12-20): pins for the hint plumbing ─────────
+
+const { lockModel } = await import("../../open-sse/services/accountFallback.ts");
+const { withDeadlineCooldownHint, beginCooldownWait } = await import(
+  "../../open-sse/services/combo/deadlineCooldownHint.ts"
+);
+const { markRoutingTerminal } = await import("../../open-sse/services/combo/routingAttemptSafety.ts");
+
+test(
+  "F1 the cooldown REASON from the real lockout is passed through to the body (a non-rate_limit reason survives)",
+  withFakeClock(async () => {
+    // The 429 writes a short rate_limit lock; the dispatch also parks a longer 'overloaded' lock, the
+    // one getModelLockoutInfo returns, so decision.reason (not a constant) must reach the body.
+    for (const reason of ["overloaded", "server_error", "transient"]) {
+      clearAllModelLockouts();
+      const { promise } = run({
+        dispatch: () => {
+          lockModel("openai", "", "gpt-4", reason, 30_000);
+          return rateLimited(inMs(30_000));
+        },
+        config: { comboTimeoutMs: 2_000 },
+      });
+      const { value: res } = await drive(promise, 60_000);
+      const body = await bodyOf(res);
+      assert.equal((body.error as { reason?: string }).reason, reason, `reason ${reason}`);
+      assert.equal((body.error as { cause?: string }).cause, "cooldown_wait");
+    }
+  })
+);
+
+test("F2 beginCooldownWait keeps a transient lockout reason and sanitizes anything else to rate_limit", () => {
+  const hint = { untilMs: null as number | null, reason: null as string | null };
+  beginCooldownWait(hint, 1000, "overloaded", 0);
+  assert.equal(hint.reason, "overloaded");
+  for (const bad of [null, undefined, "", "UPPER", "has space", "x".repeat(40), "a-b", 5 as never]) {
+    beginCooldownWait(hint, 1000, bad as never, 0);
+    assert.equal(hint.reason, "rate_limit", `reason ${String(bad)}`);
+  }
+});
+
+test("F3 withDeadlineCooldownHint touches ONLY a terminal 504: non-terminal 504 and other statuses pass through untouched", async () => {
+  const hint = { untilMs: 31_000, reason: "rate_limit" };
+  const make = (status: number, terminal: boolean) => {
+    const response = new Response(JSON.stringify({ error: { code: "routing_deadline" } }), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+    return terminal ? markRoutingTerminal(response) : response;
+  };
+  const plain504 = make(504, false);
+  assert.equal(withDeadlineCooldownHint(plain504, hint, 1000), plain504, "non-terminal 504 returned as is");
+  assert.equal(plain504.headers.get("retry-after"), null);
+  for (const status of [200, 429, 502, 503]) {
+    const other = make(status, true);
+    assert.equal(withDeadlineCooldownHint(other, hint, 1000), other, `status ${status} returned as is`);
+  }
+  const noHint = make(504, true);
+  assert.equal(withDeadlineCooldownHint(noHint, { untilMs: null, reason: null }, 1000), noHint, "no live wait");
+  assert.equal(withDeadlineCooldownHint(noHint, undefined, 1000), noHint, "no hint at all");
+  // Control: the same inputs with a terminal 504 and a live wait ARE decorated.
+  const decorated = withDeadlineCooldownHint(make(504, true), hint, 1000);
+  assert.equal(decorated.headers.get("retry-after"), "30");
+  assert.equal(((await decorated.json()) as ErrorBody).error?.retry_after, 30);
+});
+
+function nestedCombos(outerConfig: Record<string, unknown>, innerConfig: Record<string, unknown>) {
+  comboSeq += 1;
+  const inner = {
+    name: `retry-path-2-inner-${comboSeq}`,
+    strategy: "priority",
+    models: ["openai/gpt-4"],
+    config: { maxRetries: 0, retryDelayMs: 0, fallbackDelayMs: 0, maxSetRetries: 0, ...innerConfig },
+  };
+  const outer = {
+    name: `retry-path-2-outer-${comboSeq}`,
+    strategy: "priority",
+    models: [{ kind: "combo-ref", comboName: inner.name }],
+    config: {
+      nestedComboMode: "execute",
+      maxRetries: 0,
+      retryDelayMs: 0,
+      fallbackDelayMs: 0,
+      maxSetRetries: 0,
+      ...outerConfig,
+    },
+  };
+  return { inner, outer };
+}
+
+function runNested(outer: unknown, inner: unknown, dispatch: Dispatch) {
+  const calls: number[] = [];
+  const promise = handleComboChat({
+    body: { model: "openai/gpt-4" },
+    combo: outer,
+    handleSingleModel: async () => {
+      calls.push(Date.now());
+      return dispatch(calls.length);
+    },
+    isModelAvailable: async () => true,
+    log: createLog() as never,
+    settings: lockSettings(),
+    allCombos: [outer, inner],
+  } as never);
+  return { promise, calls };
+}
+
+test(
+  "F4 nested combos: a wait inside the INNER combo is cut by the OUTER deadline and the outer response carries the hint (one shared hint)",
+  withFakeClock(async () => {
+    const { inner, outer } = nestedCombos({ comboTimeoutMs: 2_000 }, {});
+    const { promise, calls } = runNested(outer, inner, () => rateLimited(inMs(30_000)));
+    const { value: res } = await drive(promise, 60_000);
+    assert.equal(calls.length, 1, "the inner combo dispatched once and is waiting when the outer deadline hits");
+    assert.equal(res.status, 504);
+    const retryAfter = Number(res.headers.get("retry-after"));
+    assert.ok(retryAfter >= 28 && retryAfter <= 31, `Retry-After ${retryAfter}`);
+    const body = await bodyOf(res);
+    assert.equal((body.error as { cause?: string }).cause, "cooldown_wait");
+    assert.equal(body.error?.code, "routing_deadline");
+  })
+);
+
+test(
+  "F5 nested combos: the outer redispatch cut after the wait finished stays the bare 504 (the shared hint was cleared by the inner wait's end)",
+  withFakeClock(async () => {
+    const { inner, outer } = nestedCombos({ comboTimeoutMs: 40_000 }, {});
+    const { promise, calls } = runNested(outer, inner, (n) =>
+      n === 1 ? rateLimited(inMs(30_000)) : new Promise<Response>(() => {})
+    );
+    const { value: res } = await drive(promise, 120_000);
+    assert.equal(calls.length, 2);
+    assert.equal(res.status, 504);
+    assert.equal(res.headers.get("retry-after"), null);
+  })
+);
+
+test("F6 decorating twice is idempotent (why a nested call that decorated too would be harmless; the outermost-owns rule only avoids the extra rebuild)", async () => {
+  const hint = { untilMs: 31_000, reason: "overloaded" };
+  const bare = markRoutingTerminal(
+    new Response(JSON.stringify({ error: { code: "routing_deadline" } }), { status: 504 })
+  );
+  const once = withDeadlineCooldownHint(bare, hint, 1000);
+  const onceBody = await once.clone().text();
+  const twice = withDeadlineCooldownHint(once, hint, 1000);
+  assert.equal(twice.status, once.status);
+  assert.equal(twice.headers.get("retry-after"), once.headers.get("retry-after"));
+  assert.equal(await twice.text(), onceBody);
+  await withEnv(FLAG_429, "1", async () => {
+    const decorated429 = withDeadlineCooldownHint(
+      markRoutingTerminal(new Response("{}", { status: 504 })),
+      hint,
+      1000
+    );
+    assert.equal(decorated429.status, 429);
+    assert.equal(withDeadlineCooldownHint(decorated429, hint, 1000), decorated429, "a 429 is never re-decorated");
+  });
+});
