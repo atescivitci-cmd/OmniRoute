@@ -27,6 +27,7 @@ import {
 import { isOverloadFailoverEnabled, overloadFailoverRefusal } from "./overloadFailover.ts";
 import { wireErrorsUnqualified } from "./wireErrorEvidence.ts";
 import { emptyOutputFailoverRefusal, isEmptyOutputFailoverEnabled } from "./emptyOutputFailover.ts";
+import { attemptCountsAsPaid, resolvePaidDispatchCeiling } from "./paidDispatchCeiling.ts";
 
 // These capabilities are process-local. Wire headers/body fields cannot grant
 // replay permission or claim that an attempted provider operation did not run.
@@ -428,6 +429,9 @@ type AttemptBudget = {
   /** Empty-output failovers spent by this request (combo/emptyOutputFailover.ts), likewise. */
   emptyOutputFailovers?: number;
   limit: number;
+  /** ROUTING_PAID_DISPATCH_CEILING (combo/paidDispatchCeiling.ts): undefined = off. Shared likewise. */
+  paidLimit?: number;
+  paidAttempts?: number;
   deadlineMs?: number;
   signal?: AbortSignal | null;
 };
@@ -460,9 +464,12 @@ export function createRoutingAttemptGuard(options: {
     startedAt: Date.now(),
     attempts: 0,
     limit: options.limit,
+    // Read once per request, never per attempt; undefined (flag off) keeps wrap unchanged.
+    paidLimit: resolvePaidDispatchCeiling(),
     deadlineMs: options.deadlineMs,
     signal: options.signal,
   };
+  const paidCache = new Map<string, boolean>();
   const input = inspectReplayInput(options.body);
   let sanitizedSwitch = options.sanitizedSwitch === true;
   const rejected = new Set<string>();
@@ -794,6 +801,14 @@ export function createRoutingAttemptGuard(options: {
     wrap(dispatch: HandleSingleModel): HandleSingleModel {
       if (owners.get(dispatch) === guard) return dispatch;
       const wrapped: HandleSingleModel = async (body, model, target) => {
+        // Flag on only: classify this attempt before any synchronous state check below, so the
+        // check-and-set sequence after it stays atomic. Flag off: no await, nothing runs.
+        const paidAttempt = budget.paidLimit
+          ? await attemptCountsAsPaid(
+              target as { provider?: string; connectionId?: string } | undefined,
+              paidCache
+            )
+          : false;
         options.signal?.throwIfAborted();
         budget.signal?.throwIfAborted();
         target?.modelAbortSignal?.throwIfAborted();
@@ -806,6 +821,8 @@ export function createRoutingAttemptGuard(options: {
           return stop(routingFailure("routing_deadline", 504), "deadline");
         if (attempts >= options.limit || budget.attempts >= budget.limit)
           return stop(routingFailure("routing_attempt_limit", 503), "attempt_limit");
+        if (paidAttempt && (budget.paidAttempts ?? 0) >= (budget.paidLimit ?? Infinity))
+          return stop(routingFailure("routing_paid_attempt_limit", 503), "paid_attempt_limit");
         if (inFlight) return stop(routingFailure("concurrent_replay_blocked"), "concurrent_replay");
         const typed = target as { provider?: string; connectionId?: string } | undefined;
         const key = JSON.stringify([model, typed?.connectionId ?? null]);
@@ -850,6 +867,7 @@ export function createRoutingAttemptGuard(options: {
         const token = makeToken(target?.modelAbortSignal ?? options.signal);
         attempts++;
         budget.attempts++;
+        if (paidAttempt) budget.paidAttempts = (budget.paidAttempts ?? 0) + 1;
         options.hooks?.onAttempt?.();
         inFlight = true;
         const start = Date.now();

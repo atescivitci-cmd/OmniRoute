@@ -336,20 +336,113 @@ test("(a) comboPredicates exports no paid/cost/spend-named constant (name-based 
 // node:test does NOT flag a todo whose body starts passing: it still reports "todo", never "pass".
 // A human must rerun the todo bodies (for example by removing the `todo` option locally) to learn
 // that a gap has closed. Keep this in mind for every `{ todo: ... }` below.
-test(
-  "(a) DESIRED: 18 failing real per-token providers with retries stop before 30 provider dispatches (paid-dispatch ceiling)",
-  {
-    todo: "no total paid-dispatch ceiling below 30 exists; today all 30 attempts reach real providers",
-  },
-  async () => {
-    const { calls } = await runAllFailing(realTargets(18), { maxRetries: 2 });
+// Gap closed behind ROUTING_PAID_DISPATCH_CEILING (default off; value = max dispatches to a target
+// that is not provably free, request-wide). Flag unset keeps the 30 above (characterized earlier).
+async function withPaidCeiling<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const saved = process.env.ROUTING_PAID_DISPATCH_CEILING;
+  if (value === undefined) delete process.env.ROUTING_PAID_DISPATCH_CEILING;
+  else process.env.ROUTING_PAID_DISPATCH_CEILING = value;
+  try {
+    return await fn();
+  } finally {
+    if (saved === undefined) delete process.env.ROUTING_PAID_DISPATCH_CEILING;
+    else process.env.ROUTING_PAID_DISPATCH_CEILING = saved;
+  }
+}
+
+test("(a) DESIRED: 18 failing real per-token providers with retries stop before 30 provider dispatches (ROUTING_PAID_DISPATCH_CEILING=12)", async () => {
+  await withPaidCeiling("12", async () => {
+    const { calls, response, text } = await runAllFailing(realTargets(18), { maxRetries: 2 });
     assert.ok(
       calls.every((m) => REAL_API_PROVIDERS.includes(m.split("/")[0])),
       "real provider ids"
     );
-    assert.ok(calls.length < MAX_GLOBAL_ATTEMPTS, `dispatched ${calls.length}`);
+    assert.equal(calls.length, 12, `dispatched ${calls.length}`);
+    assert.ok(calls.length < MAX_GLOBAL_ATTEMPTS);
+    assert.equal(response.status, 503);
+    assert.match(text, /routing_paid_attempt_limit/);
+  });
+});
+
+test("(a) the paid ceiling is generic: the same number for any provider id, not per model", async () => {
+  await withPaidCeiling("5", async () => {
+    for (const target of ["openai/m0", "anthropic/m0", "nvidia/m0"]) {
+      const { calls } = await runAllFailing([target], { maxRetries: 40 });
+      assert.equal(calls.length, 5, target);
+    }
+  });
+});
+
+test("(a) the paid ceiling holds across a second combo call under the same guard", async () => {
+  await withPaidCeiling("12", async () => {
+    const guard = createRoutingAttemptGuard({
+      body: { stream: false, messages: [{ role: "user", content: "fixture" }] },
+      limit: MAX_GLOBAL_ATTEMPTS,
+    });
+    const calls: string[] = [];
+    const dispatch = guard.wrap(async (_b: unknown, model: string) => {
+      calls.push(model);
+      return failure(503);
+    });
+    await (
+      await handleComboChat(comboOptions(realTargets(10), dispatch, { maxRetries: 1 }) as never)
+    ).text();
+    await (
+      await handleComboChat(comboOptions(realTargets(10, 8), dispatch, { maxRetries: 1 }) as never)
+    ).text();
+    assert.equal(calls.length, 12);
+  });
+});
+
+test("(a) flag unset, 0, or garbage: no paid ceiling, today's 30 is unchanged", async () => {
+  for (const value of [undefined, "0", "abc", "-3", "1.5", ""]) {
+    resetAllCircuitBreakers();
+    clearCooldownState();
+    clearAllModelLockouts();
+    await withPaidCeiling(value, async () => {
+      const { calls } = await runAllFailing(realTargets(18), { maxRetries: 2 });
+      assert.equal(calls.length, MAX_GLOBAL_ATTEMPTS, String(value));
+    });
   }
-);
+});
+
+test("(a) a connection labelled free/subscription/local does not spend the paid ceiling; unlabelled and metered do", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const db = dbCore.getDbInstance();
+  let n = 0;
+  const mk = async (cashClass?: string) => {
+    const id = `paid-ceiling-conn-${n++}`;
+    db.prepare(
+      "INSERT INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,1,?,?,?)"
+    ).run(id, "openai", "apikey", JSON.stringify(cashClass ? { cashClass } : {}), "t", "t");
+    return id;
+  };
+  const cache = new Map<string, boolean>();
+  for (const [cls, paid] of [
+    ["free", false],
+    ["subscription", false],
+    ["local", false],
+    ["metered", true],
+    [undefined, true],
+  ] as const) {
+    const id = await mk(cls);
+    assert.equal(
+      await attemptCountsAsPaid({ provider: "openai", connectionId: id }, cache),
+      paid,
+      String(cls)
+    );
+  }
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "openai" }, cache),
+    true,
+    "unknown connection counts as paid"
+  );
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "openai", connectionId: "nope" }, cache),
+    true
+  );
+});
 
 // ── (b) emergency fallback predicate ────────────────────────────────────────────────────────
 
