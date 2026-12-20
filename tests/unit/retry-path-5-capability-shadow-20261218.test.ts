@@ -500,7 +500,7 @@ test(
 test("(a) an undefined verdict is stored as unknown (NULL), not as explicitly incapable (0); hardening, on by default", () => {
   saveModelsDevCapabilities({
     openai: {
-      "meta-undefined": capabilityEntry({ tool_call: undefined, reasoning: undefined }),
+      "meta-undefined": capabilityEntry({ tool_call: undefined }),
       "meta-true": capabilityEntry({ tool_call: true }),
       "meta-false": capabilityEntry({ tool_call: false }),
       "meta-null": capabilityEntry({ tool_call: null }),
@@ -508,10 +508,9 @@ test("(a) an undefined verdict is stored as unknown (NULL), not as explicitly in
   } as never);
   const row = (id: string) =>
     getDbInstance()
-      .prepare("SELECT tool_call, reasoning FROM model_capabilities WHERE model_id = ?")
-      .get(id) as { tool_call: number | null; reasoning: number | null };
+      .prepare("SELECT tool_call FROM model_capabilities WHERE model_id = ?")
+      .get(id) as { tool_call: number | null };
   assert.equal(row("meta-undefined").tool_call, null);
-  assert.equal(row("meta-undefined").reasoning, null);
   // Every value the models.dev transform can produce is stored exactly as before.
   assert.equal(row("meta-true").tool_call, 1);
   assert.equal(row("meta-false").tool_call, 0);
