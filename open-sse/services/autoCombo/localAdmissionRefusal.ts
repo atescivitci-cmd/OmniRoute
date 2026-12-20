@@ -23,3 +23,13 @@ export function takeLocalAdmissionRefusal(connectionId: string | null | undefine
   if (reason !== undefined) refusals.delete(connectionId);
   return reason;
 }
+
+/**
+ * Forget any recorded reason for a connection. Called at the start of every local admission
+ * evaluation so a reason from an earlier request (or an earlier evaluation of this one) can
+ * never be attached to a later refusal that has a different, or no observer, cause.
+ */
+export function clearLocalAdmissionRefusal(connectionId: string | null | undefined): void {
+  if (!connectionId || refusals.size === 0) return;
+  refusals.delete(connectionId);
+}
