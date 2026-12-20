@@ -9,7 +9,8 @@
  * (b) The emergency fallback (open-sse/services/emergencyFallback.ts, called from
  *     src/sse/handlers/chat.ts) keys off HTTP 402 and a keyword list that includes the bare phrase
  *     "quota exceeded". Characterization tests assert today's decision per status/body; the
- *     `todo` tests assert that a 429 rate/quota-window message must not redirect.
+ *     DESIRED tests assert, behind ROUTING_EMERGENCY_FALLBACK_STRICT (closed 12-20), that a 429
+ *     rate/quota-window message and 200/5xx bodies must not redirect.
  * (c) Where the fallback model id comes from is read from the module and asserted.
  *
  * No network, no provider, no Ollama: fake dispatch functions only. DATA_DIR points at a temp
@@ -581,34 +582,102 @@ test("(b) the keyword list holds the bare phrase 'quota exceeded', which is what
   assert.equal(EMERGENCY_FALLBACK_CONFIG.triggerOn402, true);
 });
 
-test(
-  "(b) DESIRED: a 429 rate/quota-window message with 'quota exceeded' must NOT trigger the emergency fallback model",
-  {
-    todo: "429 + 'quota exceeded' (Gemini-style RPM/TPM window) redirects to the hardcoded model today",
-  },
-  () => {
-    const result = shouldUseFallback(429, GEMINI_STYLE_429, false);
-    assert.equal(result.shouldFallback, false);
+// Gap closed behind ROUTING_EMERGENCY_FALLBACK_STRICT (default off). The TODAY table above is the
+// flag-off contract; these assert the flag-on behavior.
+function withStrict<T>(fn: () => T): T {
+  const saved = process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+  process.env.ROUTING_EMERGENCY_FALLBACK_STRICT = "1";
+  try {
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+    else process.env.ROUTING_EMERGENCY_FALLBACK_STRICT = saved;
   }
-);
+}
 
-test(
-  "(b) DESIRED: a transient 429 whose text merely mentions 'billing' must NOT trigger the emergency fallback model",
-  { todo: "the word 'billing' matches on any status; a transient 429 can redirect" },
-  () => {
+test("(b) DESIRED: a 429 rate/quota-window message with 'quota exceeded' must NOT trigger the emergency fallback model (strict flag)", () => {
+  withStrict(() => {
+    assert.equal(shouldUseFallback(429, GEMINI_STYLE_429, false).shouldFallback, false);
+    assert.equal(shouldUseFallback(429, "QUOTA_EXCEEDED", false).shouldFallback, false);
+  });
+});
+
+test("(b) DESIRED: a transient 429 whose text merely mentions 'billing' must NOT trigger the emergency fallback model (strict flag)", () => {
+  withStrict(() => {
     const result = shouldUseFallback(429, "Rate limit reached. See billing docs for tiers.", false);
     assert.equal(result.shouldFallback, false);
-  }
-);
+  });
+});
 
-test(
-  "(b) DESIRED: keyword matching on a 500 or 200 status must not redirect",
-  { todo: "keywords are checked on every status, including 200 and 5xx" },
-  () => {
-    assert.equal(shouldUseFallback(500, "quota exceeded", false).shouldFallback, false);
-    assert.equal(shouldUseFallback(200, "see billing page", false).shouldFallback, false);
+test("(b) DESIRED: keyword matching on a 500 or 200 status must not redirect (strict flag)", () => {
+  withStrict(() => {
+    for (const status of [200, 500, 502, 503, 0]) {
+      assert.equal(
+        shouldUseFallback(status, "quota exceeded", false).shouldFallback,
+        false,
+        String(status)
+      );
+      assert.equal(
+        shouldUseFallback(status, "see billing page", false).shouldFallback,
+        false,
+        String(status)
+      );
+      assert.equal(
+        shouldUseFallback(status, "insufficient funds", false).shouldFallback,
+        false,
+        String(status)
+      );
+    }
+  });
+});
+
+test("(b) strict flag keeps every real budget refusal: 402 always, OpenAI insufficient-quota 429, strong phrases on 429, all keywords on 400/403", () => {
+  withStrict(() => {
+    assert.equal(shouldUseFallback(402, "", false).shouldFallback, true);
+    assert.equal(shouldUseFallback(429, OPENAI_INSUFFICIENT_QUOTA_429, false).shouldFallback, true);
+    assert.equal(shouldUseFallback(429, "You are out of credits", false).shouldFallback, true);
+    assert.equal(
+      shouldUseFallback(429, "Monthly budget exceeded for this key", false).shouldFallback,
+      true
+    );
+    assert.equal(
+      shouldUseFallback(400, "Monthly budget exceeded for this key", false).shouldFallback,
+      true
+    );
+    assert.equal(shouldUseFallback(400, "billing hard limit reached", false).shouldFallback, true);
+    assert.equal(shouldUseFallback(403, "quota exceeded", false).shouldFallback, true);
+    // Rows that were already "no" stay "no".
+    assert.equal(
+      shouldUseFallback(429, "Rate limit reached for requests, retry after 20s", false)
+        .shouldFallback,
+      false
+    );
+    assert.equal(
+      shouldUseFallback(400, "thinking.budget_tokens must be less than max_tokens", false)
+        .shouldFallback,
+      false
+    );
+    // Tool requests still never hop.
+    assert.equal(shouldUseFallback(402, "", true).shouldFallback, false);
+  });
+});
+
+test("(b) strict flag: unset, 0 or garbage leaves today's table untouched (every TODAY row holds)", () => {
+  for (const v of [undefined, "0", "false", "maybe"]) {
+    if (v === undefined) delete process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+    else process.env.ROUTING_EMERGENCY_FALLBACK_STRICT = v;
+    try {
+      for (const row of TODAY)
+        assert.equal(
+          shouldUseFallback(row.status, row.body, false).shouldFallback,
+          row.fallback,
+          `${v}: ${row.name}`
+        );
+    } finally {
+      delete process.env.ROUTING_EMERGENCY_FALLBACK_STRICT;
+    }
   }
-);
+});
 
 // ── (c) where the fallback model id comes from ──────────────────────────────────────────────
 
