@@ -878,3 +878,161 @@ test(
     });
   })
 );
+
+// ───────── F. challenger follow-up (2026-12-20): pins for the hint plumbing ─────────
+
+const { lockModel } = await import("../../open-sse/services/accountFallback.ts");
+const { withDeadlineCooldownHint, beginCooldownWait } = await import(
+  "../../open-sse/services/combo/deadlineCooldownHint.ts"
+);
+const { markRoutingTerminal } = await import("../../open-sse/services/combo/routingAttemptSafety.ts");
+
+test(
+  "F1 the cooldown REASON from the real lockout is passed through to the body (a non-rate_limit reason survives)",
+  withFakeClock(async () => {
+    // The 429 writes a short rate_limit lock; the dispatch also parks a longer 'overloaded' lock, the
+    // one getModelLockoutInfo returns, so decision.reason (not a constant) must reach the body.
+    for (const reason of ["overloaded", "server_error", "transient"]) {
+      clearAllModelLockouts();
+      const { promise } = run({
+        dispatch: () => {
+          lockModel("openai", "", "gpt-4", reason, 30_000);
+          return rateLimited(inMs(30_000));
+        },
+        config: { comboTimeoutMs: 2_000 },
+      });
+      const { value: res } = await drive(promise, 60_000);
+      const body = await bodyOf(res);
+      assert.equal((body.error as { reason?: string }).reason, reason, `reason ${reason}`);
+      assert.equal((body.error as { cause?: string }).cause, "cooldown_wait");
+    }
+  })
+);
+
+test("F2 beginCooldownWait keeps a transient lockout reason and sanitizes anything else to rate_limit", () => {
+  const hint = { untilMs: null as number | null, reason: null as string | null };
+  beginCooldownWait(hint, 1000, "overloaded", 0);
+  assert.equal(hint.reason, "overloaded");
+  for (const bad of [null, undefined, "", "UPPER", "has space", "x".repeat(40), "a-b", 5 as never]) {
+    beginCooldownWait(hint, 1000, bad as never, 0);
+    assert.equal(hint.reason, "rate_limit", `reason ${String(bad)}`);
+  }
+});
+
+test("F3 withDeadlineCooldownHint touches ONLY a terminal 504: non-terminal 504 and other statuses pass through untouched", async () => {
+  const hint = { untilMs: 31_000, reason: "rate_limit" };
+  const make = (status: number, terminal: boolean) => {
+    const response = new Response(JSON.stringify({ error: { code: "routing_deadline" } }), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+    return terminal ? markRoutingTerminal(response) : response;
+  };
+  const plain504 = make(504, false);
+  assert.equal(withDeadlineCooldownHint(plain504, hint, 1000), plain504, "non-terminal 504 returned as is");
+  assert.equal(plain504.headers.get("retry-after"), null);
+  for (const status of [200, 429, 502, 503]) {
+    const other = make(status, true);
+    assert.equal(withDeadlineCooldownHint(other, hint, 1000), other, `status ${status} returned as is`);
+  }
+  const noHint = make(504, true);
+  assert.equal(withDeadlineCooldownHint(noHint, { untilMs: null, reason: null }, 1000), noHint, "no live wait");
+  assert.equal(withDeadlineCooldownHint(noHint, undefined, 1000), noHint, "no hint at all");
+  // Control: the same inputs with a terminal 504 and a live wait ARE decorated.
+  const decorated = withDeadlineCooldownHint(make(504, true), hint, 1000);
+  assert.equal(decorated.headers.get("retry-after"), "30");
+  assert.equal(((await decorated.json()) as ErrorBody).error?.retry_after, 30);
+});
+
+function nestedCombos(outerConfig: Record<string, unknown>, innerConfig: Record<string, unknown>) {
+  comboSeq += 1;
+  const inner = {
+    name: `retry-path-2-inner-${comboSeq}`,
+    strategy: "priority",
+    models: ["openai/gpt-4"],
+    config: { maxRetries: 0, retryDelayMs: 0, fallbackDelayMs: 0, maxSetRetries: 0, ...innerConfig },
+  };
+  const outer = {
+    name: `retry-path-2-outer-${comboSeq}`,
+    strategy: "priority",
+    models: [{ kind: "combo-ref", comboName: inner.name }],
+    config: {
+      nestedComboMode: "execute",
+      maxRetries: 0,
+      retryDelayMs: 0,
+      fallbackDelayMs: 0,
+      maxSetRetries: 0,
+      ...outerConfig,
+    },
+  };
+  return { inner, outer };
+}
+
+function runNested(outer: unknown, inner: unknown, dispatch: Dispatch) {
+  const calls: number[] = [];
+  const promise = handleComboChat({
+    body: { model: "openai/gpt-4" },
+    combo: outer,
+    handleSingleModel: async () => {
+      calls.push(Date.now());
+      return dispatch(calls.length);
+    },
+    isModelAvailable: async () => true,
+    log: createLog() as never,
+    settings: lockSettings(),
+    allCombos: [outer, inner],
+  } as never);
+  return { promise, calls };
+}
+
+test(
+  "F4 nested combos: a wait inside the INNER combo is cut by the OUTER deadline and the outer response carries the hint (one shared hint)",
+  withFakeClock(async () => {
+    const { inner, outer } = nestedCombos({ comboTimeoutMs: 2_000 }, {});
+    const { promise, calls } = runNested(outer, inner, () => rateLimited(inMs(30_000)));
+    const { value: res } = await drive(promise, 60_000);
+    assert.equal(calls.length, 1, "the inner combo dispatched once and is waiting when the outer deadline hits");
+    assert.equal(res.status, 504);
+    const retryAfter = Number(res.headers.get("retry-after"));
+    assert.ok(retryAfter >= 28 && retryAfter <= 31, `Retry-After ${retryAfter}`);
+    const body = await bodyOf(res);
+    assert.equal((body.error as { cause?: string }).cause, "cooldown_wait");
+    assert.equal(body.error?.code, "routing_deadline");
+  })
+);
+
+test(
+  "F5 nested combos: the outer redispatch cut after the wait finished stays the bare 504 (the shared hint was cleared by the inner wait's end)",
+  withFakeClock(async () => {
+    const { inner, outer } = nestedCombos({ comboTimeoutMs: 40_000 }, {});
+    const { promise, calls } = runNested(outer, inner, (n) =>
+      n === 1 ? rateLimited(inMs(30_000)) : new Promise<Response>(() => {})
+    );
+    const { value: res } = await drive(promise, 120_000);
+    assert.equal(calls.length, 2);
+    assert.equal(res.status, 504);
+    assert.equal(res.headers.get("retry-after"), null);
+  })
+);
+
+test("F6 decorating twice is idempotent (why a nested call that decorated too would be harmless; the outermost-owns rule only avoids the extra rebuild)", async () => {
+  const hint = { untilMs: 31_000, reason: "overloaded" };
+  const bare = markRoutingTerminal(
+    new Response(JSON.stringify({ error: { code: "routing_deadline" } }), { status: 504 })
+  );
+  const once = withDeadlineCooldownHint(bare, hint, 1000);
+  const onceBody = await once.clone().text();
+  const twice = withDeadlineCooldownHint(once, hint, 1000);
+  assert.equal(twice.status, once.status);
+  assert.equal(twice.headers.get("retry-after"), once.headers.get("retry-after"));
+  assert.equal(await twice.text(), onceBody);
+  await withEnv(FLAG_429, "1", async () => {
+    const decorated429 = withDeadlineCooldownHint(
+      markRoutingTerminal(new Response("{}", { status: 504 })),
+      hint,
+      1000
+    );
+    assert.equal(decorated429.status, 429);
+    assert.equal(withDeadlineCooldownHint(decorated429, hint, 1000), decorated429, "a 429 is never re-decorated");
+  });
+});
