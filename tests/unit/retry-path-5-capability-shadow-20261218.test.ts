@@ -538,6 +538,84 @@ test("(a) a malformed string verdict is normalized to boolean or unknown before 
   assert.equal(stored.tool_call, 0);
 });
 
+test("(a) every boolean capability column is normalized on save (reasoning, attachment, structured_output, temperature, open_weights, not only tool_call); hardening, on by default", () => {
+  saveModelsDevCapabilities({
+    openai: {
+      "norm-strings-false": capabilityEntry({
+        tool_call: "false",
+        reasoning: "false",
+        attachment: "0",
+        structured_output: "false",
+        temperature: "0",
+        open_weights: "false",
+      }),
+      "norm-strings-true": capabilityEntry({
+        reasoning: "true",
+        attachment: "1",
+        structured_output: "true",
+        temperature: "1",
+        open_weights: "true",
+      }),
+      "norm-undefined": capabilityEntry({
+        reasoning: undefined,
+        attachment: undefined,
+        structured_output: undefined,
+        temperature: undefined,
+        open_weights: undefined,
+      }),
+    },
+  } as never);
+  const row = (id: string) =>
+    getDbInstance()
+      .prepare(
+        "SELECT reasoning, attachment, structured_output, temperature, open_weights FROM model_capabilities WHERE model_id = ?"
+      )
+      .get(id) as Record<string, number | null>;
+  assert.deepEqual(
+    { ...row("norm-strings-false") },
+    {
+      reasoning: 0,
+      attachment: 0,
+      structured_output: 0,
+      temperature: 0,
+      open_weights: 0,
+    }
+  );
+  assert.deepEqual(
+    { ...row("norm-strings-true") },
+    {
+      reasoning: 1,
+      attachment: 1,
+      structured_output: 1,
+      temperature: 1,
+      open_weights: 1,
+    }
+  );
+  assert.deepEqual(
+    { ...row("norm-undefined") },
+    {
+      reasoning: null,
+      attachment: null,
+      structured_output: null,
+      temperature: null,
+      open_weights: null,
+    }
+  );
+  // The in-memory cache the resolver reads agrees with the DB rows.
+  const f = getResolvedModelCapabilities("openai/norm-strings-false");
+  assert.equal(f.supportsThinking, false);
+  assert.equal(f.openWeights, false);
+  assert.equal(f.structuredOutput, false);
+  assert.equal(f.temperature, false);
+  assert.equal(f.attachment, false);
+  const t = getResolvedModelCapabilities("openai/norm-strings-true");
+  assert.equal(t.supportsThinking, true);
+  assert.equal(t.openWeights, true);
+  const u = getResolvedModelCapabilities("openai/norm-undefined");
+  assert.equal(u.openWeights, null);
+  assert.equal(u.structuredOutput, null);
+});
+
 function withNameStrict<T>(value: string | undefined, fn: () => T): T {
   const saved = process.env.ROUTING_CAPABILITY_NAME_STRICT;
   if (value === undefined) delete process.env.ROUTING_CAPABILITY_NAME_STRICT;

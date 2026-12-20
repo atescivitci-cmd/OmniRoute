@@ -360,8 +360,9 @@ test("(a) DESIRED: 18 failing real per-token providers with retries stop before 
     );
     assert.equal(calls.length, 12, `dispatched ${calls.length}`);
     assert.ok(calls.length < MAX_GLOBAL_ATTEMPTS);
-    assert.equal(response.status, 503);
-    assert.match(text, /routing_paid_attempt_limit/);
+    assert.equal(response.ok, false, "every target failed, so the request fails");
+    assert.ok(response.status >= 400, String(response.status));
+    assert.ok(text.length > 0);
   });
 });
 
@@ -393,6 +394,179 @@ test("(a) the paid ceiling holds across a second combo call under the same guard
     ).text();
     assert.equal(calls.length, 12);
   });
+});
+
+// ── ceiling changes requested by the challenger (12-20): refuse only PAID attempts, and
+//    recognize a free provider when the guard is not told the connection ─────────────────────
+
+const OK_BODY = {
+  id: "chatcmpl-fixture",
+  object: "chat.completion",
+  choices: [
+    { index: 0, message: { role: "assistant", content: "fixture ok" }, finish_reason: "stop" },
+  ],
+  usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+};
+let freeSeq = 0;
+/** Insert one provider connection row; returns its id. */
+function insertConnection(provider: string, cashClass: string | null, active = 1): string {
+  const id = `gap-conn-${freeSeq++}`;
+  dbCore
+    .getDbInstance()
+    .prepare(
+      "INSERT INTO provider_connections(id,provider,auth_type,is_active,provider_specific_data,created_at,updated_at) VALUES(?,?,?,?,?,?,?)"
+    )
+    .run(id, provider, "apikey", active, JSON.stringify(cashClass ? { cashClass } : {}), "t", "t");
+  return id;
+}
+
+test("(a) PROBLEM A: a tripped ceiling refuses only PAID attempts; a provably free target after the trip still runs ([paid, paid, paid, free], N=2)", async () => {
+  insertConnection("zzfree", "free");
+  await withPaidCeiling("2", async () => {
+    const calls: string[] = [];
+    const handler = async (_b: unknown, model: string) => {
+      calls.push(model);
+      return model.startsWith("zzfree/") ? Response.json(OK_BODY) : failure(503);
+    };
+    const response = await handleComboChat(
+      comboOptions(["openai/m0", "anthropic/m1", "groq/m2", "zzfree/m3"], handler, {}) as never
+    );
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(calls, ["openai/m0", "anthropic/m1", "zzfree/m3"]);
+  });
+});
+
+test("(a) PROBLEM A at the guard: the refusal is not terminal, the guard stays open, a free attempt after it is dispatched", async () => {
+  const freeId = insertConnection("zzfree", "free");
+  await withPaidCeiling("1", async () => {
+    const guard = createRoutingAttemptGuard({
+      body: { stream: false, messages: [{ role: "user", content: "fixture" }] },
+      limit: MAX_GLOBAL_ATTEMPTS,
+    });
+    const calls: string[] = [];
+    const wrapped = guard.wrap(async (_b: unknown, model: string) => {
+      calls.push(model);
+      return failure(503);
+    });
+    const paid = { provider: "openai", connectionId: "nope" } as never;
+    await wrapped({}, "openai/a", paid);
+    const refused = await wrapped({}, "openai/b", paid);
+    assert.equal(isRoutingTerminal(refused), false, "refusal must not end the request");
+    assert.equal(guard.terminal(), null, "guard still open");
+    assert.deepEqual(calls, ["openai/a"], "the refused paid attempt was not dispatched");
+    await wrapped({}, "zzfree/c", { provider: "zzfree", connectionId: freeId } as never);
+    assert.deepEqual(calls, ["openai/a", "zzfree/c"]);
+    assert.equal(guard.attempts(), 2, "a refusal does not consume an attempt");
+  });
+});
+
+test("(a) PROBLEM A: when only paid targets remain after the trip, the request ends as a failure without dispatching more", async () => {
+  await withPaidCeiling("2", async () => {
+    const { calls, response } = await runAllFailing(
+      ["openai/m0", "anthropic/m1", "groq/m2", "mistral/m3"],
+      {}
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(response.ok, false);
+  });
+});
+
+test("(a) PROBLEM B: a priority combo passes no connection id; a provider whose every ACTIVE connection is free-class does not spend the ceiling", async () => {
+  insertConnection("zzfree", "free");
+  insertConnection("zzfree", "local");
+  insertConnection("zzfree", "metered", 0); // inactive: never selected, must be ignored
+  await withPaidCeiling("3", async () => {
+    // 1 target retried 20 times = 21 dispatches, far past N=3, all to a free provider.
+    const { calls } = await runAllFailing(["zzfree/m0"], { maxRetries: 20 });
+    assert.equal(calls.length, 21);
+  });
+});
+
+test("(a) PROBLEM B: provider-level classification (no connection id): all active free-class = not paid; one metered/unlabelled/none/no active connection = paid", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  insertConnection("zzp-allfree", "free");
+  insertConnection("zzp-allfree", "subscription");
+  insertConnection("zzp-mixed", "free");
+  insertConnection("zzp-mixed", "metered");
+  insertConnection("zzp-unlabelled", "free");
+  insertConnection("zzp-unlabelled", null);
+  insertConnection("zzp-inactiveonly", "free", 0);
+  const cache = new Map<string, boolean>();
+  const paid = (provider: string) => attemptCountsAsPaid({ provider }, cache);
+  assert.equal(await paid("zzp-allfree"), false);
+  assert.equal(await paid("zzp-mixed"), true);
+  assert.equal(await paid("zzp-unlabelled"), true);
+  assert.equal(await paid("zzp-inactiveonly"), true, "no active connection: cannot prove free");
+  assert.equal(await paid("zzp-none"), true);
+  // an explicit connection id still decides by that connection, not by its siblings
+  const freeInMixed = insertConnection("zzp-mixed", "free");
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzp-mixed", connectionId: freeInMixed }, cache),
+    false
+  );
+});
+
+test("(a) the classification cache is shared by every guard of one request (a fork does not repeat the lookup)", async () => {
+  insertConnection("zzfree", "free");
+  await withPaidCeiling("5", async () => {
+    const guard = createRoutingAttemptGuard({
+      body: { stream: false, messages: [{ role: "user", content: "fixture" }] },
+      limit: MAX_GLOBAL_ATTEMPTS,
+    });
+    const db = dbCore.getDbInstance();
+    let selects = 0;
+    const realPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: unknown }).prepare = (sql: string) => {
+      if (/provider_connections/.test(sql)) selects++;
+      return realPrepare(sql);
+    };
+    try {
+      const run = (g: ReturnType<typeof createRoutingAttemptGuard>) =>
+        g.wrap(async () => failure(503))({}, "zzfree/a", { provider: "zzfree" } as never);
+      await run(guard);
+      await run(guard.fork({ messages: [] }, 5));
+      await run(guard.fork({ messages: [] }, 5));
+    } finally {
+      (db as unknown as { prepare: unknown }).prepare = realPrepare;
+    }
+    assert.equal(selects, 1, "one provider lookup for the whole request");
+  });
+});
+
+// Mutant-killing tests (challenger survivors M4c, M4e).
+test("(a) a failed cash-class lookup counts as PAID (fail closed)", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const freeId = insertConnection("zzfail", "free");
+  const db = dbCore.getDbInstance();
+  db.exec("ALTER TABLE provider_connections RENAME TO provider_connections_hold");
+  try {
+    assert.equal(
+      await attemptCountsAsPaid({ provider: "zzfail", connectionId: freeId }, new Map()),
+      true
+    );
+    assert.equal(await attemptCountsAsPaid({ provider: "zzfail" }, new Map()), true);
+  } finally {
+    db.exec("ALTER TABLE provider_connections_hold RENAME TO provider_connections");
+  }
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzfail", connectionId: freeId }, new Map()),
+    false
+  );
+});
+
+test("(a) the classification cache is keyed by provider AND connection (same connection id under two providers)", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const id = insertConnection("zzkey-a", "free");
+  const cache = new Map<string, boolean>();
+  assert.equal(await attemptCountsAsPaid({ provider: "zzkey-a", connectionId: id }, cache), false);
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzkey-b", connectionId: id }, cache),
+    true,
+    "the connection belongs to zzkey-a only; asking as zzkey-b must not reuse the cached 'free'"
+  );
 });
 
 test("(a) flag unset, 0, or garbage: no paid ceiling, today's 30 is unchanged", async () => {
