@@ -518,7 +518,7 @@ test("(a) the classification cache is shared by every guard of one request (a fo
     let selects = 0;
     const realPrepare = db.prepare.bind(db);
     (db as unknown as { prepare: unknown }).prepare = (sql: string) => {
-      if (/provider_connections/.test(sql)) selects++;
+      if (/cashClass/.test(sql)) selects++;
       return realPrepare(sql);
     };
     try {
@@ -532,6 +532,17 @@ test("(a) the classification cache is shared by every guard of one request (a fo
     }
     assert.equal(selects, 1, "one provider lookup for the whole request");
   });
+});
+
+test("(a) the ceiling refusal is request-scoped: it must never poison provider cooldown, lockout or breaker state", () => {
+  assert.equal(
+    comboPredicates.isRequestScopedUpstreamFailure({ code: "paid_dispatch_ceiling" }),
+    true
+  );
+  assert.equal(
+    comboPredicates.isRequestScopedUpstreamFailure({ code: "upstream_unavailable" }),
+    false
+  );
 });
 
 // Mutant-killing tests (challenger survivors M4c, M4e).

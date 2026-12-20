@@ -432,6 +432,8 @@ type AttemptBudget = {
   /** ROUTING_PAID_DISPATCH_CEILING (combo/paidDispatchCeiling.ts): undefined = off. Shared likewise. */
   paidLimit?: number;
   paidAttempts?: number;
+  /** Classification cache for the paid ceiling, one per request (created only when it is on). */
+  paidCache?: Map<string, boolean>;
   deadlineMs?: number;
   signal?: AbortSignal | null;
 };
@@ -465,11 +467,13 @@ export function createRoutingAttemptGuard(options: {
     attempts: 0,
     limit: options.limit,
     // Read once per request, never per attempt; undefined (flag off) keeps wrap unchanged.
-    paidLimit: resolvePaidDispatchCeiling(),
+    ...(() => {
+      const paidLimit = resolvePaidDispatchCeiling();
+      return paidLimit ? { paidLimit, paidCache: new Map<string, boolean>() } : {};
+    })(),
     deadlineMs: options.deadlineMs,
     signal: options.signal,
   };
-  const paidCache = new Map<string, boolean>();
   const input = inspectReplayInput(options.body);
   let sanitizedSwitch = options.sanitizedSwitch === true;
   const rejected = new Set<string>();
@@ -806,7 +810,7 @@ export function createRoutingAttemptGuard(options: {
         const paidAttempt = budget.paidLimit
           ? await attemptCountsAsPaid(
               target as { provider?: string; connectionId?: string } | undefined,
-              paidCache
+              budget.paidCache!
             )
           : false;
         options.signal?.throwIfAborted();
@@ -821,9 +825,25 @@ export function createRoutingAttemptGuard(options: {
           return stop(routingFailure("routing_deadline", 504), "deadline");
         if (attempts >= options.limit || budget.attempts >= budget.limit)
           return stop(routingFailure("routing_attempt_limit", 503), "attempt_limit");
-        if (paidAttempt && (budget.paidAttempts ?? 0) >= (budget.paidLimit ?? Infinity))
-          return stop(routingFailure("routing_paid_attempt_limit", 503), "paid_attempt_limit");
         if (inFlight) return stop(routingFailure("concurrent_replay_blocked"), "concurrent_replay");
+        // ROUTING_PAID_DISPATCH_CEILING reached: refuse THIS paid attempt only. Nothing was sent
+        // and no attempt is consumed; the guard stays open so a free target can still run.
+        if (paidAttempt && (budget.paidAttempts ?? 0) >= (budget.paidLimit ?? Infinity)) {
+          emit({ event: "skip", reason: "paid_dispatch_ceiling", model: safeId(model) });
+          return markKnownNonDispatch(
+            Response.json(
+              {
+                error: {
+                  code: "paid_dispatch_ceiling",
+                  type: "rate_limit_error",
+                  message:
+                    "The per-request ceiling on paid dispatches is reached; a free target may still be selected.",
+                },
+              },
+              { status: 429 }
+            )
+          );
+        }
         const typed = target as { provider?: string; connectionId?: string } | undefined;
         const key = JSON.stringify([model, typed?.connectionId ?? null]);
         if ((retryNotBefore.get(key) ?? 0) > Date.now()) {

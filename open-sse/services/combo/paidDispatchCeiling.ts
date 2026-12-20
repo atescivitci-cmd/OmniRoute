@@ -14,11 +14,15 @@
  * failed lookup counts as paid: it can only over-count, never hide spend (same default as
  * src/lib/usage/cashCost.ts).
  *
+ * When the ceiling is reached only further PAID attempts are refused (a non-dispatch refusal the
+ * combo moves past, code paid_dispatch_ceiling); the guard stays open, so a provably free target
+ * after the trip still runs. A refusal consumes no attempt.
+ *
  * Hot path: the value is read ONCE when a request's guard is created and stored on the shared
- * budget. Flag off (unset, 0, or not a positive integer) means `limit` is undefined and the
- * guard's wrap runs exactly the code it ran before: no await, no lookup, no extra branch beyond
- * one undefined check. Flag on adds one cash-class lookup per distinct connection per request
- * (cached for the request), never on the success-only path of a request that did not need it.
+ * budget. Flag off (unset, 0, or not a positive integer) means `paidLimit` is undefined and the
+ * guard's wrap runs exactly the code it ran before: no await, no lookup, no Map, no extra branch
+ * beyond one undefined check. Flag on adds one cash-class lookup per distinct connection (or
+ * provider, when the connection is unknown) per request, cached on the shared request budget.
  */
 
 export const ROUTING_PAID_DISPATCH_CEILING_ENV = "ROUTING_PAID_DISPATCH_CEILING";
@@ -36,25 +40,36 @@ export function resolvePaidDispatchCeiling(
 const NOT_PAID_CLASSES = new Set(["free", "subscription", "local"]);
 
 /**
- * True unless the attempt's exact connection is provably free by operator data. Async only because
- * the DB module is imported lazily (same pattern as zeroCostAdmission.ts); called only when the
- * ceiling is on. `cache` is per request.
+ * True unless the attempt is provably free by operator data. Async only because the DB module is
+ * imported lazily (same pattern as zeroCostAdmission.ts); called only when the ceiling is on.
+ * `cache` is shared by every guard of one request.
+ *  - Connection known: free only if that exact active connection is free-class.
+ *  - Connection not known (priority combos pass none): free only if the provider has at least one
+ *    ACTIVE connection and EVERY active connection is free-class, because whichever one the
+ *    dispatch then picks is free. One metered or unlabelled active connection, or no active
+ *    connection, counts as paid.
+ *  - No provider, or any lookup error: paid.
  */
 export async function attemptCountsAsPaid(
-  target: { provider?: string; connectionId?: string } | undefined,
+  target: { provider?: string; connectionId?: string | null } | undefined,
   cache: Map<string, boolean>
 ): Promise<boolean> {
-  const connectionId = target?.connectionId;
+  const connectionId = target?.connectionId || null;
   const provider = target?.provider;
-  if (!connectionId || !provider) return true;
-  const key = `${provider}\u0000${connectionId}`;
+  if (!provider) return true;
+  const key = `${provider}\u0000${connectionId ?? "*"}`;
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
   let paid = true;
   try {
-    const { getActiveConnectionCashClass } = await import("../../../src/lib/db/providers.ts");
-    const cashClass = getActiveConnectionCashClass(connectionId, provider);
-    paid = !(cashClass && NOT_PAID_CLASSES.has(cashClass));
+    const db = await import("../../../src/lib/db/providers.ts");
+    if (connectionId) {
+      const cashClass = db.getActiveConnectionCashClass(connectionId, provider);
+      paid = !(cashClass && NOT_PAID_CLASSES.has(cashClass));
+    } else {
+      const classes = db.getActiveProviderCashClasses(provider);
+      paid = classes.length === 0 || classes.some((c) => !c || !NOT_PAID_CLASSES.has(c));
+    }
   } catch {
     paid = true;
   }

@@ -548,21 +548,21 @@ test("(a) every boolean capability column is normalized on save (reasoning, atta
         structured_output: "false",
         temperature: "0",
         open_weights: "false",
-      }),
+      } as never),
       "norm-strings-true": capabilityEntry({
         reasoning: "true",
         attachment: "1",
         structured_output: "true",
         temperature: "1",
         open_weights: "true",
-      }),
+      } as never),
       "norm-undefined": capabilityEntry({
         reasoning: undefined,
         attachment: undefined,
         structured_output: undefined,
         temperature: undefined,
         open_weights: undefined,
-      }),
+      } as never),
     },
   } as never);
   const row = (id: string) =>
