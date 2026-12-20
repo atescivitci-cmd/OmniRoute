@@ -396,11 +396,45 @@ export function getSyncedCapability(
 }
 
 /**
+ * Boolean-ish column value to true / false / null. true, false and null pass through unchanged
+ * (every value the models.dev transform produces); anything else is normalized instead of being
+ * coerced by truthiness: undefined stays UNKNOWN (null), not "no" (0), and the strings "false" and
+ * "0" are false instead of truthy. Unrecognized values become unknown.
+ */
+function normalizeCapabilityFlag(value: unknown): boolean | null {
+  if (value === true || value === false) return value;
+  if (value === null || value === undefined) return null;
+  if (value === 1 || value === "1" || value === "true") return true;
+  if (value === 0 || value === "0" || value === "false") return false;
+  return null;
+}
+
+const CAPABILITY_FLAG_FIELDS = [
+  "tool_call",
+  "reasoning",
+  "attachment",
+  "structured_output",
+  "temperature",
+  "open_weights",
+] as const;
+
+/**
  * Save synced capabilities to `model_capabilities` table (full replace).
  */
-export function saveModelsDevCapabilities(data: CapabilitiesByProvider): void {
+export function saveModelsDevCapabilities(rawData: CapabilitiesByProvider): void {
   const db = getDbInstance();
   ensureCapabilitiesTable();
+
+  // Normalize once so the DB rows AND the in-memory cache see the same verdicts.
+  const data: CapabilitiesByProvider = {};
+  for (const [provider, models] of Object.entries(rawData)) {
+    data[provider] = {};
+    for (const [modelId, cap] of Object.entries(models)) {
+      const next = { ...cap } as Record<string, unknown>;
+      for (const field of CAPABILITY_FLAG_FIELDS) next[field] = normalizeCapabilityFlag(cap[field]);
+      data[provider][modelId] = next as unknown as typeof cap;
+    }
+  }
 
   const del = db.prepare("DELETE FROM model_capabilities");
   const insert = db.prepare(`

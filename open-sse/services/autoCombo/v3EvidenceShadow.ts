@@ -467,7 +467,8 @@ const emptyCounters = (): ShadowCounters => ({
 });
 
 export interface ShadowFs {
-  statSync(file: string): { mtimeMs: number; size: number };
+  /** `isFile` is optional so test doubles stay valid; fs.statSync always provides it. */
+  statSync(file: string): { mtimeMs: number; size: number; isFile?: () => boolean };
   readFileSync(file: string, enc: "utf8"): string;
   promises: {
     appendFile(file: string, data: string): Promise<void>;
@@ -562,9 +563,14 @@ export function createShadowRuntime(deps: ShadowRuntimeDeps = {}): ShadowRuntime
       warnOnce("unset", `${ENV_V3_EVIDENCE_FILE} is not set`);
       return;
     }
-    let stat: { mtimeMs: number; size: number };
+    let stat: { mtimeMs: number; size: number; isFile?: () => boolean };
     try {
       stat = fsImpl.statSync(file);
+      // A FIFO or device reports size 0 and readFileSync would block the request on it. Only a
+      // regular file may be read; anything else is treated like a missing file. Regular files
+      // behave exactly as before.
+      if (typeof stat.isFile === "function" && !stat.isFile())
+        throw new Error("not_a_regular_file");
     } catch {
       table = null;
       evidence = null;

@@ -1,5 +1,5 @@
 /**
- * Retry-path test 5 (2026-12-18), two parts. Characterization first; `todo` tests state the desired behavior.
+ * Retry-path test 5 (2026-12-18), two parts. Characterization first; the capability gaps closed 12-20 are noted per test; one design todo remains.
  *
  * (a) Tool capability with missing metadata. `getResolvedModelCapabilities().supportsTools` keeps an unknown
  *     (null) verdict, but `.toolCalling` / `supportsToolCalling()` turn it into a boolean with a NAME
@@ -248,9 +248,9 @@ test("(a) metadata states in the in-process catalog cache and the persisted row 
     { supportsTools: null, toolCalling: true },
     "in the live cache an undefined field is unknown"
   );
-  // A malformed string is passed through raw: the string "false" is truthy, so the model counts as capable.
-  assert.deepEqual(verdict("meta-string-false"), { supportsTools: "false", toolCalling: "false" });
-  assert.equal(supportsToolCalling("openai/meta-string-false"), "false" as never);
+  // A malformed string is normalized on save (12-20 hardening): the string "false" is false, not truthy.
+  assert.deepEqual(verdict("meta-string-false"), { supportsTools: false, toolCalling: false });
+  assert.equal(supportsToolCalling("openai/meta-string-false"), false);
 
   const stored = getDbInstance()
     .prepare("SELECT model_id, tool_call FROM model_capabilities")
@@ -261,8 +261,8 @@ test("(a) metadata states in the in-process catalog cache and the persisted row 
   assert.equal(byId["meta-null"], null);
   assert.equal(
     byId["meta-undefined"],
-    0,
-    "persisted: an undefined verdict is written as 0 (explicitly incapable), unlike null"
+    null,
+    "persisted: an undefined verdict is written as NULL (unknown), same as null (12-20 hardening)"
   );
 });
 
@@ -300,12 +300,12 @@ test("(a) combo request-compatibility filter (real function): unknown metadata i
     "openai/meta-true",
     "openai/meta-null",
     "openai/meta-undefined",
-    "openai/meta-string-false",
     "openai/meta-absent",
     "openai/brand-new-model-x",
     "openai/gpt-4o-mini-tts",
   ]);
   assert.ok(!kept.includes("openai/meta-false"), "explicit false is dropped");
+  assert.ok(!kept.includes("openai/meta-string-false"), "the malformed string 'false' is dropped");
   assert.ok(!kept.includes("openai/whisper-absent"), "name-blocked unknown is dropped");
 });
 
@@ -466,7 +466,9 @@ test("(a) emulated-tool provider (chatgpt-web, registry toolCalling false) is KE
 
 test(
   "(a) missing metadata is reported as unknown, not converted to capable",
-  { todo: "toolCalling / supportsToolCalling turn null metadata into true by name heuristic" },
+  {
+    todo: "DESIGN DECISION, not closed (12-20): making toolCalling null for unknown metadata flips the fail-open combo/auto prefilters (comboStructure.ts, resolveAutoStrategy.ts, dispatchPrelude.ts read it as a boolean). See the builder report.",
+  },
   () => {
     saveModelsDevCapabilities({ openai: { "meta-null": capabilityEntry() } } as never);
     const caps = getResolvedModelCapabilities("openai/meta-null");
@@ -495,54 +497,132 @@ test(
   }
 );
 
-test(
-  "(a) an undefined verdict is stored as unknown (NULL), not as explicitly incapable (0)",
-  {
-    todo: "hardening only, unreachable from the models.dev transform (?? null): the saver writes undefined as 0",
-  },
-  () => {
-    saveModelsDevCapabilities({
-      openai: { "meta-undefined": capabilityEntry({ tool_call: undefined }) },
-    } as never);
-    const row = getDbInstance()
-      .prepare("SELECT tool_call FROM model_capabilities WHERE model_id = 'meta-undefined'")
-      .get() as { tool_call: number | null };
-    assert.equal(row.tool_call, null);
-  }
-);
+test("(a) an undefined verdict is stored as unknown (NULL), not as explicitly incapable (0); hardening, on by default", () => {
+  saveModelsDevCapabilities({
+    openai: {
+      "meta-undefined": capabilityEntry({ tool_call: undefined, reasoning: undefined }),
+      "meta-true": capabilityEntry({ tool_call: true }),
+      "meta-false": capabilityEntry({ tool_call: false }),
+      "meta-null": capabilityEntry({ tool_call: null }),
+    },
+  } as never);
+  const row = (id: string) =>
+    getDbInstance()
+      .prepare("SELECT tool_call, reasoning FROM model_capabilities WHERE model_id = ?")
+      .get(id) as { tool_call: number | null; reasoning: number | null };
+  assert.equal(row("meta-undefined").tool_call, null);
+  assert.equal(row("meta-undefined").reasoning, null);
+  // Every value the models.dev transform can produce is stored exactly as before.
+  assert.equal(row("meta-true").tool_call, 1);
+  assert.equal(row("meta-false").tool_call, 0);
+  assert.equal(row("meta-null").tool_call, null);
+  assert.equal(getResolvedModelCapabilities("openai/meta-undefined").supportsTools, null);
+});
 
-test(
-  "(a) a malformed string verdict is normalized to boolean or unknown before use",
-  {
-    todo: "hardening only, unreachable from the models.dev transform (?? null): the string 'false' passes through as truthy",
-  },
-  () => {
-    saveModelsDevCapabilities({
-      openai: { "meta-string-false": capabilityEntry({ tool_call: "false" }) },
-    } as never);
-    const supportsTools = getResolvedModelCapabilities("openai/meta-string-false").supportsTools;
-    assert.ok(supportsTools === true || supportsTools === false || supportsTools === null);
-  }
-);
+test("(a) a malformed string verdict is normalized to boolean or unknown before use (DB row and in-memory cache agree); hardening, on by default", () => {
+  saveModelsDevCapabilities({
+    openai: {
+      "meta-string-false": capabilityEntry({ tool_call: "false" }),
+      "meta-string-zero": capabilityEntry({ tool_call: "0" }),
+      "meta-string-true": capabilityEntry({ tool_call: "true" }),
+      "meta-garbage": capabilityEntry({ tool_call: "maybe" }),
+    },
+  } as never);
+  const supports = (id: string) => getResolvedModelCapabilities(`openai/${id}`).supportsTools;
+  assert.equal(supports("meta-string-false"), false, "the string 'false' is not truthy");
+  assert.equal(supports("meta-string-zero"), false);
+  assert.equal(supports("meta-string-true"), true);
+  assert.equal(supports("meta-garbage"), null, "unrecognized values are unknown, not capable");
+  const stored = getDbInstance()
+    .prepare("SELECT tool_call FROM model_capabilities WHERE model_id = 'meta-string-false'")
+    .get() as { tool_call: number | null };
+  assert.equal(stored.tool_call, 0);
+});
 
-test(
-  "(a) a specialty model name stays incapable even when a model-family spec matches it",
-  { todo: "gpt-4o-mini-tts resolves through a family spec with supportsTools true and is ranked" },
-  () => {
-    assert.equal(getResolvedModelCapabilities("openai/gpt-4o-mini-tts").toolCalling, false);
+function withNameStrict<T>(value: string | undefined, fn: () => T): T {
+  const saved = process.env.ROUTING_CAPABILITY_NAME_STRICT;
+  if (value === undefined) delete process.env.ROUTING_CAPABILITY_NAME_STRICT;
+  else process.env.ROUTING_CAPABILITY_NAME_STRICT = value;
+  try {
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.ROUTING_CAPABILITY_NAME_STRICT;
+    else process.env.ROUTING_CAPABILITY_NAME_STRICT = saved;
   }
-);
+}
 
-test(
-  "(a) a chat model whose name merely contains a blocklist fragment is not declared incapable when it has no metadata",
-  {
-    todo: "substring 'veo-' false positive in heuristicToolCalling; only affects models with no metadata at all",
-  },
-  () => {
-    const caps = getResolvedModelCapabilities("acme/cheveo-7b");
-    assert.notEqual(caps.toolCalling, false);
+test("(a) a specialty model name stays incapable even when a model-family spec matches it (ROUTING_CAPABILITY_NAME_STRICT)", async () => {
+  clearModelsDevCapabilities();
+  withNameStrict("1", () => {
+    const caps = getResolvedModelCapabilities("openai/gpt-4o-mini-tts");
+    assert.equal(caps.supportsTools, false);
+    assert.equal(caps.toolCalling, false);
+    // The real chat model of the same family is untouched.
+    assert.equal(getResolvedModelCapabilities("openai/gpt-4o-mini").supportsTools, true);
+    assert.equal(getResolvedModelCapabilities("openai/gpt-4o-mini").toolCalling, true);
+  });
+  // Through the real ranker: the TTS model is no longer ranked for a tool request.
+  const saved = process.env.ROUTING_CAPABILITY_NAME_STRICT;
+  process.env.ROUTING_CAPABILITY_NAME_STRICT = "1";
+  try {
+    const decision = await rankForTools(["openai/gpt-4o-mini-tts", "openai/gpt-4o-mini"]);
+    assert.deepEqual(
+      decision.ranked.map((e) => e.candidate.model),
+      ["gpt-4o-mini"]
+    );
+    assert.equal(
+      excludedReasons(decision)["openai/gpt-4o-mini-tts"],
+      "capability_unverified_tools"
+    );
+  } finally {
+    if (saved === undefined) delete process.env.ROUTING_CAPABILITY_NAME_STRICT;
+    else process.env.ROUTING_CAPABILITY_NAME_STRICT = saved;
   }
-);
+  // Explicit synced metadata still beats the name (a catalog row that says true is trusted).
+  saveModelsDevCapabilities({
+    openai: { "gpt-4o-mini-tts": capabilityEntry({ tool_call: true }) },
+  } as never);
+  withNameStrict("1", () => {
+    assert.equal(getResolvedModelCapabilities("openai/gpt-4o-mini-tts").supportsTools, true);
+  });
+  clearModelsDevCapabilities();
+});
+
+test("(a) flag off (unset, 0, garbage): the spec still wins for gpt-4o-mini-tts and the 'veo-' substring still blocks, exactly as characterized", () => {
+  clearModelsDevCapabilities();
+  for (const v of [undefined, "0", "no", "maybe"]) {
+    withNameStrict(v, () => {
+      assert.equal(
+        getResolvedModelCapabilities("openai/gpt-4o-mini-tts").toolCalling,
+        true,
+        String(v)
+      );
+      assert.equal(getResolvedModelCapabilities("acme/cheveo-7b").toolCalling, false, String(v));
+    });
+  }
+});
+
+test("(a) a chat model whose name merely contains a blocklist fragment is not declared incapable when it has no metadata (ROUTING_CAPABILITY_NAME_STRICT)", () => {
+  clearModelsDevCapabilities();
+  withNameStrict("1", () => {
+    for (const id of ["acme/cheveo-7b", "acme/reflux-7b"])
+      assert.notEqual(getResolvedModelCapabilities(id).toolCalling, false, id);
+    // Real specialty names, with and without a provider prefix, stay blocked.
+    for (const id of [
+      "google/veo-3",
+      "veo-3",
+      "models/veo-3.1",
+      "google/veo-3.0-generate",
+      "black-forest-labs/flux-1-dev",
+      "acme/flux-schnell",
+      "openai/tts-1-hd",
+      "openai/whisper-1",
+      "google/textembedding-gecko",
+      "openai/text-embedding-3-small",
+    ])
+      assert.equal(getResolvedModelCapabilities(id).toolCalling, false, id);
+  });
+});
 
 // ===========================================================================================
 // Part (b): hostile evidence file against the real tiered ranking
@@ -1546,24 +1626,18 @@ console.log("after-observe noEvidence=" + runtime.counters().noEvidence);
   return fifoRun;
 }
 
-test("(b) a named pipe as the evidence path blocks the reader today (child process killed after 3 s; the test process never opens the pipe)", () => {
+test("(b) a named pipe as the evidence path: the child reaches observe, is not killed, and observe returns (was: blocked until SIGKILL before the isFile check, 12-20)", () => {
   const run = runFifoChild();
   assert.match(run.stdout, /before-observe/, "the child started and reached observe");
-  assert.doesNotMatch(run.stdout, /after-observe/, "observe never returned");
-  assert.equal(run.signal, "SIGKILL", "only the timeout killed it");
+  assert.match(run.stdout, /after-observe/, "observe returned");
+  assert.equal(run.signal, null, "nothing had to kill it");
 });
 
-test(
-  "(b) a named pipe as the evidence path is rejected without blocking",
-  {
-    todo: "ShadowFs.statSync returns only {mtimeMs,size}, so a FIFO (size 0) is read and blocks; needs an isFile check",
-  },
-  () => {
-    const run = runFifoChild();
-    assert.equal(run.signal, null, "the child must finish on its own");
-    assert.match(run.stdout, /after-observe noEvidence=1/);
-  }
-);
+test("(b) a named pipe as the evidence path is rejected without blocking", () => {
+  const run = runFifoChild();
+  assert.equal(run.signal, null, "the child must finish on its own");
+  assert.match(run.stdout, /after-observe noEvidence=1/);
+});
 
 test("(b) observe given a malformed input never throws and is counted as a hook error", () => {
   const dir = fs.mkdtempSync(path.join(TMP, "hook-"));
