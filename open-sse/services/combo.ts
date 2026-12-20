@@ -51,6 +51,15 @@ import {
 import { readContextPin } from "./combo/contextPinKey.ts";
 import { buildNoUpstreamResponseDiagnostics, buildRecoveryHint } from "./combo/pinRecovery.ts";
 import { buildTargetTimeoutRunner } from "./combo/targetTimeoutRunner.ts";
+import {
+  DEADLINE_COOLDOWN_HINT_KEY,
+  beginCooldownWait,
+  comboWaitCeilingMs,
+  createDeadlineCooldownHint,
+  endCooldownWait,
+  withDeadlineCooldownHint,
+  type DeadlineCooldownHint,
+} from "./combo/deadlineCooldownHint.ts";
 import { recordComboRequest, recordComboShadowRequest, getComboMetrics } from "./comboMetrics.ts";
 import {
   resolveComboConfig,
@@ -1034,6 +1043,11 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
   const existingReviewSink = options.relayOptions?.[REVIEW_FAMILY_SINK_KEY] as
     ReviewFamilySink | undefined;
   const reviewFamilySink: ReviewFamilySink = existingReviewSink ?? {};
+  // Gap 2: parks the upstream retry hint while a cooldown wait runs (outermost call owns it).
+  const existingDeadlineHint = options.relayOptions?.[DEADLINE_COOLDOWN_HINT_KEY] as
+    DeadlineCooldownHint | undefined;
+  const deadlineCooldownHint: DeadlineCooldownHint =
+    existingDeadlineHint ?? createDeadlineCooldownHint();
   options = {
     ...options,
     correlationId: requestId,
@@ -1048,6 +1062,7 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
       routingRequestId: requestId,
       [TIERED_ROUTING_SINK_KEY]: tieredSink,
       [REVIEW_FAMILY_SINK_KEY]: reviewFamilySink,
+      [DEADLINE_COOLDOWN_HINT_KEY]: deadlineCooldownHint,
     },
   };
   // All admitted providers, including local Ollama, use the same ordered pool.
@@ -1065,9 +1080,12 @@ export async function handleComboChat(options: HandleComboChatOptions): Promise<
       handleComboChatRemote({ ...options, signal: target?.modelAbortSignal }),
   })(options.body, options.combo.name);
   // Only the call that created the sink stamps it, so a nested combo is stamped once.
-  const tieredResponse = existingSink
+  const hintedResponse = existingDeadlineHint
     ? response
-    : withTieredRoutingHeaders(response, tieredSink.hint);
+    : withDeadlineCooldownHint(response, deadlineCooldownHint);
+  const tieredResponse = existingSink
+    ? hintedResponse
+    : withTieredRoutingHeaders(hintedResponse, tieredSink.hint);
   return existingReviewSink
     ? tieredResponse
     : withReviewDiversityHeader(tieredResponse, reviewFamilySink);
@@ -1436,6 +1454,11 @@ async function handleComboChatRemote({
   );
   let comboCooldownAttempt = 0;
   let comboCooldownBudgetLeftMs = resilienceSettings.comboCooldownWait.budgetMs;
+  // ROUTING_COMBO_WAIT_CEILING_MS (default off) is applied lazily, the first time a cooldown wait
+  // is actually considered, so a request that never waits pays nothing for it.
+  let comboWaitCeilingApplied = false;
+  const deadlineCooldownHint = relayOptions?.[DEADLINE_COOLDOWN_HINT_KEY] as
+    DeadlineCooldownHint | undefined;
 
   // Global combo timeout: when set (>0), limits total wall-clock time the combo
   // spends iterating through targets. After each target completes, if elapsed time
@@ -2926,6 +2949,14 @@ async function handleComboChatRemote({
       // SHORT upstream retry-after. Model lockouts are recorded for all strategies,
       // so the real reason is always available.
       if (comboCooldownWaitEnabled && earliestRetryAfter) {
+        if (!comboWaitCeilingApplied) {
+          comboWaitCeilingApplied = true;
+          // A combo with no comboTimeoutMs gets an overall cooldown-wait ceiling; an explicit
+          // comboTimeoutMs wins and is untouched.
+          const waitCeilingMs = config.comboTimeoutMs ? null : comboWaitCeilingMs();
+          if (waitCeilingMs !== null)
+            comboCooldownBudgetLeftMs = Math.min(comboCooldownBudgetLeftMs, waitCeilingMs);
+        }
         const decision: ResolveComboCooldownDecisionResult = resolveComboCooldownWaitDecision({
           targets: orderedTargets,
           earliestRetryAfter,
@@ -2953,11 +2984,13 @@ async function handleComboChatRemote({
               comboCooldownAttempt + 1
             }/${resilienceSettings.comboCooldownWait.maxAttempts})`
           );
+          beginCooldownWait(deadlineCooldownHint, decision.waitMs, decision.reason);
           const completed = await waitForCooldownAwareRetry(decision.waitMs, signal);
           if (!completed) {
             log.info("COMBO", `${strategy} cooldown wait aborted by client disconnect`);
             return errorResponse(499, "Request aborted");
           }
+          endCooldownWait(deadlineCooldownHint);
           comboCooldownAttempt += 1;
           comboCooldownBudgetLeftMs = Math.max(0, comboCooldownBudgetLeftMs - decision.waitMs);
           return dispatchWithCooldownRetry();
