@@ -37,17 +37,24 @@ const { handleComboChat } = await import("../../open-sse/services/combo.ts");
 const { parseModel } = await import("../../open-sse/services/model.ts");
 const comboPredicates = await import("../../open-sse/services/combo/comboPredicates.ts");
 const { MAX_GLOBAL_ATTEMPTS } = comboPredicates;
-const { createRoutingAttemptGuard, isRoutingTerminal, markStallReplayCandidate } =
-  await import("../../open-sse/services/combo/routingAttemptSafety.ts");
+const {
+  createRoutingAttemptGuard,
+  isRoutingTerminal,
+  isKnownNonDispatch,
+  markStallReplayCandidate,
+} = await import("../../open-sse/services/combo/routingAttemptSafety.ts");
 const { MAX_STALL_FAILOVERS_PER_REQUEST } =
   await import("../../open-sse/services/combo/stallFailover.ts");
 const { createUpstreamStalledResponse } =
   await import("../../open-sse/handlers/chatCore/upstreamStall.ts");
 const emergency = await import("../../open-sse/services/emergencyFallback.ts");
 const { EMERGENCY_FALLBACK_CONFIG, shouldUseFallback, isFallbackDecision } = emergency;
-const { resetAllCircuitBreakers } = await import("../../src/shared/utils/circuitBreaker.ts");
-const { clearCooldownState } = await import("../../open-sse/services/providerCooldownTracker.ts");
-const { clearAllModelLockouts } = await import("../../open-sse/services/accountFallback.ts");
+const { resetAllCircuitBreakers, getCircuitBreaker } =
+  await import("../../src/shared/utils/circuitBreaker.ts");
+const { clearCooldownState, isProviderInCooldown } =
+  await import("../../open-sse/services/providerCooldownTracker.ts");
+const { clearAllModelLockouts, isModelLocked } =
+  await import("../../open-sse/services/accountFallback.ts");
 const dbCore = await import("../../src/lib/db/core.ts");
 
 const log = { info() {}, warn() {}, error() {}, debug() {} };
@@ -628,6 +635,322 @@ test("(a) a connection labelled free/subscription/local does not spend the paid 
     await attemptCountsAsPaid({ provider: "openai", connectionId: "nope" }, cache),
     true
   );
+});
+
+// ── fix 3 (12-23): a refused paid attempt is NON-transient and costs no combo attempt ─────────
+// Defect 1: refused paid retries burnt the combo's own in-loop 30-attempt counter, so with a high
+// maxRetries the free target after the trip was never reached. Defect 2: the 429 refusal was
+// treated as transient, so a refused target was retried maxRetries more times with the full retry
+// delay. Both are fixed by classifying a local paid_dispatch_ceiling refusal as non-transient and
+// not counting its pass.
+
+const GUARD_BODY = { stream: false, messages: [{ role: "user", content: "fixture" }] };
+const refusalEvents = (events: Array<Record<string, unknown>>) =>
+  events.filter((e) => e.event === "skip" && e.reason === "paid_dispatch_ceiling");
+
+test("(a) DEFECT 1: refused paid retries do not burn the combo's 30-attempt counter; the free target after the trip still runs (ceiling 2, maxRetries 10)", async () => {
+  insertConnection("zzfree-d1", "free");
+  await withPaidCeiling("2", async () => {
+    const calls: string[] = [];
+    const handler = async (_b: unknown, model: string) => {
+      calls.push(model);
+      return model.startsWith("zzfree-d1/") ? Response.json(OK_BODY) : failure(503);
+    };
+    const response = await handleComboChat(
+      comboOptions(["openai/m0", "anthropic/m1", "groq/m2", "zzfree-d1/m3"], handler, {
+        maxRetries: 10,
+      }) as never
+    );
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(calls.filter((m) => !m.startsWith("zzfree-d1/")).length, 2, "paid dispatches");
+    assert.equal(calls.at(-1), "zzfree-d1/m3", "the free target ran last");
+    assert.equal(calls.filter((m) => m === "zzfree-d1/m3").length, 1);
+  });
+});
+
+test("(a) DEFECT 1 (round-robin strategy): same starvation, same fix", async () => {
+  insertConnection("zzfree-d1rr", "free");
+  await withPaidCeiling("2", async () => {
+    const calls: string[] = [];
+    const handler = async (_b: unknown, model: string) => {
+      calls.push(model);
+      return model.startsWith("zzfree-d1rr/") ? Response.json(OK_BODY) : failure(503);
+    };
+    const options = comboOptions(
+      ["openai/m0", "anthropic/m1", "groq/m2", "zzfree-d1rr/m3"],
+      handler,
+      { maxRetries: 10 }
+    );
+    (options.combo as { strategy: string }).strategy = "round-robin";
+    const response = await handleComboChat(options as never);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(calls.filter((m) => !m.startsWith("zzfree-d1rr/")).length, 2, "paid dispatches");
+    assert.ok(calls.includes("zzfree-d1rr/m3"), calls.join(","));
+  });
+});
+
+test("(a) DEFECT 2: a refused target is moved past at once, not retried (ceiling 1, 3 paid targets, maxRetries 2): exactly one refusal per refused target", async () => {
+  await withPaidCeiling("1", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const guard = createRoutingAttemptGuard({
+      body: GUARD_BODY,
+      limit: MAX_GLOBAL_ATTEMPTS,
+      emit: (e) => events.push(e),
+    });
+    const calls: string[] = [];
+    const dispatch = guard.wrap(async (_b: unknown, model: string) => {
+      calls.push(model);
+      return failure(503);
+    });
+    const started = Date.now();
+    const response = await handleComboChat(
+      comboOptions(["openai/a", "anthropic/b", "groq/c"], dispatch, {
+        maxRetries: 2,
+        retryDelayMs: 300,
+      }) as never
+    );
+    await response.text();
+    const elapsed = Date.now() - started;
+    assert.deepEqual(calls, ["openai/a"], "one paid dispatch");
+    // openai/a: dispatch, then its first retry is the one refusal; anthropic/b and groq/c one each.
+    // Before the fix the 429 was retried maxRetries more times per refused target (7 refusals).
+    assert.equal(refusalEvents(events).length, 3, JSON.stringify(refusalEvents(events)));
+    assert.ok(elapsed < 1000, `refused targets must not sleep through retries: ${elapsed} ms`);
+  });
+});
+
+test("(a) DEFECT 2 (round-robin strategy): a refused target is not retried", async () => {
+  await withPaidCeiling("1", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const guard = createRoutingAttemptGuard({
+      body: GUARD_BODY,
+      limit: MAX_GLOBAL_ATTEMPTS,
+      emit: (e) => events.push(e),
+    });
+    const calls: string[] = [];
+    const dispatch = guard.wrap(async (_b: unknown, model: string) => {
+      calls.push(model);
+      return failure(503);
+    });
+    const options = comboOptions(["openai/a", "anthropic/b", "groq/c"], dispatch, {
+      maxRetries: 2,
+      retryDelayMs: 0,
+    });
+    (options.combo as { strategy: string }).strategy = "round-robin";
+    await (await handleComboChat(options as never)).text();
+    assert.equal(calls.length, 1, calls.join(","));
+    assert.ok(
+      refusalEvents(events).length <= 3,
+      `refusals: ${refusalEvents(events).length} (one per refused target, none retried)`
+    );
+  });
+});
+
+test("(a) a refusal in a real combo stays request-scoped: no breaker, cooldown or model lockout for the refused providers, the request still fails over", async () => {
+  await withPaidCeiling("1", async () => {
+    const response = await runAllFailing(["openai/m0", "anthropic/m1", "groq/m2"], {
+      maxRetries: 3,
+    });
+    assert.equal(response.calls.length, 1, "only the first dispatch; its retries are refused");
+    for (const [provider, model] of [
+      ["anthropic", "m1"],
+      ["groq", "m2"],
+    ]) {
+      const state = getCircuitBreaker(provider)?.getStatus?.()?.state;
+      assert.notEqual(state, "OPEN", `${provider} breaker`);
+      assert.equal(isProviderInCooldown(provider, undefined, {} as never), false, provider);
+      assert.equal(isModelLocked(provider, "", model), false, `${provider}/${model} lockout`);
+    }
+  });
+});
+
+test("(a) a wire body that merely carries code paid_dispatch_ceiling is NOT a local refusal: with the flag unset it is retried like any other 429 (flag off keeps the previous path)", async () => {
+  await withPaidCeiling(undefined, async () => {
+    const { calls } = await runAllFailing(["openai/m0"], { maxRetries: 2 }, 429);
+    assert.equal(calls.length, 3, "plain 429 is transient: 1 + 2 retries");
+    const forged: string[] = [];
+    const handler = async (_b: unknown, model: string) => {
+      forged.push(model);
+      return failure(429, "paid_dispatch_ceiling");
+    };
+    await (
+      await handleComboChat(comboOptions(["openai/m0"], handler, { maxRetries: 2 }) as never)
+    ).text();
+    assert.equal(forged.length, 3, "an unmarked upstream response is not a local refusal");
+    forged.length = 0;
+    const rr = comboOptions(["openai/m0"], handler, { maxRetries: 2 });
+    (rr.combo as { strategy: string }).strategy = "round-robin";
+    await (await handleComboChat(rr as never)).text();
+    assert.equal(forged.length, 3, "round-robin: same rule");
+  });
+});
+
+for (const strategy of ["priority", "round-robin"]) {
+  test(`(a) a refused pass does not count toward the combo's 30-attempt limit (${strategy}): 1 dispatch + 40 refused paid targets, then a free target still runs`, async () => {
+    insertConnection(`zzfree-cnt-${strategy}`, "free");
+    await withPaidCeiling("1", async () => {
+      const calls: string[] = [];
+      const freeModel = `zzfree-cnt-${strategy}/last`;
+      const handler = async (_b: unknown, model: string) => {
+        calls.push(model);
+        return model === freeModel ? Response.json(OK_BODY) : failure(503);
+      };
+      const paidModels = Array.from({ length: 40 }, (_, i) => `zzpaid-${strategy}-${i}/m`);
+      const options = comboOptions([...paidModels, freeModel], handler, {});
+      (options.combo as { strategy: string }).strategy = strategy;
+      const response = await handleComboChat(options as never);
+      assert.equal(response.status, 200, (await response.clone().text()).slice(0, 300));
+      assert.equal(calls.filter((m) => m !== freeModel).length, 1, "one paid dispatch");
+      assert.equal(calls.filter((m) => m === freeModel).length, 1, "the free target ran");
+    });
+  });
+}
+
+// ── mutant-killing tests (challenger 2 survivors, 12-23) ────────────────────────────────────
+
+test("(a) the refusal is an HTTP 429 with body code paid_dispatch_ceiling, marked non-dispatch, and emits one skip event; it consumes no attempt and is not terminal (kills status 429->503, dropped skip event)", async () => {
+  await withPaidCeiling("1", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const guard = createRoutingAttemptGuard({
+      body: GUARD_BODY,
+      limit: MAX_GLOBAL_ATTEMPTS,
+      emit: (e) => events.push(e),
+    });
+    const wrapped = guard.wrap(async () => failure(503));
+    const target = { provider: "openai", connectionId: "nope" } as never;
+    await wrapped({}, "openai/a", target);
+    const before = guard.attempts();
+    const refused = await wrapped({}, "openai/b", target);
+    assert.equal(refused.status, 429);
+    const body = (await refused.clone().json()) as { error: { code: string; type: string } };
+    assert.equal(body.error.code, "paid_dispatch_ceiling");
+    assert.equal(body.error.type, "rate_limit_error");
+    assert.equal(isKnownNonDispatch(refused), true, "local non-dispatch refusal");
+    assert.equal(isRoutingTerminal(refused), false);
+    assert.equal(guard.attempts(), before, "a refusal consumes no attempt");
+    const skips = refusalEvents(events);
+    assert.equal(skips.length, 1, JSON.stringify(events));
+    assert.equal(skips[0].model, "openai/b");
+  });
+});
+
+test("(a) a target with no provider counts as paid, a free-class target does not (kills 'no provider counted free')", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const cache = new Map<string, boolean>();
+  assert.equal(await attemptCountsAsPaid(undefined, cache), true);
+  assert.equal(await attemptCountsAsPaid({}, cache), true);
+  assert.equal(await attemptCountsAsPaid({ provider: "" }, cache), true);
+  assert.equal(await attemptCountsAsPaid({ connectionId: "x" }, cache), true);
+  await withPaidCeiling("1", async () => {
+    const guard = createRoutingAttemptGuard({ body: GUARD_BODY, limit: MAX_GLOBAL_ATTEMPTS });
+    const calls: string[] = [];
+    const wrapped = guard.wrap(
+      async (_b: unknown, model: string) => (calls.push(model), failure(503))
+    );
+    await wrapped({}, "openai/a", { provider: "openai" } as never);
+    const noTarget = await wrapped({}, "x/b");
+    const noProvider = await wrapped({}, "x/c", {} as never);
+    assert.equal(noTarget.status, 429, "undefined target is paid");
+    assert.equal(noProvider.status, 429, "target without provider is paid");
+    assert.deepEqual(calls, ["openai/a"]);
+  });
+});
+
+test("(a) an INACTIVE connection id is never counted as free, even if labelled free (kills inactive-connection-counted)", async () => {
+  const { attemptCountsAsPaid } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const inactiveFree = insertConnection("zzinactive", "free", 0);
+  const activeFree = insertConnection("zzinactive", "free", 1);
+  const cache = new Map<string, boolean>();
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzinactive", connectionId: inactiveFree }, cache),
+    true
+  );
+  assert.equal(
+    await attemptCountsAsPaid({ provider: "zzinactive", connectionId: activeFree }, cache),
+    false
+  );
+});
+
+test("(a) flag unset: no cash-class lookup, no classification cache, dispatch is invoked before any await (kills 'unset treated as a huge ceiling')", async () => {
+  await withPaidCeiling(undefined, async () => {
+    const db = dbCore.getDbInstance();
+    let selects = 0;
+    const realPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: unknown }).prepare = (sql: string) => {
+      if (/cashClass/.test(sql)) selects++;
+      return realPrepare(sql);
+    };
+    try {
+      const guard = createRoutingAttemptGuard({ body: GUARD_BODY, limit: MAX_GLOBAL_ATTEMPTS });
+      const order: string[] = [];
+      const wrapped = guard.wrap(async () => (order.push("dispatch"), failure(503)));
+      const pending = wrapped({}, "openai/a", { provider: "openai", connectionId: "c" } as never);
+      order.push("after-call");
+      await pending;
+      assert.equal(order[0], "dispatch", "flag off: no await before the dispatch");
+      assert.equal(selects, 0, "flag off: no cash-class lookup");
+      // 40 attempts through a combo, none refused, no lookup at all
+      const { calls } = await runAllFailing(realTargets(18), { maxRetries: 2 });
+      assert.equal(calls.length, MAX_GLOBAL_ATTEMPTS);
+      assert.equal(selects, 0, "flag off: still no lookup through a real combo");
+    } finally {
+      (db as unknown as { prepare: unknown }).prepare = realPrepare;
+    }
+  });
+});
+
+test("(a) flag parsing: whitespace is trimmed, values past the safe-integer range are off (kills dropped trim, dropped safe-integer check)", async () => {
+  const { resolvePaidDispatchCeiling } =
+    await import("../../open-sse/services/combo/paidDispatchCeiling.ts");
+  const parse = (v: string | undefined) =>
+    resolvePaidDispatchCeiling({ ROUTING_PAID_DISPATCH_CEILING: v });
+  assert.equal(parse(" 5 "), 5);
+  assert.equal(parse("\n5\n"), 5);
+  assert.equal(parse("\t12"), 12);
+  assert.equal(parse("9007199254740991"), 9007199254740991);
+  assert.equal(parse("9007199254740992"), undefined);
+  assert.equal(parse("99999999999999999999"), undefined);
+  for (const off of [
+    undefined,
+    "",
+    " ",
+    "0",
+    "00",
+    "-1",
+    "1.5",
+    "1e3",
+    "0x10",
+    "abc",
+    "+5",
+    "5abc",
+  ])
+    assert.equal(parse(off), undefined, JSON.stringify(off));
+});
+
+test("(a) free attempts never count toward the paid budget (kills 'free attempts counted as paid'): 5 free dispatches, then the paid ceiling of 2 is still fully available", async () => {
+  const freeId = insertConnection("zzfree-m5", "free");
+  await withPaidCeiling("2", async () => {
+    const guard = createRoutingAttemptGuard({ body: GUARD_BODY, limit: MAX_GLOBAL_ATTEMPTS });
+    const calls: string[] = [];
+    const wrapped = guard.wrap(
+      async (_b: unknown, model: string) => (calls.push(model), failure(503))
+    );
+    for (let i = 0; i < 5; i++)
+      await wrapped({}, `zzfree-m5/f${i}`, {
+        provider: "zzfree-m5",
+        connectionId: freeId,
+      } as never);
+    const p1 = await wrapped({}, "openai/p1", { provider: "openai" } as never);
+    const p2 = await wrapped({}, "openai/p2", { provider: "openai" } as never);
+    const p3 = await wrapped({}, "openai/p3", { provider: "openai" } as never);
+    assert.equal(p1.status, 503, "first paid dispatch runs");
+    assert.equal(p2.status, 503, "second paid dispatch runs");
+    assert.equal(p3.status, 429, "third paid is refused");
+    assert.equal(calls.length, 7);
+    assert.equal(guard.attempts(), 7);
+  });
 });
 
 // ── (b) emergency fallback predicate ────────────────────────────────────────────────────────

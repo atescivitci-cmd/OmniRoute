@@ -195,6 +195,7 @@ import {
   shouldRecordProviderBreakerFailure,
   isComboRequestScopedFailure as isScopedFailure,
   isLocalRateLimitQueueFailure,
+  isPaidDispatchCeilingRefusal,
   isRequestScopedUpstreamFailure,
   isInputBoundRequestFailure,
   shouldSkipConnDisable,
@@ -2392,6 +2393,11 @@ async function handleComboChatRemote({
                 }
               : undefined;
           const scopedFailure = isScopedFailure(result.status, errorText, structuredError);
+          // ROUTING_PAID_DISPATCH_CEILING refusal: nothing was dispatched, so this pass does not
+          // count toward MAX_GLOBAL_ATTEMPTS and the target is not retried (see isTransient below).
+          const paidCeilingRefusal =
+            isPaidDispatchCeilingRefusal(structuredError) && isKnownNonDispatch(result);
+          if (paidCeilingRefusal) globalAttempts--;
 
           // #8375: input-bound request-scoped failures (context_length_exceeded) are
           // deterministic for the same input — retrying on other accounts of the same
@@ -2569,6 +2575,7 @@ async function handleComboChatRemote({
             !isOverloadRefusal(result) &&
             !isTokenLimitBreach &&
             !isLocalRateLimitQueueFailure(errorText, structuredError) &&
+            !paidCeilingRefusal &&
             [408, 429, 500, 502, 503, 504].includes(result.status);
           if (retry < maxRetries && isTransient && !providerExhausted) {
             if (
@@ -3723,6 +3730,11 @@ async function handleRoundRobinCombo({
               }
             : undefined;
         const scopedFailure = isScopedFailure(result.status, errorText, structuredError);
+        // ROUTING_PAID_DISPATCH_CEILING refusal: not dispatched, so not a counted attempt and not
+        // retried (same rule as the priority path).
+        const paidCeilingRefusal =
+          isPaidDispatchCeilingRefusal(structuredError) && isKnownNonDispatch(result);
+        if (paidCeilingRefusal) globalAttempts--;
         const fallbackResult = checkFallbackError(
           result.status,
           errorText,
@@ -3796,6 +3808,7 @@ async function handleRoundRobinCombo({
           !isOverloadRefusal(result) &&
           !isTokenLimitBreach &&
           !isLocalRateLimitQueueFailure(errorText, structuredError) &&
+          !paidCeilingRefusal &&
           [408, 429, 500, 502, 503, 504].includes(result.status);
         if (retry < maxRetries && isTransient && !providerExhausted) {
           continue;

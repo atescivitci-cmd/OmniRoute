@@ -238,6 +238,17 @@ export function isLocalRateLimitQueueFailure(
   );
 }
 
+/**
+ * ROUTING_PAID_DISPATCH_CEILING refusal: a local decision made before any dispatch. It is not a
+ * transient provider failure, so the combo moves to the next target at once (no retry of the
+ * refused target, no retry delay) and the refused pass does not count toward the combo's own
+ * attempt counter. Callers must also check isKnownNonDispatch(result): a wire body alone never
+ * grants this. Only ever true while the ceiling flag is on (no other code emits it).
+ */
+export function isPaidDispatchCeilingRefusal(error?: { code?: string | null }): boolean {
+  return typeof error?.code === "string" && error.code.toLowerCase() === "paid_dispatch_ceiling";
+}
+
 /** Request/model-specific failures must not poison provider-wide resilience state. */
 export function isRequestScopedUpstreamFailure(error?: {
   code?: string | null;
