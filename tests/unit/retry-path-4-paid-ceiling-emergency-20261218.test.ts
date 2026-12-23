@@ -777,8 +777,34 @@ test("(a) a wire body that merely carries code paid_dispatch_ceiling is NOT a lo
       await handleComboChat(comboOptions(["openai/m0"], handler, { maxRetries: 2 }) as never)
     ).text();
     assert.equal(forged.length, 3, "an unmarked upstream response is not a local refusal");
+    forged.length = 0;
+    const rr = comboOptions(["openai/m0"], handler, { maxRetries: 2 });
+    (rr.combo as { strategy: string }).strategy = "round-robin";
+    await (await handleComboChat(rr as never)).text();
+    assert.equal(forged.length, 3, "round-robin: same rule");
   });
 });
+
+for (const strategy of ["priority", "round-robin"]) {
+  test(`(a) a refused pass does not count toward the combo's 30-attempt limit (${strategy}): 1 dispatch + 40 refused paid targets, then a free target still runs`, async () => {
+    insertConnection(`zzfree-cnt-${strategy}`, "free");
+    await withPaidCeiling("1", async () => {
+      const calls: string[] = [];
+      const freeModel = `zzfree-cnt-${strategy}/last`;
+      const handler = async (_b: unknown, model: string) => {
+        calls.push(model);
+        return model === freeModel ? Response.json(OK_BODY) : failure(503);
+      };
+      const paidModels = Array.from({ length: 40 }, (_, i) => `zzpaid-${strategy}-${i}/m`);
+      const options = comboOptions([...paidModels, freeModel], handler, {});
+      (options.combo as { strategy: string }).strategy = strategy;
+      const response = await handleComboChat(options as never);
+      assert.equal(response.status, 200, (await response.clone().text()).slice(0, 300));
+      assert.equal(calls.filter((m) => m !== freeModel).length, 1, "one paid dispatch");
+      assert.equal(calls.filter((m) => m === freeModel).length, 1, "the free target ran");
+    });
+  });
+}
 
 // ── mutant-killing tests (challenger 2 survivors, 12-23) ────────────────────────────────────
 
