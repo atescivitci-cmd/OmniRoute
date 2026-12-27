@@ -10,6 +10,7 @@ export const OMNIROUTE_RESPONSE_HEADERS = {
   progress: "X-OmniRoute-Progress",
   provider: "X-OmniRoute-Provider",
   requestId: "X-OmniRoute-Request-Id",
+  servedModel: "X-OmniRoute-Served-Model",
   responseCost: "X-OmniRoute-Response-Cost",
   tokensIn: "X-OmniRoute-Tokens-In",
   tokensOut: "X-OmniRoute-Tokens-Out",

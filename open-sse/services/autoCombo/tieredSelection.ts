@@ -520,8 +520,14 @@ export interface TieredFactors {
   /**
    * Where the speed value came from: the model's own class evidence, the median of the measured
    * candidates of this pool, the model's own any-class record, or neutral. Never the provider.
+   * With ROUTING_BENCH_PROFILE: its equal tests ("bench"), or the median of the tested candidates.
    */
-  speedSource?: "measured" | "pool_class_median" | "own_any_class" | "neutral";
+  speedSource?:
+    "measured" | "pool_class_median" | "own_any_class" | "neutral" | "bench" | "bench_pool_median";
+  /** ROUTING_BENCH_PROFILE only: whether a usable profile ranked this request. */
+  benchStatus?: "active" | "unavailable";
+  /** ROUTING_BENCH_PROFILE only: tested and fit for the tier, untested, or tested and not fit. */
+  benchGroup?: "fit" | "untested" | "unfit";
   /** For an unmeasured model: the estimate the source above gives (raw ms to a successful answer). */
   estimateMs?: number | null;
   /** Effort variants of this base model that were folded into this candidate. */

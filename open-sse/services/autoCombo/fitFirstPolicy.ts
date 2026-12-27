@@ -59,6 +59,17 @@ import type { ProviderCandidate } from "./scoring.ts";
 import { quotaRankingFactor } from "./scoring.ts";
 import { tieredTaskTier } from "../taskAwareRouting.ts";
 import {
+  BENCH_MIN_COVERAGE,
+  BENCH_SPEED_ANCHORS,
+  benchOrder,
+  benchProfileEnabled,
+  benchStanding,
+  loadBenchProfile,
+  UNRATED_QUALITY,
+  type BenchProfile,
+  type BenchStanding,
+} from "./benchProfile.ts";
+import {
   measurementSettings,
   requestHasTools,
   type MeasurementFactors,
@@ -1096,7 +1107,9 @@ function durableEvidenceFactors(note: DurableEvidenceNote): Partial<FitFirstFact
 function collapseEffortVariants(
   candidates: FitFirstCandidate[],
   tier: TaskTier,
-  excluded: FitFirstExclusion[]
+  excluded: FitFirstExclusion[],
+  /** ROUTING_BENCH_PROFILE: only the variants of the best group (fit, untested, not fit) compete. */
+  groupOf: (candidate: FitFirstCandidate) => number = () => 0
 ): FitFirstCandidate[] {
   const groups = new Map<string, FitFirstCandidate[]>();
   for (const candidate of candidates) {
@@ -1113,11 +1126,13 @@ function collapseEffortVariants(
       keep.add(group[0]);
       continue;
     }
+    const best = Math.min(...group.map(groupOf));
+    const from = group.filter((candidate) => groupOf(candidate) === best);
     const chosen =
-      group[
+      from[
         pickEffortVariant(
           tier,
-          group.map((c) => effortVariant(c.model).effort)
+          from.map((c) => effortVariant(c.model).effort)
         )
       ];
     chosen.effortSiblings = group.filter((c) => c !== chosen).map((c) => c.model);
@@ -1226,6 +1241,8 @@ function applySimpleTierExplorationAndEscalation(
     localTier: (provider: string) => number;
     belowFloor: (entry: RankedFitFirstCandidate) => number;
     unproven: (entry: RankedFitFirstCandidate) => number;
+    /** ROUTING_BENCH_PROFILE: tested and fit, untested, not fit (all 0 without it). */
+    benchRank: (entry: RankedFitFirstCandidate) => number;
     /** Exploration only (simple and medium fresh asks); the escalation tail is simple only. */
     explore: boolean;
     escalate: boolean;
@@ -1291,6 +1308,7 @@ function applySimpleTierExplorationAndEscalation(
       (a, b) =>
         localTier(a.candidate.provider) - localTier(b.candidate.provider) ||
         failureAvoidanceTier(a.candidate) - failureAvoidanceTier(b.candidate) ||
+        options.benchRank(a) - options.benchRank(b) ||
         belowFloor(a) - belowFloor(b) ||
         unproven(a) - unproven(b) ||
         (b.factors.tiered?.escalationScore ?? 0) - (a.factors.tiered?.escalationScore ?? 0) ||
@@ -1322,6 +1340,11 @@ export function rankFitFirstFreeCandidates(args: {
   tiered?: TieredSettings;
   /** ROUTING_MODEL_MEASUREMENT settings; read from the process environment when absent. */
   measurement?: MeasurementSettings;
+  /**
+   * ROUTING_BENCH_PROFILE: the equal-test profile. Undefined: read from the environment (off by
+   * default). Null: the ranking without it, whatever the environment says.
+   */
+  benchProfile?: BenchProfile | null;
   /**
    * ROUTING_NO_TRIAL_ON_DEADLINE: the combo promises an answer inside a deadline (deadline-aware
    * routing with a comboTimeoutMs). No trial draw (the evidence-floor exploration or the model
@@ -1360,6 +1383,11 @@ export function rankFitFirstFreeCandidates(args: {
   const tieredConfig = args.tiered ?? tieredSettings();
   const tieredWanted = qualityFirst && tieredConfig.enabled === true;
   const tierInfo = tieredWanted ? tieredTaskTier(args.body) : null;
+  // ROUTING_BENCH_PROFILE (only on top of tiered): speed comes from equal tests, never from usage.
+  const benchWanted =
+    tieredWanted &&
+    (args.benchProfile !== undefined ? args.benchProfile !== null : benchProfileEnabled());
+  let bench = benchWanted ? (args.benchProfile ?? loadBenchProfile()) : null;
   // ROUTING_TOOLS_FROM_CATALOG: an UNKNOWN own-provider tool verdict (null) may be settled by the
   // models.dev catalog rows of the same model id; an explicit false anywhere still excludes.
   const toolsVerified = (candidate: FitFirstCandidate): boolean => {
@@ -1427,7 +1455,31 @@ export function rankFitFirstFreeCandidates(args: {
     });
     return false;
   });
-  if (tierInfo) eligible = collapseEffortVariants(eligible, tierInfo.tier, excluded);
+  const benchBy = new Map<FitFirstCandidate, BenchStanding>();
+  if (bench && tierInfo) {
+    const profile = bench;
+    const standings = new Map(
+      eligible.map((candidate) => [candidate, benchStanding(profile, candidate, tierInfo.tier)])
+    );
+    const collapsed: FitFirstExclusion[] = [];
+    const pool = collapseEffortVariants(eligible, tierInfo.tier, collapsed, (candidate) =>
+      benchOrder(standings.get(candidate))
+    );
+    const tested = pool.filter((candidate) => standings.get(candidate)!.group !== "untested");
+    if (tested.length > 0 && tested.length >= pool.length * BENCH_MIN_COVERAGE) {
+      eligible = pool;
+      excluded.push(...collapsed);
+      for (const candidate of pool) benchBy.set(candidate, standings.get(candidate)!);
+      // Verdicts over a day of traffic are history, and more past successes would lift them. What is
+      // wrong right now (broken now, a recent stall or empty answer) stays.
+      for (const candidate of pool)
+        if (candidate.failureAvoidance?.reason.startsWith("class_"))
+          candidate.failureAvoidance = null;
+    } else bench = null;
+  }
+  if (tierInfo && !bench) eligible = collapseEffortVariants(eligible, tierInfo.tier, excluded);
+  const benchRank = (entry: { candidate: FitFirstCandidate }) =>
+    benchOrder(benchBy.get(entry.candidate));
   const requestClass = fair.classEvidence && !qualityFirst ? deriveRequestClass(args.body) : null;
   const classPool = requestClass
     ? eligible.find((candidate) => candidate.classEvidencePool)?.classEvidencePool
@@ -1539,6 +1591,14 @@ export function rankFitFirstFreeCandidates(args: {
           }
         }
       }
+      // Not on the leaderboard, but it passed the same tests as everyone: it competes at one
+      // fixed quality.
+      if (quality.source.startsWith("neutral") && benchBy.get(candidate)?.group === "fit")
+        quality = {
+          ...quality,
+          score: UNRATED_QUALITY,
+          source: "equal_tests_passed",
+        };
       qualityByCandidate.set(candidate, quality);
     }
     const measured = [...qualityByCandidate.values()]
@@ -1579,7 +1639,11 @@ export function rankFitFirstFreeCandidates(args: {
       excluded.push({
         provider: candidate.provider,
         model: candidate.model,
-        reason: "no_quality_key",
+        reason: !bench
+          ? "no_quality_key"
+          : benchBy.get(candidate)?.group === "unfit"
+            ? "failed_equal_tests"
+            : "not_benchmarked",
         provenance: candidate.provenance,
       });
       return false;
@@ -1607,6 +1671,10 @@ export function rankFitFirstFreeCandidates(args: {
         evidence.samples,
         minSamples
       );
+    // Equal tests: same number of answers behind every value, so there is nothing to shrink.
+    const testedPool = eligible.flatMap((candidate) => benchBy.get(candidate)?.expectedMs ?? []);
+    const anchors = BENCH_SPEED_ANCHORS[tier];
+    const benchSpeed = (ms: number) => anchoredSpeed(ms, anchors.fastMs, anchors.slowMs);
     const measuredPool = eligible.filter((candidate) => candidate.speedEvidence);
     const poolMedian = (values: number[]) => {
       const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
@@ -1614,25 +1682,39 @@ export function rankFitFirstFreeCandidates(args: {
       const mid = Math.floor(sorted.length / 2);
       return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
     };
-    const poolSpeed = poolMedian(measuredPool.map((c) => measuredSpeed(c.speedEvidence!)));
-    const poolEstimate = poolMedian(measuredPool.map((c) => c.speedEvidence!.expectedMs));
+    const poolSpeed = bench
+      ? poolMedian(testedPool.map(benchSpeed))
+      : poolMedian(measuredPool.map((c) => measuredSpeed(c.speedEvidence!)));
+    const poolEstimate = bench
+      ? poolMedian(testedPool)
+      : poolMedian(measuredPool.map((c) => c.speedEvidence!.expectedMs));
     eligible.forEach((candidate) => {
       const quality = qualityByCandidate.get(candidate)!;
       const qualityNorm = normalizeQuality(quality.score, measuredBest);
-      const speed = candidate.speedEvidence ?? null;
+      // With a profile the usage record is not read at all: not as a value, a cap or a tie.
+      const speed = bench ? null : (candidate.speedEvidence ?? null);
+      const testedMs = benchBy.get(candidate)?.expectedMs ?? undefined;
       // Every model competes on its OWN speed record; a provider never lends or lowers a model's
       // speed. Unmeasured: the median of the measured candidates of this pool (the same starting
       // point for every unmeasured model), else neutral. Never the ~11 s anchor midpoint while the
       // pool has measured candidates: that made the most-measured incumbent win by default.
       let speedSource: TieredFactors["speedSource"] = speed
         ? "measured"
-        : poolSpeed !== null
-          ? "pool_class_median"
-          : "neutral";
-      let speedNorm = speed ? measuredSpeed(speed) : (poolSpeed ?? 0.5);
+        : testedMs !== undefined
+          ? "bench"
+          : poolSpeed !== null
+            ? bench
+              ? "bench_pool_median"
+              : "pool_class_median"
+            : "neutral";
+      let speedNorm = speed
+        ? measuredSpeed(speed)
+        : testedMs !== undefined
+          ? benchSpeed(testedMs)
+          : (poolSpeed ?? 0.5);
       // An unmeasured model already known to be slower in other classes never gets a faster
       // estimate than its own record (a 13 s tool-turn model is not assumed fast for a greeting).
-      const ownAnyClass = speed ? null : (candidate.anyClassSpeedEvidence ?? null);
+      const ownAnyClass = speed || bench ? null : (candidate.anyClassSpeedEvidence ?? null);
       if (ownAnyClass && measuredSpeed(ownAnyClass) < speedNorm) {
         speedNorm = measuredSpeed(ownAnyClass);
         speedSource = "own_any_class";
@@ -1640,34 +1722,43 @@ export function rankFitFirstFreeCandidates(args: {
       const round = (value: number) => Math.round(value * 1000) / 1000;
       const finiteOrNull = (value: number | null | undefined) =>
         typeof value === "number" && Number.isFinite(value) ? value : null;
-      const estimateMs = speed
-        ? null
-        : speedSource === "own_any_class"
-          ? finiteOrNull(ownAnyClass!.expectedMs)
-          : finiteOrNull(poolEstimate);
+      const estimateMs =
+        speed || testedMs !== undefined
+          ? null
+          : speedSource === "own_any_class"
+            ? finiteOrNull(ownAnyClass!.expectedMs)
+            : finiteOrNull(poolEstimate);
       const factors: TieredFactors = {
         tier,
         ...(tierInfo && { tierReasons: tierInfo.reasons }),
         weights: TIER_WEIGHTS[tier],
         qualityNorm: round(qualityNorm),
         speedNorm: round(speedNorm),
-        expectedMs: speed ? finiteOrNull(speed.expectedMs) : null,
+        expectedMs: speed
+          ? finiteOrNull(speed.expectedMs)
+          : testedMs === undefined
+            ? null
+            : finiteOrNull(Math.round(testedMs)),
         normalizedMs: speed ? finiteOrNull(speed.normalizedMs) : null,
         successRate: speed ? speed.successRate : null,
-        speedSamples: speed ? speed.samples : 0,
+        speedSamples: speed ? speed.samples : testedMs !== undefined ? bench!.tests[tier] : 0,
+        ...(bench && { benchGroup: benchBy.get(candidate)!.group }),
         speedScope: speed ? speed.scope : null,
-        priorMs: finiteOrNull(candidate.speedPriorMs),
+        priorMs: bench ? null : finiteOrNull(candidate.speedPriorMs),
         speedSource,
+        ...(benchWanted && { benchStatus: bench ? ("active" as const) : ("unavailable" as const) }),
         estimateMs: estimateMs === null ? null : Math.round(estimateMs),
         ...(candidate.effortSiblings?.length && {
           effortVariantsCollapsed: candidate.effortSiblings.length,
         }),
         ...(tier === "simple" && {
           qualityFloor: tieredConfig.simpleQualityFloor,
-          // No quality data never clears the floor: unknown is not proven good enough.
+          // No quality data never clears the floor: unknown is not proven good enough. Passing the
+          // equal simple tests IS that proof.
           belowFloor:
-            quality.source.startsWith("neutral") ||
-            quality.score < tieredConfig.simpleQualityFloor - 1e-9,
+            benchBy.get(candidate)?.group !== "fit" &&
+            (quality.source.startsWith("neutral") ||
+              quality.score < tieredConfig.simpleQualityFloor - 1e-9),
           escalationScore: round(tieredScore("medium", qualityNorm, speedNorm)),
         }),
       };
@@ -1810,6 +1901,7 @@ export function rankFitFirstFreeCandidates(args: {
           // then the tiered score and the provider-spread conversation hash. No local-last or
           // free-first tier: every provider competes on the same score (DEL-10).
           failureAvoidanceTier(a.candidate) - failureAvoidanceTier(b.candidate) ||
+          benchRank(a) - benchRank(b) ||
           belowFloor(a) - belowFloor(b) ||
           unproven(a) - unproven(b) ||
           b.factors.score - a.factors.score ||
@@ -1851,6 +1943,7 @@ export function rankFitFirstFreeCandidates(args: {
         entry.factors.score >= floor &&
         !unproven(entry) &&
         !belowFloor(entry) &&
+        benchRank(entry) === benchRank(ranked[0]) &&
         failureAvoidanceTier(entry.candidate) === 0
     );
     const memberSet = new Set(members);
@@ -1866,7 +1959,8 @@ export function rankFitFirstFreeCandidates(args: {
     // band keeps the hash order, so two different metrics are never compared. Ties keep the hash
     // order (stable sort over the hash-ordered list). A conversation WITH a prior is not touched.
     let bandOrder: "hash" | "first_text" = "hash";
-    if (fair.qualityBandFirstText === true && !prior && members.length > 1) {
+    // First-text times come from usage too, so a profile leaves the band to the neutral draw.
+    if (fair.qualityBandFirstText === true && !bench && !prior && members.length > 1) {
       const timed = members.map((entry) => entry.candidate.firstTextEvidence ?? null);
       if (timed.every((e) => e !== null && e.samples >= FIRST_TEXT_MIN_SAMPLES)) {
         const order = new Map(members.map((entry, index) => [entry, index]));
@@ -1907,7 +2001,9 @@ export function rankFitFirstFreeCandidates(args: {
   const freshAsk = !tierInfo?.continuation;
   if (tiered && tier !== "complex" && ranked.length > 1) {
     applySimpleTierExplorationAndEscalation(ranked, {
-      explore: freshAsk && tieredConfig.evidenceFloor === true && args.deadlineBound !== true,
+      // No try-outs on user requests with a profile: a model earns its record in the equal tests.
+      explore:
+        !bench && freshAsk && tieredConfig.evidenceFloor === true && args.deadlineBound !== true,
       escalate: tier === "simple",
       exploreQualityFloor: tieredConfig.simpleQualityFloor,
       share: tieredConfig.explorationShare,
@@ -1921,6 +2017,7 @@ export function rankFitFirstFreeCandidates(args: {
       localTier: localTierOf,
       belowFloor,
       unproven,
+      benchRank,
     });
   }
 
@@ -1956,7 +2053,12 @@ export function rankFitFirstFreeCandidates(args: {
       v3ShadowRuntime().observe({
         entries: ranked.map((entry) => ({
           key: v3ShadowKey(entry.candidate),
-          group: [failureAvoidanceTier(entry.candidate), belowFloor(entry), unproven(entry)],
+          group: [
+            failureAvoidanceTier(entry.candidate),
+            benchRank(entry),
+            belowFloor(entry),
+            unproven(entry),
+          ],
           score: entry.factors.score,
           tieBreaker: entry.tieBreaker,
         })),
