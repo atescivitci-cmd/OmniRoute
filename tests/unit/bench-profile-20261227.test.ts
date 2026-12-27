@@ -810,6 +810,9 @@ test("runner: what one HTTP answer means", async () => {
   assert.equal(await kind(from("claude", "claude-opus-5-low")), "substituted", "another effort");
   const cut = { choices: [{ message: { content: "Answer: 43" }, finish_reason: "length" }] };
   assert.equal(await kind(reply(200, cut)), "failed", "cut off at the budget");
+  const spent = (completion_tokens: number) => ({ ...answer("hi"), usage: { completion_tokens } });
+  assert.equal(await kind(reply(200, spent(MAX_TOKENS))), "failed", "budget used up, says stop");
+  assert.equal(await kind(reply(200, spent(MAX_TOKENS - 1))), "answered");
   // A sibling of the family answered: the gateway keeps the asked id and names the real one apart.
   const sibling = reply(200, answer("hi"), {
     "X-OmniRoute-Provider": "claude",

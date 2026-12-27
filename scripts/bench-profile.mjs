@@ -287,7 +287,9 @@ export async function askOnce({
     const choice = body?.choices?.[0];
     const text = typeof choice?.message?.content === "string" ? choice.message.content.trim() : "";
     // Cut off at the answer budget is not an answer: neither right nor a time to compare.
-    const capped = choice?.finish_reason === "length";
+    // The token count is read too: some routes report "stop" for it, or do not pass the budget on.
+    const capped =
+      choice?.finish_reason === "length" || body?.usage?.completion_tokens >= MAX_TOKENS;
     return { kind: text && !capped ? "answered" : "failed", ms, text, capped };
   } catch (error) {
     // The time limit is the same for everyone: running into it is a failed test.
