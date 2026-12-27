@@ -5720,6 +5720,10 @@ async function handleChatCoreRequest({
       compressionResponseMeta,
       comboStrategy,
     });
+    // The body and X-OmniRoute-Model keep the asked model when a sibling of its family answered. Say
+    // which one it was, so that a test of one model is never credited with another one's answer.
+    if (currentModel !== effectiveModel)
+      responseHeaders[OMNIROUTE_RESPONSE_HEADERS.servedModel] = currentModel;
     const qualityScope = qualityContract(body);
     if (qualityScope && apiKeyInfo?.id && comboName && provider && model && pendingConnId) {
       try {
