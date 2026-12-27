@@ -425,6 +425,37 @@ test("a pool with only unrated models is ranked by its tests, not by its history
   assert.deepEqual(order(await rank([GROK, LOCAL], SIMPLE)), [LOCAL, GROK]);
 });
 
+test("no rating and no passed test set anywhere in the pool: exactly the ranking without the profile", async () => {
+  clearRows();
+  const [LOW, HIGH] = ["xai/unlisted-model-low", "xai/unlisted-model-high"];
+  const ids = [LOW, HIGH, LOCAL];
+  used(LOW, 900, 40);
+  used(LOCAL, 4000, 40);
+  // History the profile would otherwise clear, and a variant it would otherwise prefer.
+  const patch = (candidate: Record<string, unknown>) => {
+    if (candidate.provider === "ollama-local")
+      candidate.failureAvoidance = { tier: 1, reason: "class_unreliable" };
+  };
+  const failing = profileText({ [LOW]: every(500, 2), [LOCAL]: every(500, 2) });
+  for (const body of Object.values(TIERS)) {
+    useProfile(null);
+    const off = await rank(ids, body, "k", { patch });
+    useProfile(failing);
+    const on = await rank(ids, body, "k", { patch });
+    assert.deepEqual(order(on), order(off));
+    assert.deepEqual(scores(on), scores(off));
+    assert.deepEqual(excluded(on), excluded(off));
+    assert.deepEqual(
+      on.ranked.map((entry) => entry.factors.failureAvoidance?.reason),
+      off.ranked.map((entry) => entry.factors.failureAvoidance?.reason)
+    );
+  }
+  // One rated candidate is enough: then the failing ones go behind it.
+  useProfile(profileText({ [LOW]: every(500, 2), [LOCAL]: every(500, 2), [OPUS]: every(9000, 3) }));
+  const rated = await rank([...ids, OPUS], SIMPLE);
+  assert.equal(rated.ranked[0].factors.tiered?.benchStatus, "active");
+});
+
 test("another effort or thinking variant is untested until it is tested itself", () => {
   const parsed = parseBenchProfile(
     profileText({
@@ -667,6 +698,43 @@ test("runner: the call cap counts every request and keeps what was finished", as
   assert.equal((profile.models["p/a"].tiers.simple as unknown as { cut_off: number }).cut_off, 1);
 });
 
+test("runner: cut-off answers are neither right nor timed, and stay counted", async () => {
+  const { runBench, normalizeModels, askOnce, PACK } = await runner();
+  const n = PACK.simple.length;
+  let calls = 0;
+  const profile = (await runBench(normalizeModels([{ id: "p/a", tiers: ["simple"] }]), {
+    wait: async () => {},
+    ask: async ({ model, prompt }: Question) => {
+      calls++;
+      const finish_reason = calls % 2 ? "length" : "stop"; // the warm-up is call 1
+      const body = { choices: [{ message: { content: "Canberra" }, finish_reason }] };
+      return askOnce({
+        url: "http://x",
+        key: "k",
+        model,
+        prompt,
+        timeoutMs: 5000,
+        canonical: undefined,
+        fetchImpl: async () => new Response(JSON.stringify(body)),
+      });
+    },
+  })) as unknown as Written;
+  const { ok, cut_off } = profile.models["p/a"].tiers.simple as Cell & { cut_off: number };
+  assert.deepEqual([ok, cut_off], [n / 2, n / 2]);
+});
+
+test("runner: a result recovered in the retry pass is saved at once", async () => {
+  const { runBench, normalizeModels } = await runner();
+  const saved: string[][] = [];
+  let retrying = false;
+  await runBench(normalizeModels(["p/a", "p/b"].map((id) => ({ id, tiers: ["simple"] }))), {
+    wait: async (ms: number) => void (retrying ||= ms === 60_000),
+    save: (partial: unknown) => void saved.push(Object.keys((partial as Written).models)),
+    ask: async () => (retrying ? { kind: "answered", ms: 5, text: "x" } : { kind: "busy", ms: 1 }),
+  });
+  assert.deepEqual(saved, [[], [], ["p/a"], ["p/a", "p/b"]]);
+});
+
 test("runner: an existing file is extended, and only with results of the same questions", async () => {
   const { runBench, normalizeModels } = await runner();
   const run = async (ids: string[], ms: number, kind: string, previous: unknown, day: number) =>
@@ -738,6 +806,10 @@ test("runner: what one HTTP answer means", async () => {
   assert.equal(await kind(from("claude", "claude-opus-5")), "answered");
   assert.equal(await kind(from("github", "claude-opus-5")), "substituted");
   assert.equal(await kind(from("claude", "claude-opus-5-5")), "substituted");
+  assert.equal(await kind(from("claude", "claude-opus-5-high")), "answered");
+  assert.equal(await kind(from("claude", "claude-opus-5-low")), "substituted", "another effort");
+  const cut = { choices: [{ message: { content: "Answer: 43" }, finish_reason: "length" }] };
+  assert.equal(await kind(reply(200, cut)), "failed", "cut off at the budget");
   // A sibling of the family answered: the gateway keeps the asked id and names the real one apart.
   const sibling = reply(200, answer("hi"), {
     "X-OmniRoute-Provider": "claude",
