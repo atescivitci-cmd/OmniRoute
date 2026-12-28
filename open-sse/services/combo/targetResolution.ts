@@ -57,6 +57,9 @@ import {
   resolveWeightedTargets,
 } from "./comboStructure.ts";
 import { applyContextRequirements } from "./contextRequirements.ts";
+import { demoteKnownTooSmall } from "./learnedRequestSizeLimit.ts";
+import { providerCarriesServerSafeguards } from "./safeguardsFilter.ts";
+import { hasServerSafeguards } from "../../handlers/chatCore/claudeServerSafeguards.ts";
 import {
   demoteAvoidedTargets,
   getAvoidedModels,
@@ -136,6 +139,8 @@ export interface ResolveComboTargetPipelineDeps {
 
 export interface ResolvedComboTargetPipeline {
   orderedTargets: ResolvedComboTarget[];
+  /** The first target before the request-size step moved any (combo/learnedRequestSizeLimit.ts). */
+  leadBeforeSizeDemotion?: ResolvedComboTarget;
   /** Sticky-weighted target limit — the attempt loop records sticky success with it. */
   stickyWeightedLimit: number;
   /** Maps an attempted target back to its weighted step key (sticky-weighted write-back). */
@@ -874,6 +879,32 @@ export async function resolveComboTargetPipeline(
     );
   }
 
+  // LEARNED_REQUEST_SIZE_LIMIT_V1: a target that already refused a request this big goes behind the
+  // others. Last, so stickiness and affinity cannot bring it back. On a safeguards request it only
+  // moves among the targets that carry them, or among those that do not (combo/safeguardsFilter.ts).
+  const leadBeforeSizeDemotion = orderedTargets[0];
+  if (strategy === "auto") {
+    const sized = demoteKnownTooSmall(
+      orderedTargets,
+      body,
+      hasServerSafeguards(body)
+        ? (target) => providerCarriesServerSafeguards(target.provider)
+        : undefined
+    );
+    orderedTargets = sized.targets;
+    if (sized.tooSmall.length > 0) {
+      log.info(
+        "COMBO",
+        JSON.stringify({
+          event: "request_size_demotion",
+          combo: combo.name,
+          demoted: sized.tooSmall.map((target) => target.modelStr),
+          first: orderedTargets[0]?.modelStr,
+        })
+      );
+    }
+  }
+
   // Parallel pre-screen: check provider profiles and model availability for all targets
   // Only runs for priority strategy where sequential checking causes latency
   const preScreenMap =
@@ -885,6 +916,7 @@ export async function resolveComboTargetPipeline(
 
   return {
     orderedTargets,
+    leadBeforeSizeDemotion,
     stickyWeightedLimit,
     getWeightedStepKeyForTarget,
     sticky: continuity.sticky,

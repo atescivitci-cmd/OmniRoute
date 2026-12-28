@@ -25,6 +25,7 @@ import { handleFusionChat, type FusionTuning } from "../fusion.ts";
 import { parseModel } from "../model.ts";
 import { hasServerSafeguards } from "../../handlers/chatCore/claudeServerSafeguards.ts";
 import { providerCarriesServerSafeguards } from "./safeguardsFilter.ts";
+import { isModelKnownTooSmall } from "./learnedRequestSizeLimit.ts";
 import { handlePipelineChat, type PipelineStep } from "../pipeline.ts";
 import {
   classifyToolContinuation,
@@ -476,6 +477,17 @@ export async function tryPinnedModelDispatch(args: {
       );
       return null;
     }
+  }
+  // LEARNED_REQUEST_SIZE_LIMIT_V1: a conversation can outgrow the model it started on. State held
+  // at the provider keeps its pin, as above. Only for `auto`: its ranking judges every account
+  // and keeps the safeguards rule, while another strategy would just take its next listed target.
+  if (
+    combo.strategy === "auto" &&
+    isModelKnownTooSmall(pinnedModel, body) &&
+    !inspectReplayInput(body).stateBound
+  ) {
+    receipt("request_too_large_for_pin", { pinEligible: false, fallback: "normal_strategy" });
+    return null;
   }
   // The pin is read from session_model_history (a PRIOR turn) and may name a
   // model that has since been removed from this combo, or a provider whose
