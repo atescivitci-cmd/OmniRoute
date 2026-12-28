@@ -23,10 +23,15 @@
  *     model never passes a proven one ("variety only when proven").
  *   - good enough for a simple ask: passing the simple tests answers that directly, so the rating
  *     floor of the simple tier is not asked again of a model that passed.
- *   - quality of a model the leaderboard does not list: UNRATED_QUALITY once it is fit. It can win on
- *     speed where speed counts most and stays far behind the leaders on complex work. A pass rate is
- *     NOT converted to a leaderboard score: on the data at hand (V3, 2026-12-18) the two do not even
- *     correlate positively. Unrated and not fit: excluded, as without the profile.
+ *   - quality (testedQuality): the share of the tier's tests answered correctly, with the public
+ *     leaderboard as a second opinion that counts like LEADERBOARD_WEIGHT_TESTS more tests. The
+ *     leaderboard is people voting for the answer they like better, so it enters as what a rating gap
+ *     means: how often people still prefer this model to the pool's best. The ranking without the
+ *     profile gives no credit at all from 0.2 score points down, about 240 to 300 rating points,
+ *     where people still prefer the lower model one time in five: that ruler, not our tests, kept
+ *     medium work on the leaderboard's favourites (2026-12-28).
+ *   - a model the leaderboard does not list is entered there at UNRATED_QUALITY once it is fit.
+ *     Unrated and not fit: excluded, as without the profile.
  *   - an id is matched exactly (after provider aliases) or by an explicit alias. Another effort or
  *     thinking variant is another way to run the model with another speed, so it is untested until
  *     it is tested itself.
@@ -64,6 +69,15 @@ export const BENCH_MIN_PASS_SHARE = 0.8;
 export const BENCH_MIN_COVERAGE = 0.5;
 /** Quality of a fit model without a leaderboard rating: what the simple floor asks by default. */
 export const UNRATED_QUALITY = 0.83;
+/**
+ * How many tests the leaderboard's opinion counts as. Same n / (n + 10) as the speed evidence
+ * (tieredSelection SPEED_MIN_SAMPLES): with 10 tests both count half, with 40 tests ours count 80 %.
+ * Ten right out of ten still leaves a true rate of 74 % possible (95 % confidence), so ten tests
+ * alone must not decide what is good enough for complex work.
+ */
+export const LEADERBOARD_WEIGHT_TESTS = 10;
+/** Rating points per whole score point when the leaderboard table cannot say (its scale is 1,216+). */
+export const DEFAULT_RATING_PER_SCORE_POINT = 1_216;
 /** An older profile stays in use (it is still equal for everyone) and logs a warning. */
 export const BENCH_STALE_MS = 14 * 24 * 3_600_000;
 export const BENCH_RECHECK_MS = 60_000;
@@ -90,9 +104,10 @@ export interface BenchProfile {
 }
 export type BenchParse = { ok: true; profile: BenchProfile } | { ok: false; reason: string };
 
-/** One candidate's standing in one tier. `expectedMs` only when tested. */
-export type BenchStanding =
-  { group: "fit" | "unfit"; expectedMs: number } | { group: "untested"; expectedMs: null };
+/** One candidate's standing in one tier. `expectedMs` only when tested; untested: 0 of 0 tests. */
+export type BenchStanding = { n: number; passed: number } & (
+  { group: "fit" | "unfit"; expectedMs: number } | { group: "untested"; expectedMs: null }
+);
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -206,11 +221,33 @@ export function benchStanding(
   tier: TaskTier
 ): BenchStanding {
   const cell = profile.resolve(candidate.provider, candidate.model)?.[tier];
-  if (!cell || cell.n !== profile.tests[tier]) return { group: "untested", expectedMs: null };
+  if (!cell || cell.n !== profile.tests[tier])
+    return { group: "untested", expectedMs: null, n: 0, passed: 0 };
   return {
+    n: cell.n,
+    passed: cell.passed,
     group: cell.passed / cell.n >= BENCH_MIN_PASS_SHARE - 1e-9 ? "fit" : "unfit",
     expectedMs: cell.ok === 0 ? Number.POSITIVE_INFINITY : cell.p50Ms / (cell.ok / cell.n),
   };
+}
+
+/**
+ * Quality credit in [0, 1] while a profile ranks: tests passed, plus the leaderboard's opinion.
+ * `score` and `bestScore` are leaderboard scores; `ratingPerPoint` turns their gap into rating points.
+ */
+export function testedQuality(
+  standing: { n: number; passed: number },
+  score: number,
+  bestScore: number,
+  ratingPerPoint: number
+): number {
+  const gap = Math.max(0, bestScore - score) * ratingPerPoint;
+  // Twice the share of votes it gets against the best: 1 for the best itself.
+  const preferred = 2 / (1 + 10 ** (gap / 400));
+  return (
+    (standing.passed + LEADERBOARD_WEIGHT_TESTS * preferred) /
+    (standing.n + LEADERBOARD_WEIGHT_TESTS)
+  );
 }
 
 export const benchOrder = (standing: BenchStanding | undefined): number =>

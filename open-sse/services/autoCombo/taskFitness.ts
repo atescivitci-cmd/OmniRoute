@@ -31,6 +31,7 @@ import {
   getBenchmarkModelId,
   getModelIntelligenceBySource,
   getQualityScoreByKeys,
+  getRatingPerScorePoint,
   setUserFitnessOverrideEntry,
   deleteUserFitnessOverrideEntry,
 } from "../../../src/lib/db/modelIntelligence.ts";
@@ -325,6 +326,15 @@ export function getTaskQualityWithSource(
   const value = resolveTaskQuality(provider, model, category, taskType);
   _qualityCache.set(cacheKey, { at: now, value });
   return value;
+}
+
+/** Rating points per score point of the leaderboard category a task reads (null: not known). */
+export function leaderboardRatingScale(taskType: string): number | null {
+  try {
+    return getRatingPerScorePoint(qualityCategoryForTask(taskType), QUALITY_SCORE_SOURCE);
+  } catch {
+    return null; // the quality lookup itself reports a broken table
+  }
 }
 
 function resolveTaskQuality(

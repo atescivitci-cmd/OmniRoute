@@ -593,9 +593,18 @@ test("the profile is validated as a whole", () => {
   assert.ok(parsed.ok === true);
   const standing = (tier: "simple" | "medium" | "complex") =>
     benchStanding(parsed.profile, { provider: "claude", model: "claude-opus-5" }, tier);
-  assert.deepEqual(standing("simple"), { group: "unfit", expectedMs: 2000 }, "half answered");
-  assert.deepEqual(standing("medium"), { group: "untested", expectedMs: null });
-  assert.deepEqual(standing("complex"), { group: "unfit", expectedMs: Number.POSITIVE_INFINITY });
+  assert.deepEqual(
+    standing("simple"),
+    { group: "unfit", expectedMs: 2000, n: 10, passed: 5 },
+    "half answered"
+  );
+  assert.deepEqual(standing("medium"), { group: "untested", expectedMs: null, n: 0, passed: 0 });
+  assert.deepEqual(standing("complex"), {
+    group: "unfit",
+    expectedMs: Number.POSITIVE_INFINITY,
+    n: 10,
+    passed: 0,
+  });
 });
 
 test("the file is re-read when it changes, and an old one stays in use with a warning", () => {

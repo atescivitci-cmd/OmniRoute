@@ -277,9 +277,11 @@ import {
   tieredSettings,
   type SpeedEvidence,
 } from "./autoCombo/tieredSelection.ts";
+import { benchProfileEnabled, loadBenchProfile } from "./autoCombo/benchProfile.ts";
 import {
   CLASS_EVIDENCE_WINDOW_MS,
   computeFailureAvoidance,
+  computeNotAnswering,
   type FailureAvoidance,
 } from "./autoCombo/failureEvidence.ts";
 import {
@@ -645,6 +647,14 @@ export async function buildAutoCandidates(
       classStallerDemotion: fairSettings.classStallerDemotion,
       classSlowTextDemotion: fairSettings.classSlowTextDemotion,
     });
+    // ROUTING_BENCH_PROFILE: a model whose latest real requests all went unanswered waits, longer
+    // each round. A passing connection test does not lift it, an answer does.
+    if (benchProfileEnabled() && loadBenchProfile())
+      for (const [key, verdict] of computeNotAnswering(evidenceRows, {
+        requestClass: evidenceOptions.requestClass ?? null,
+        excludeRoutingCanary: canaryNotEvidence,
+      }))
+        failureAvoidance.set(key, verdict);
   } catch (err) {
     if (fairSettings.qualityFirst) recentRealFailures = new Map();
     console.error(

@@ -12,7 +12,9 @@
  *     &where="category"='<category>'&offset=<n>&length=100
  *   No orderby: rows come in the dataset's own row order (row_idx), which is fixed for a snapshot,
  *   so pages cannot shuffle tied ranks between requests (a two-column orderby is rejected by the
- *   API). The sync checks that row_idx strictly increases and that no model name repeats.
+ *   API). The sync checks that row_idx strictly increases. A name listed twice with different
+ *   ratings is an upstream double entry (2026-12-24: "Qwen3.8-27B" with 559 and 40,955 votes): the
+ *   entry with more votes counts. The same row twice is still refused.
  *   Response: { features, rows: [{ row_idx, row, truncated_cells }], num_rows_total,
  *               num_rows_per_page, partial }
  *   row fields used: model_name (display name, e.g. "Claude Opus 4.7", "GPT-5.6 Sol (xHigh)"),
@@ -394,7 +396,7 @@ export async function fetchLeaderboardPage(
 export async function fetchLeaderboardCategory(
   category: string,
   fetchImpl: FetchLike = fetch as unknown as FetchLike,
-  options: PageFetchOptions = {}
+  options: PageFetchOptions & { onTotal?: (category: string, total: number) => void } = {}
 ): Promise<LeaderboardRow[]> {
   const rows: LeaderboardRow[] = [];
   let total = Infinity;
@@ -404,13 +406,14 @@ export async function fetchLeaderboardCategory(
     if (parsed.rows.length === 0) break;
     rows.push(...parsed.rows);
   }
-  const names = new Set<string>();
+  const byName = new Map<string, LeaderboardRow>();
   let lastIdx = -1;
   for (const row of rows) {
-    if (names.has(row.modelName)) {
+    const twin = byName.get(row.modelName);
+    if (twin && twin.rating === row.rating && twin.voteCount === row.voteCount) {
       throw new Error(`LMArena leaderboard "${category}" repeats "${row.modelName}" across pages`);
     }
-    names.add(row.modelName);
+    if (!twin || row.voteCount > twin.voteCount) byName.set(row.modelName, row);
     if (row.rowIdx !== undefined) {
       if (row.rowIdx <= lastIdx) {
         throw new Error(`LMArena leaderboard "${category}" pages are out of row order`);
@@ -430,13 +433,14 @@ export async function fetchLeaderboardCategory(
       `LMArena leaderboard "${category}" mixes publish dates ${[...dates].join(", ")}`
     );
   }
-  return rows;
+  options.onTotal?.(category, total);
+  return rows.filter((row) => byName.get(row.modelName) === row);
 }
 
 /** Every category of the plan, or an error: a sync never replaces data with a partial snapshot. */
 export async function fetchQualityLeaderboards(
   fetchImpl: FetchLike = fetch as unknown as FetchLike,
-  options: PageFetchOptions = {}
+  options: Parameters<typeof fetchLeaderboardCategory>[2] = {}
 ): Promise<LeaderboardSnapshot> {
   const snapshot: LeaderboardSnapshot = {};
   // Sequential on purpose: anonymous Hugging Face access is rate limited.
@@ -619,7 +623,14 @@ export async function syncQualityScores(
         unchanged: true,
       };
     }
-    const snapshot = await fetchQualityLeaderboards(options.fetchImpl, pageOptions);
+    // Upstream's own row count: a name listed twice is stored once, so the rows kept can be fewer.
+    let overallTotal: number | null = null;
+    const snapshot = await fetchQualityLeaderboards(options.fetchImpl, {
+      ...pageOptions,
+      onTotal: (category, total) => {
+        if (category === QUALITY_CATEGORY_PLAN[0].category) overallTotal = total;
+      },
+    });
     const entries = transformQualitySnapshot(snapshot);
     if (entries.length === 0) throw new Error("LMArena snapshot produced no quality rows");
     const current = stored.rows;
@@ -637,7 +648,7 @@ export async function syncQualityScores(
       lastError = null;
       consecutiveFailures = 0;
       leaderboardPublishDate = publishDate;
-      overallRowTotal = snapshot[QUALITY_CATEGORY_PLAN[0].category]?.length ?? null;
+      overallRowTotal = overallTotal;
       persistState();
     }
     console.log(
