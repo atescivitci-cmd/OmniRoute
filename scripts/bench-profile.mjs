@@ -219,23 +219,32 @@ export const plannedCalls = (specs, pack = PACK) =>
 const BUSY = new Set([429, 503, 529]);
 const NO_ACCESS = new Set([401, 402, 403, 404]);
 
-const plainModel = (model) =>
-  model
+/** A model id without provider, decorations and release date, and the effort it names, if any. */
+const modelParts = (model) => {
+  const plain = model
     .toLowerCase()
     .replaceAll(".", "-")
     .split("/")
     .at(-1)
-    .replace(/@.*$|__tier_\w+$|\[[^\]]*\]$/g, "")
-    .replace(/-(?:none|minimal|low|medium|high|xhigh|max|ultra)$/, "")
-    .replace(/-(?:latest|preview|\d{4,}|\d{4}-\d{2}-\d{2})$/, "");
+    .replace(/@.*$|__tier_\w+$|\[[^\]]*\]$/g, "");
+  const [, base, effort = null] = plain.match(
+    /^(.*?)(?:-(none|minimal|low|medium|high|xhigh|max|ultra))?$/
+  );
+  return { base: base.replace(/-(?:latest|preview|\d{4,}|\d{4}-\d{2}-\d{2})$/, ""), effort };
+};
 /**
  * Did the model that was asked give the answer? The gateway names both parts in its headers; the body's
  * model is the fallback. Nothing named: nothing to compare. `canonical` resolves provider aliases.
+ * Another effort is another way to run the model, so a different one named is not this model. A name
+ * without any effort is accepted: for some providers the gateway turns the suffix into a setting and
+ * names the base model.
  */
 export function answeredBy(asked, served, canonical = (provider) => provider.toLowerCase()) {
   const provider = asked.slice(0, asked.indexOf("/"));
   if (served.provider && canonical(served.provider) !== canonical(provider)) return false;
-  return !served.model || plainModel(served.model) === plainModel(asked);
+  if (!served.model) return true;
+  const [want, got] = [modelParts(asked), modelParts(served.model)];
+  return want.base === got.base && (got.effort === null || got.effort === want.effort);
 }
 
 export async function askOnce({
@@ -277,12 +286,11 @@ export async function askOnce({
       return { kind: "substituted", ms, by: `${provider ?? "?"}/${sibling ?? served.model}` };
     const choice = body?.choices?.[0];
     const text = typeof choice?.message?.content === "string" ? choice.message.content.trim() : "";
-    return {
-      kind: text ? "answered" : "failed",
-      ms,
-      text,
-      capped: choice?.finish_reason === "length",
-    };
+    // Cut off at the answer budget is not an answer: neither right nor a time to compare.
+    // The token count is read too: some routes report "stop" for it, or do not pass the budget on.
+    const capped =
+      choice?.finish_reason === "length" || body?.usage?.completion_tokens >= MAX_TOKENS;
+    return { kind: text && !capped ? "answered" : "failed", ms, text, capped };
   } catch (error) {
     // The time limit is the same for everyone: running into it is a failed test.
     return { kind: error?.name === "TimeoutError" ? "failed" : "busy", ms: now() - started };
@@ -390,7 +398,10 @@ export async function runBench(specs, options) {
   }
   const busy = cells.filter((cell) => cell.rows.some((row) => row.answer?.kind === "busy"));
   if (busy.length && calls < maxCalls) await wait(60_000);
-  for (const cell of busy) await take(cell);
+  for (const cell of busy) {
+    await take(cell);
+    options.save?.(finish());
+  }
 
   const missing = cells.filter((cell) => !cell.rows.every(isResult));
   if (missing.length)

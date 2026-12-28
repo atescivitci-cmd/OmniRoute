@@ -1455,6 +1455,26 @@ export function rankFitFirstFreeCandidates(args: {
     });
     return false;
   });
+  // Quality category: the fit-first task, except that a "general" (fallback) request that is
+  // about code (classifier intent "code", or it carries tools) reads the coding leaderboard.
+  // Live 2026-11-26: most terminal tool requests were "general" and ranked on overall chat.
+  const qualityTask = qualityTaskFor(
+    taskDecision.taskType,
+    requiredCapabilities,
+    args.fallbackIntent
+  );
+  /** Leaderboard quality of a candidate; its source starts with "neutral" when it has none. */
+  const ratedQuality = (candidate: FitFirstCandidate) => {
+    const quality = getTaskQualityWithSource(candidate.provider, candidate.model, qualityTask, now);
+    if (!quality.source.startsWith("neutral")) return quality;
+    // A collapsed effort variant with no quality row of its own borrows a sibling's (same base
+    // model): the effort changes how it is run, not which model it is.
+    for (const sibling of candidate.effortSiblings ?? []) {
+      const borrowed = getTaskQualityWithSource(candidate.provider, sibling, qualityTask, now);
+      if (!borrowed.source.startsWith("neutral")) return borrowed;
+    }
+    return quality;
+  };
   const benchBy = new Map<FitFirstCandidate, BenchStanding>();
   if (bench && tierInfo) {
     const profile = bench;
@@ -1466,7 +1486,15 @@ export function rankFitFirstFreeCandidates(args: {
       benchOrder(standings.get(candidate))
     );
     const tested = pool.filter((candidate) => standings.get(candidate)!.group !== "untested");
-    if (tested.length > 0 && tested.length >= pool.length * BENCH_MIN_COVERAGE) {
+    // Speed and fitness only rank candidates that have a quality to weigh: a leaderboard rating or a
+    // passed test set. With neither anywhere in the pool the request goes to the blended ranking, so
+    // the profile must not have changed the variants or the demotions on the way there.
+    const scorable = pool.some(
+      (candidate) =>
+        standings.get(candidate)!.group === "fit" ||
+        !ratedQuality(candidate).source.startsWith("neutral")
+    );
+    if (scorable && tested.length > 0 && tested.length >= pool.length * BENCH_MIN_COVERAGE) {
       eligible = pool;
       excluded.push(...collapsed);
       for (const candidate of pool) benchBy.set(candidate, standings.get(candidate)!);
@@ -1567,30 +1595,11 @@ export function rankFitFirstFreeCandidates(args: {
     ReturnType<typeof getTaskQualityWithSource>
   >();
   let neutralBasis: "pool_min" | "scale_midpoint" | undefined;
-  // Quality category: the fit-first task, except that a "general" (fallback) request that is
-  // about code (classifier intent "code", or it carries tools) reads the coding leaderboard.
-  // Live 2026-11-26: most terminal tool requests were "general" and ranked on overall chat.
-  const qualityTask = qualityTaskFor(
-    taskDecision.taskType,
-    requiredCapabilities,
-    args.fallbackIntent
-  );
   let qualityRanking = qualityFirst;
   let qualityFallback: "no_measured_candidates" | undefined;
   if (qualityFirst) {
     for (const candidate of eligible) {
-      let quality = getTaskQualityWithSource(candidate.provider, candidate.model, qualityTask, now);
-      // A collapsed effort variant with no quality row of its own borrows a sibling's (same base
-      // model): the effort changes how it is run, not which model it is.
-      if (quality.source.startsWith("neutral") && candidate.effortSiblings?.length) {
-        for (const sibling of candidate.effortSiblings) {
-          const borrowed = getTaskQualityWithSource(candidate.provider, sibling, qualityTask, now);
-          if (!borrowed.source.startsWith("neutral")) {
-            quality = borrowed;
-            break;
-          }
-        }
-      }
+      let quality = ratedQuality(candidate);
       // Not on the leaderboard, but it passed the same tests as everyone: it competes at one
       // fixed quality.
       if (quality.source.startsWith("neutral") && benchBy.get(candidate)?.group === "fit")
