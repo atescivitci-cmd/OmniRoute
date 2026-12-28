@@ -38,9 +38,20 @@
  *      timing is written by only some stream paths, so a row without it is UNKNOWN: it is never
  *      counted as fast or as slow and does not count toward the floor. One bar for every model.
  *
+ *   5. Not answering (only while ROUTING_BENCH_PROFILE ranks, 2026-12-28): the model's latest
+ *      requests, of every class or of this request's class, all ended with no answer. Live
+ *      2026-12-27/28 three hosted models gave 0 tokens after 119 to 310 s for two hours while their
+ *      provider's connection test passed every 5 minutes. Signal 1 lifts after 15 minutes and does
+ *      not know the gateway's plain fetch timeout (504, "TimeoutError"); the broken-now rule wants 3
+ *      failures in 30 minutes, more than a model hanging for minutes per request collects. Here the
+ *      pause doubles with every further round of silence, the requests after a pause are the test,
+ *      and one real answer clears it. A client that leaves before the first byte leaves no row, so
+ *      such a hang is not seen.
+ *
  * A demoted model is NEVER excluded: it is ordered after every candidate that is not demoted (in
  * the same local-fallback tier), so it still serves when nothing else is eligible.
  */
+import { isSelfHostedChatProvider } from "../../../src/shared/constants/providers.ts";
 import { USAGE_SOURCE_ROUTING_CANARY } from "../../../src/shared/constants/usageSource.ts";
 import { isClientAbandon } from "../../../src/lib/usage/usageHistory/helpers.ts";
 import { NOT_A_MODEL_FAILURE_CODES } from "./qualityFirst.ts";
@@ -94,6 +105,25 @@ export const EMPTY_ANSWER_FAILURE_CODES = new Set([
   "empty_content",
 ]);
 
+/** Rounds of silence since the last real answer before a model counts as not answering. */
+export const NOT_ANSWERING_MIN_ROUNDS = 2;
+/** First pause; doubled per further round of silence up to the longest one. */
+export const NOT_ANSWERING_FIRST_PAUSE_MS = 15 * 60_000;
+export const NOT_ANSWERING_MAX_PAUSE_MS = 2 * 3_600_000;
+/**
+ * A request cut off sooner says little: it may have got the rest of a budget another model used up.
+ * (By default the gateway waits at least 80 s for a first sign of an answer.)
+ */
+export const NOT_ANSWERING_MIN_WAIT_MS = 60_000;
+/**
+ * Another model's answers this close to both the start and the end of the silence prove that the
+ * line was up. (One end is not enough: a request sent while the line was down keeps hanging after
+ * it is back.)
+ */
+export const NOT_ANSWERING_PEER_MS = 60_000;
+/** Without that proof, another provider going silent this close to it means the line was down. */
+export const NOT_ANSWERING_OUTAGE_MS = 5 * 60_000;
+
 export interface FailureEvidenceRow {
   provider: string;
   model: string;
@@ -112,12 +142,17 @@ export interface FailureEvidenceRow {
 }
 
 export type FailureAvoidanceReason =
-  "recent_stall" | "recent_empty_answer" | "class_unreliable" | "class_staller" | "class_slow_text";
+  | "recent_stall"
+  | "recent_empty_answer"
+  | "not_answering"
+  | "class_unreliable"
+  | "class_staller"
+  | "class_slow_text";
 
 export interface FailureAvoidance {
   /**
-   * 2 = recent stall or empty answer (strongest), 1 = unreliable for this request class or a class
-   * stall rate at or above the threshold.
+   * 2 = recent stall or empty answer, or not answering (strongest), 1 = unreliable for this request
+   * class or a class stall rate at or above the threshold.
    */
   tier: 1 | 2;
   reason: FailureAvoidanceReason;
@@ -127,6 +162,8 @@ export interface FailureAvoidance {
   code?: string;
   ageSeconds?: number;
   windowMinutes?: number;
+  /** not_answering: requests without an answer since the last real one. windowMinutes: the pause. */
+  unanswered?: number;
   /** class_unreliable: real outcomes and successes of this class in the window. */
   samples?: number;
   successes?: number;
@@ -305,6 +342,173 @@ export function computeFailureAvoidance(
       ageSeconds: Math.max(0, Math.round((now - event.at) / 1000)),
       windowMinutes: recentWindowMs / 60_000,
     });
+  }
+  return result;
+}
+
+/** Statuses of a host that took the request and then said nothing (524: the same, from a CDN). */
+const SILENT_STATUSES = new Set(["504", "524"]);
+
+/** Ended without an answer: an empty one, or a real wait in which the model went silent. */
+function isUnanswered(row: FailureEvidenceRow, scope: FailureScopeSettings): boolean {
+  if (modelOutcome(row, scope) !== false || isCapacityOutcome(row)) return false;
+  const kind = recentKind(row);
+  if (kind === "recent_empty_answer") return true;
+  if (!kind && !SILENT_STATUSES.has(String(row.status ?? ""))) return false;
+  return (row.latencyMs ?? 0) >= NOT_ANSWERING_MIN_WAIT_MS;
+}
+
+interface AnswerEvent {
+  at: number;
+  /** Requests: when it was sent. Null: this entry marks the moment a silent request was sent. */
+  start: number | null;
+  key: string;
+  provider: string;
+  answered: boolean;
+  /** Routing-canary answer that is no evidence about the model, only about the line. */
+  lineOnly: boolean;
+  sameClass: boolean;
+  /** Says something about the internet line: not a server of our own, not an empty answer. */
+  viaLine: boolean;
+  code: string;
+}
+
+/**
+ * For every event, how far away (ms) the nearest event of `wanted` is whose `id` differs, looking
+ * back and ahead. One pass each way: the last two distinct ids are enough.
+ */
+function nearestOther(
+  events: AnswerEvent[],
+  wanted: (event: AnswerEvent) => boolean,
+  id: (event: AnswerEvent) => string
+): { before: number[]; after: number[] } {
+  const walk = (order: number[]): number[] => {
+    const nearest = new Array<number>(events.length).fill(Number.POSITIVE_INFINITY);
+    let last: { id: string; at: number } | null = null;
+    let other: { id: string; at: number } | null = null;
+    for (const index of order) {
+      const event = events[index];
+      const own = id(event);
+      const hit = last && last.id !== own ? last : other;
+      if (hit) nearest[index] = Math.abs(event.at - hit.at);
+      if (!wanted(event)) continue;
+      if (last && last.id !== own) other = last;
+      last = { id: own, at: event.at };
+    }
+    return nearest;
+  };
+  const forward = events.map((_, index) => index);
+  return { before: walk(forward), after: walk([...forward].reverse()) };
+}
+
+/**
+ * Models that stopped answering, from real requests (signal 5): judged over every class together,
+ * so any request finds out, and over the request's own class, so a model that still answers small
+ * asks does not hide that it hangs on large ones. Any other failure (a refusal, a rate limit, a
+ * client that left) neither counts nor clears. Same rule for every model.
+ */
+export function computeNotAnswering(
+  rows: Iterable<FailureEvidenceRow>,
+  options: { requestClass?: string | null; now?: number; excludeRoutingCanary?: boolean } = {}
+): Map<string, FailureAvoidance> {
+  const now = options.now ?? Date.now();
+  const requestClass = options.requestClass ?? null;
+  const scope = failureScopeSettings();
+  const events: AnswerEvent[] = [];
+  const sentOf = new Map<AnswerEvent, AnswerEvent>();
+  for (const row of rows) {
+    if (!row.provider || !row.model) continue;
+    const lineOnly =
+      options.excludeRoutingCanary === true && row.source === USAGE_SOURCE_ROUTING_CANARY;
+    if (!row.success && (lineOnly || !isUnanswered(row, scope))) continue;
+    const at = Date.parse(row.timestamp);
+    if (!Number.isFinite(at) || at > now) continue;
+    const start = at - Math.max(0, row.latencyMs ?? 0);
+    const event: AnswerEvent = {
+      at,
+      start,
+      key: keyOf(row.provider, row.model),
+      provider: row.provider,
+      answered: row.success,
+      lineOnly,
+      sameClass: sameClass(row, requestClass),
+      viaLine:
+        !isSelfHostedChatProvider(row.provider) &&
+        (row.success || recentKind(row) !== "recent_empty_answer"),
+      code: row.errorCode ?? `upstream_${row.status}`,
+    };
+    events.push(event);
+    if (!row.success) {
+      const sent = { ...event, at: start, start: null };
+      events.push(sent);
+      sentOf.set(event, sent);
+    }
+  }
+  const result = new Map<string, FailureAvoidance>();
+  if (events.every((event) => event.answered)) return result;
+  events.sort((a, b) => a.at - b.at);
+  const answers = nearestOther(
+    events,
+    (event) => event.answered && event.viaLine,
+    (event) => event.key
+  );
+  const silences = nearestOther(
+    events,
+    (event) => !event.answered && event.viaLine && event.start !== null,
+    (event) => event.provider
+  );
+  // A silence says something about the model unless the line itself was down: then other providers
+  // go silent around the same time and nobody answers while it starts or ends.
+  const indexOf = new Map(events.map((event, index) => [event, index]));
+  const answersNear = (index: number): boolean =>
+    Math.min(answers.before[index], answers.after[index]) <= NOT_ANSWERING_PEER_MS;
+  const lineWasDown = (index: number): boolean => {
+    const event = events[index];
+    if (!event.viaLine) return false;
+    if (answersNear(index) && answersNear(indexOf.get(sentOf.get(event)!)!)) return false;
+    return (
+      silences.before[index] <= event.at - event.start! + NOT_ANSWERING_OUTAGE_MS ||
+      silences.after[index] <= NOT_ANSWERING_OUTAGE_MS
+    );
+  };
+  for (const ownClass of requestClass ? [false, true] : [false]) {
+    const silent = new Map<
+      string,
+      { requests: number; rounds: number; roundEnd: number; last: number; code: string }
+    >();
+    events.forEach((event, index) => {
+      if (event.start === null || event.lineOnly || (ownClass && !event.sameClass)) return;
+      if (event.answered) silent.delete(event.key);
+      else if (!lineWasDown(index)) {
+        const prior = silent.get(event.key);
+        // Requests that hung side by side are one round: the next one starts after its first ended.
+        const newRound = !prior || event.start >= prior.roundEnd;
+        silent.set(event.key, {
+          requests: (prior?.requests ?? 0) + 1,
+          rounds: (prior?.rounds ?? 0) + (newRound ? 1 : 0),
+          roundEnd: newRound ? event.at : prior.roundEnd,
+          last: event.at,
+          code: event.code,
+        });
+      }
+    });
+    for (const [key, { requests, rounds, last, code }] of silent) {
+      if (rounds < NOT_ANSWERING_MIN_ROUNDS) continue;
+      const pause = Math.min(
+        NOT_ANSWERING_FIRST_PAUSE_MS * 2 ** (rounds - NOT_ANSWERING_MIN_ROUNDS),
+        NOT_ANSWERING_MAX_PAUSE_MS
+      );
+      if (now - last > pause || (result.get(key)?.windowMinutes ?? 0) >= pause / 60_000) continue;
+      result.set(key, {
+        tier: 2,
+        reason: "not_answering",
+        requestClass: ownClass ? requestClass : null,
+        code,
+        ageSeconds: Math.round((now - last) / 1000),
+        windowMinutes: pause / 60_000,
+        unanswered: requests,
+      });
+    }
   }
   return result;
 }

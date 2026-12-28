@@ -45,7 +45,11 @@ import {
   type LightEvidenceCoverage,
   type LightWeights,
 } from "./lightEvidenceProfile.ts";
-import { getTaskFitnessWithSource, getTaskQualityWithSource } from "./taskFitness.ts";
+import {
+  getTaskFitnessWithSource,
+  getTaskQualityWithSource,
+  leaderboardRatingScale,
+} from "./taskFitness.ts";
 import type { BrokenNow } from "./qualityFirst.ts";
 import {
   demoteAvoidedCandidates,
@@ -64,7 +68,9 @@ import {
   benchOrder,
   benchProfileEnabled,
   benchStanding,
+  DEFAULT_RATING_PER_SCORE_POINT,
   loadBenchProfile,
+  testedQuality,
   UNRATED_QUALITY,
   type BenchProfile,
   type BenchStanding,
@@ -1697,9 +1703,15 @@ export function rankFitFirstFreeCandidates(args: {
     const poolEstimate = bench
       ? poolMedian(testedPool)
       : poolMedian(measuredPool.map((c) => c.speedEvidence!.expectedMs));
+    const ratingPerPoint = bench
+      ? (leaderboardRatingScale(qualityTask) ?? DEFAULT_RATING_PER_SCORE_POINT)
+      : 0;
     eligible.forEach((candidate) => {
       const quality = qualityByCandidate.get(candidate)!;
-      const qualityNorm = normalizeQuality(quality.score, measuredBest);
+      const standing = benchBy.get(candidate);
+      const qualityNorm = standing
+        ? testedQuality(standing, quality.score, measuredBest, ratingPerPoint)
+        : normalizeQuality(quality.score, measuredBest);
       // With a profile the usage record is not read at all: not as a value, a cap or a tie.
       const speed = bench ? null : (candidate.speedEvidence ?? null);
       const testedMs = benchBy.get(candidate)?.expectedMs ?? undefined;
@@ -1751,7 +1763,10 @@ export function rankFitFirstFreeCandidates(args: {
         normalizedMs: speed ? finiteOrNull(speed.normalizedMs) : null,
         successRate: speed ? speed.successRate : null,
         speedSamples: speed ? speed.samples : testedMs !== undefined ? bench!.tests[tier] : 0,
-        ...(bench && { benchGroup: benchBy.get(candidate)!.group }),
+        ...(standing && {
+          benchGroup: standing.group,
+          benchTests: { n: standing.n, passed: standing.passed },
+        }),
         speedScope: speed ? speed.scope : null,
         priorMs: bench ? null : finiteOrNull(candidate.speedPriorMs),
         speedSource,

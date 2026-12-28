@@ -528,6 +528,8 @@ export interface TieredFactors {
   benchStatus?: "active" | "unavailable";
   /** ROUTING_BENCH_PROFILE only: tested and fit for the tier, untested, or tested and not fit. */
   benchGroup?: "fit" | "untested" | "unfit";
+  /** ROUTING_BENCH_PROFILE only: this tier's tests taken and passed (part of qualityNorm). */
+  benchTests?: { n: number; passed: number };
   /** For an unmeasured model: the estimate the source above gives (raw ms to a successful answer). */
   estimateMs?: number | null;
   /** Effort variants of this base model that were folded into this candidate. */

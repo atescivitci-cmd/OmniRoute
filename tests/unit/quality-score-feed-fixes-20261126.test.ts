@@ -137,6 +137,55 @@ test("D8: a duplicated model name across pages is refused", async () => {
   );
 });
 
+test("a name listed twice with different ratings does not stop the sync: the entry with more votes counts", async () => {
+  // 2026-12-24: "Qwen3.8-27B" stood in "overall" at row 79 (559 votes) and at row 91 (40,955 votes).
+  for (const strongerFirst of [false, true]) {
+    let name = "";
+    let expected = 0;
+    let total = 0;
+    const parsed = await fetchLeaderboardCategory(
+      "coding",
+      server((_c, rows) => {
+        name = String(rows[4].model_name);
+        expected = Number(rows[strongerFirst ? 4 : 9].rating);
+        total = rows.length;
+        return {
+          rows: rows.map((row, i) => {
+            if (i === 4) return { ...row, vote_count: strongerFirst ? 40_955 : 559 };
+            if (i === 9)
+              return { ...row, model_name: name, vote_count: strongerFirst ? 559 : 40_955 };
+            return row;
+          }),
+        };
+      })
+    );
+    const kept = parsed.filter((row) => row.modelName === name);
+    assert.deepEqual(
+      kept.map((row) => row.rating),
+      [expected]
+    );
+    assert.equal(parsed.length, total - 1);
+  }
+});
+
+test("a double entry in the overall leaderboard keeps the one-page unchanged check working", async () => {
+  _resetQualityScoreSyncState();
+  let requests = 0;
+  const doubled: FetchLike = (url) => {
+    requests += 1;
+    return server((_c, rows) => ({
+      rows: rows.map((r, i) => (i === 9 ? { ...r, model_name: rows[4].model_name } : r)),
+    }))(url);
+  };
+  await quiet(() => syncQualityScores({ fetchImpl: doubled, force: true }));
+  const full = requests;
+  const { value } = await quiet(() => syncQualityScores({ fetchImpl: doubled }));
+  assert.equal(value.unchanged, true);
+  assert.ok(full > 1);
+  assert.equal(requests, full + 1);
+  _resetQualityScoreSyncState();
+});
+
 test("D8: a snapshot more than 30% smaller than the stored table is refused; old rows kept", async () => {
   _resetQualityScoreSyncState();
   assert.equal((await syncQualityScores({ fetchImpl: server() })).success, true);

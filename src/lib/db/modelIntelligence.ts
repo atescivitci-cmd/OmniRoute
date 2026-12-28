@@ -314,6 +314,20 @@ export function getQualityScoreByKeys(
   return null;
 }
 
+/**
+ * Rating points behind one whole point of `score` in a category (scores are a straight line over the
+ * ratings), or null when the table holds fewer than two different ratings.
+ */
+export function getRatingPerScorePoint(category: string, source: string): number | null {
+  const row = getDbInstance()
+    .prepare(
+      `SELECT MAX(elo_raw) - MIN(elo_raw) AS ratings, MAX(score) - MIN(score) AS scores
+       FROM model_intelligence WHERE source = ? AND category = ? AND elo_raw IS NOT NULL`
+    )
+    .get(source, category) as { ratings: number | null; scores: number | null } | undefined;
+  return row?.ratings && row.scores ? row.ratings / row.scores : null;
+}
+
 /** Row count and sync-time range of one source; zero rows gives nulls. */
 export function getModelIntelligenceSourceSummary(source: string): {
   rows: number;
