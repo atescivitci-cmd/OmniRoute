@@ -221,10 +221,9 @@ import {
   stripBooleanReasoning,
 } from "../services/opencodeReasoningSanitizer.ts";
 import {
-  normalizeClaudeAdaptiveThinking,
-  normalizeClaudeDisabledThinkingEffort,
-} from "../services/claudeAdaptiveThinking.ts";
-import { normalizeClaudeHaikuConstraints } from "../services/claudeHaikuConstraints.ts";
+  fitClaudeReasoningToModel,
+  fitClaudeSafeguardsRequestToModel,
+} from "../services/claudeModelLimits.ts";
 import { applyDefaultReasoningEffort } from "../services/defaultReasoningEffort.ts";
 import { echoModelInObject } from "../services/responseModelEcho.ts";
 import {
@@ -240,7 +239,6 @@ import {
   getExplicitModelOutputCap,
 } from "@/lib/modelCapabilities.ts";
 import { toPositiveInteger } from "../services/reasoningTokenBuffer.ts";
-import { normalizeThinkingForModel } from "@/shared/constants/modelSpecs.ts";
 import {
   buildErrorBody,
   createErrorResult,
@@ -2691,28 +2689,10 @@ async function handleChatCoreRequest({
   // which claude-fable-5 (adaptive-only) rejects with a 400. Drop the now-invalid value
   // when the resolved target model rejects it; models that accept `disabled` are untouched.
   if (typeof finalModelToUpstream === "string") {
-    translatedBody = normalizeThinkingForModel(translatedBody, finalModelToUpstream);
-    // Claude Opus 4.7+/Fable 5 removed manual extended thinking: `thinking.type:"enabled"`
-    // or any `thinking.budget_tokens` is a hard 400. Collapse any manual thinking that
-    // reached this point (passthrough legacy shape, reasoning_effort buckets, per-model
-    // defaults) to `{type:"adaptive"}` — effort stays on `output_config.effort`. Keyed on
-    // the resolved upstream model, so it covers every routing mode. See claudeAdaptiveThinking.ts.
-    translatedBody = normalizeClaudeAdaptiveThinking(translatedBody, finalModelToUpstream);
-    // Opus 5 allows disabled thinking only through high effort on Anthropic's direct
-    // Messages API. The helper scopes this constraint to `anthropic` and `claude`;
-    // GitHub Copilot and Claude Web use separate upstream contracts.
-    translatedBody = normalizeClaudeDisabledThinkingEffort(
-      translatedBody,
-      finalModelToUpstream,
-      provider
-    );
-    // Claude Haiku rejects `thinking.type:"adaptive"` and `output_config.effort`
-    // (both Sonnet 4.6 / Opus 4.5+ only). Several paths can still emit those
-    // shapes on a Haiku target — native passthrough, reasoning_effort buckets,
-    // per-model defaults — so collapse them to a Haiku-valid shape here, after
-    // model substitution. Mirrors upstream 9router 401d93bd5. See
-    // services/claudeHaikuConstraints.ts.
-    translatedBody = normalizeClaudeHaikuConstraints(translatedBody, finalModelToUpstream);
+    // The other per-model reasoning limits (manual budgets on adaptive-only models, adaptive
+    // thinking and effort on models without them) work the same way: a hard 400 upstream.
+    // Keyed on the resolved upstream model, so this covers every routing mode.
+    translatedBody = fitClaudeReasoningToModel(translatedBody, finalModelToUpstream, provider);
     // #6879: per-model default reasoning_effort, injected only when the request
     // carries no reasoning field of any shape — an explicit client/combo-leg value
     // always wins. Scoped to the OpenAI Chat Completions dispatch shape (the shape
@@ -2989,14 +2969,25 @@ async function handleChatCoreRequest({
   }
   // === /Quota Share enforcement PRE-hook ===
 
-  if (nativeClaudeServerSafeguards) {
+  // A changed model brings its own limits, at first dispatch and again on a family fallback.
+  const switchUpstreamModel = (nextModel: string, isFallback = true) => {
+    if (!nativeClaudeServerSafeguards) {
+      translatedBody.model = nextModel;
+      translatedBody = fitClaudeReasoningToModel(translatedBody, nextModel, provider);
+      return;
+    }
     // The normal chat pipeline above contains provider/model validation and
     // accounting hooks, but none of its payload rewrites belong on Claude's
     // server-safeguards protocol. Restore the captured client payload at the
-    // final pre-executor boundary and change only the resolved upstream model.
-    translatedBody = structuredClone(serverSafeguardsProtocolBody!);
-    translatedBody.model = finalModelToUpstream;
-  }
+    // final pre-executor boundary and change only the resolved upstream model, plus the
+    // limits that this model rejects. A fallback keeps the messages of the attempt before it,
+    // because the thinking-signature recovery may have repaired them.
+    const clientBody = structuredClone(serverSafeguardsProtocolBody!);
+    clientBody.model = nextModel;
+    if (isFallback) clientBody.messages = translatedBody.messages;
+    translatedBody = fitClaudeSafeguardsRequestToModel(clientBody, nextModel, provider);
+  };
+  if (nativeClaudeServerSafeguards) switchUpstreamModel(finalModelToUpstream, false);
 
   // Get executor for this provider (with optional upstream proxy routing)
   const executor = await resolveExecutorWithProxy(provider);
@@ -4733,7 +4724,7 @@ async function handleChatCoreRequest({
       if (nextModel) {
         triedModels.add(nextModel);
         currentModel = nextModel;
-        translatedBody.model = nextModel;
+        switchUpstreamModel(nextModel);
         log?.info?.("MODEL_FALLBACK", `${model} unavailable (${statusCode}) → trying ${nextModel}`);
         // Re-execute with the fallback model
         try {
@@ -4834,7 +4825,7 @@ async function handleChatCoreRequest({
       if (nextModel) {
         triedModels.add(nextModel);
         currentModel = nextModel;
-        translatedBody.model = nextModel;
+        switchUpstreamModel(nextModel);
         log?.info?.("CONTEXT_OVERFLOW_FALLBACK", `${model} context overflow → trying ${nextModel}`);
         try {
           const fallbackResult = await executeProviderRequest(nextModel, false);
@@ -5202,7 +5193,7 @@ async function handleChatCoreRequest({
       if (nextModel) {
         triedModels.add(nextModel);
         currentModel = nextModel;
-        translatedBody.model = nextModel;
+        switchUpstreamModel(nextModel);
         log?.info?.(
           "EMPTY_CONTENT_FALLBACK",
           `${model} returned empty content → trying ${nextModel}`

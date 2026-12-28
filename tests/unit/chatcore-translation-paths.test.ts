@@ -1044,6 +1044,159 @@ test("chatCore relays native Claude safeguards SSE bytes without rebuilding even
   assert.equal(await result.response.text(), sse);
 });
 
+// Live 2026-12-28: "400 This model does not support the effort parameter" on Haiku 4.5.
+for (const [model, expected] of [
+  ["claude-haiku-4-5-20251001", { thinking: { type: "enabled", budget_tokens: 10000 } }],
+  ["claude-opus-4-6", { thinking: { type: "adaptive" }, output_config: { effort: "high" } }],
+]) {
+  test(`chatCore fits an auto-mode request to the model it substitutes (${model})`, async () => {
+    const shared = {
+      stream: false,
+      max_tokens: 64000,
+      safeguards: [{ type: "tool", name: "Bash" }],
+      context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
+      messages: [{ role: "user", content: "classify" }],
+    };
+    const { calls } = await invokeChatCore({
+      provider: "claude",
+      model,
+      endpoint: "/v1/messages",
+      credentials: { apiKey: "claude-key", providerSpecificData: {} },
+      body: {
+        ...shared,
+        model: "ac-terminal-continuity",
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
+      },
+      userAgent: "Claude-Code/2.1.278",
+      responseFormat: "claude",
+      requestHeaders: { "anthropic-version": "2023-06-01" },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].body, { ...shared, model, ...expected });
+  });
+}
+
+const claudeError = (status, type, message) =>
+  new Response(JSON.stringify({ type: "error", error: { type, message } }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+// [first model, second model, reply to the first, safeguards, client, effort sent, effort expected]
+for (const [name, first, second, reply, safeguards, userAgent, effort, expected] of [
+  [
+    "404",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "404",
+    true,
+    "Claude-Code/2.1.278",
+    "xhigh",
+    "high",
+  ],
+  [
+    "404",
+    "claude-sonnet-4-6",
+    "claude-sonnet-4-5-20250929",
+    "404",
+    true,
+    "Claude-Code/2.1.278",
+    "high",
+  ],
+  // A client the executor does not treat as Claude Code, so only the refit here can help.
+  ["404", "claude-sonnet-4-6", "claude-sonnet-4-5-20250929", "404", false, "curl/8", "max"],
+  ["overflow", "claude-sonnet-4-6", null, "overflow", false, "curl/8", "max"],
+  ["empty", "claude-sonnet-4-6", "claude-sonnet-4-5-20250929", "empty", false, "curl/8", "max"],
+] as const) {
+  test(`chatCore fits the request again on a family fallback (${name}, ${first}, safeguards ${safeguards})`, async () => {
+    const { calls } = await invokeChatCore({
+      provider: "claude",
+      model: first,
+      endpoint: "/v1/messages",
+      credentials: { apiKey: "claude-key", providerSpecificData: {} },
+      body: {
+        model: first,
+        stream: false,
+        max_tokens: 64000,
+        thinking: { type: "adaptive" },
+        output_config: { effort },
+        ...(safeguards ? { safeguards: [{ type: "tool", name: "Bash" }] } : {}),
+        messages: [{ role: "user", content: "classify" }],
+      },
+      userAgent,
+      responseFormat: "claude",
+      requestHeaders: { "anthropic-version": "2023-06-01" },
+      responseFactory: (_captured, seen) => {
+        if (seen.length > 1) return buildClaudeResponse(false);
+        if (reply === "404")
+          return claudeError(404, "not_found_error", `model: ${first} not found`);
+        if (reply === "overflow")
+          return claudeError(400, "invalid_request_error", "maximum context exceeded");
+        return buildClaudeResponse(false, "");
+      },
+    });
+
+    assert.equal(calls.length, 2);
+    const sent = calls[1].body;
+    if (second) assert.equal(sent.model, second);
+    assert.notEqual(sent.model, first);
+    const older = /sonnet-4-5|sonnet-4-2/.test(sent.model);
+    assert.equal(older, expected === undefined);
+    assert.deepEqual(sent.output_config, older ? undefined : { effort: expected });
+    assert.equal(sent.thinking.type, older ? "enabled" : "adaptive");
+  });
+}
+
+test("chatCore keeps repaired messages when the safeguards relay falls back to a sibling", async () => {
+  const { calls } = await invokeChatCore({
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    endpoint: "/v1/messages",
+    credentials: { apiKey: "claude-key", providerSpecificData: {} },
+    body: {
+      model: "claude-sonnet-4-6",
+      stream: false,
+      max_tokens: 64000,
+      thinking: { type: "adaptive" },
+      output_config: { effort: "high" },
+      safeguards: [{ type: "tool", name: "Bash" }],
+      messages: [
+        { role: "user", content: "one" },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "t", signature: "stale-signature" },
+            { type: "text", text: "two" },
+          ],
+        },
+        { role: "user", content: "three" },
+      ],
+    },
+    userAgent: "Claude-Code/2.1.278",
+    responseFormat: "claude",
+    requestHeaders: { "anthropic-version": "2023-06-01" },
+    responseFactory: (_captured, seen) => {
+      if (seen.length === 1)
+        return claudeError(
+          400,
+          "invalid_request_error",
+          "messages.1.content.0: Invalid `signature` in `thinking` block"
+        );
+      if (seen.length === 2)
+        return claudeError(404, "not_found_error", "model: claude-sonnet-4-6 not found");
+      return buildClaudeResponse(false);
+    },
+  });
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].body.model, "claude-sonnet-4-5-20250929");
+  assert.equal(calls[2].body.output_config, undefined);
+  assert.equal(JSON.stringify(calls[0].body).includes("stale-signature"), true);
+  assert.equal(JSON.stringify(calls[2].body).includes("stale-signature"), false);
+});
+
 test("non-Claude safeguards routes never fabricate safeguard_results", async () => {
   const warnings: Array<[string, string]> = [];
   const { result, calls } = await invokeChatCore({
