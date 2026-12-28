@@ -767,8 +767,16 @@ test("runner: an existing file is extended, and only with results of the same qu
     ["p/a", "p/b", "p/c"].map((id) => time(late, id)),
     [200, undefined, 300]
   );
-  const other = await run(["p/c"], 300, "answered", { ...second, pack: "older" }, 6);
+  const { PACK_IDS } = await runner();
+  const packs = { simple: "older", medium: "older", complex: "older" };
+  const other = await run(["p/c"], 300, "answered", { ...second, packs }, 6);
   assert.deepEqual(Object.keys(other.models), ["p/c"]);
+  // New complex questions: the file's complex results go, its simple and medium ones stay.
+  const before = { ...second, packs: undefined, pack: PACK_IDS.simple };
+  assert.notEqual(PACK_IDS.complex, PACK_IDS.simple);
+  const mixed = await run(["p/c"], 300, "answered", before, 6);
+  assert.deepEqual(Object.keys(mixed.models["p/a"].tiers), ["simple", "medium"]);
+  assert.deepEqual(Object.keys(mixed.models["p/c"].tiers), ["simple", "medium", "complex"]);
   const fewer = { ...second, tests: { simple: 5, medium: 5, complex: 5 } };
   assert.deepEqual(Object.keys((await run(["p/c"], 1, "answered", fewer, 6)).models), ["p/c"]);
 });
@@ -843,8 +851,7 @@ test("runner: right answers pass in any common formatting, wrong ones do not", a
       "2 hours 35 minutes = 155 minutes|$220.32|fig, kiwi, banana, blackberry|10|Ben|[23, 29, 31, and 37]|21 pens|Friday|No|seq=1078".split(
         "|"
       ),
-    complex:
-      "E|401 are divisible by 3 or by 5|3.0 hours|2|21|2 coins (7 + 7)|9 days|15|Ben|43".split("|"),
+    complex: "8 misses|14 hours|Ben|330|3|3|24|180 of 1296|$115|10 minutes".split("|"),
   };
   const wrong: Record<string, string[]> = {
     simple: "Sydney, not Canberra|44|Friday or Saturday|hola|120|silver|Yes|Venus|goed|250".split(
@@ -854,7 +861,7 @@ test("runner: right answers pass in any common formatting, wrong ones do not", a
       "155 or 165|204.12|kiwi, fig, banana, blackberry|30|Cem, then Ben|23, 29, 31|14|Saturday|yes|1077".split(
         "|"
       ),
-    complex: "B|467|2.4|3|28|5|11|12|Cem|42".split("|"),
+    complex: "5|13|Eli|660|4|2|10|188|0|12".split("|"),
   };
   const styles = [
     (a: string) => `First 1, then 2 and Dee.\n\nAnswer: ${a}`,

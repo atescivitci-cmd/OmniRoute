@@ -24,8 +24,8 @@
  *   - no access (401, 402, 403, 404): a login, a budget or an id to repair;
  *   - another model answered (the gateway's emergency fallback). Turn that fallback off for the run.
  *
- * An existing --out file made with the same questions is extended: a tier measured now replaces the old
- * result, a tier without a new result keeps its old one for up to 14 days. So one new model can be
+ * An existing --out file is extended tier by tier: a tier measured now replaces the old result, a tier
+ * without a new result keeps its old one for up to 14 days, if it was made with the same questions. So one new model can be
  * tested alone, and a stopped run loses nothing.
  */
 import fs from "node:fs";
@@ -33,7 +33,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const MAX_TOKENS = 8192;
-export const PACK_ID = "2026-12-27";
+/** The question set of each tier. A tier keeps its old results only while its own set is unchanged. */
+export const PACK_IDS = { simple: "2026-12-27", medium: "2026-12-27", complex: "2026-12-28" };
 export const KEEP_MS = 14 * 24 * 3_600_000;
 export const TIERS = ["simple", "medium", "complex"];
 
@@ -95,15 +96,19 @@ const list =
 
 const EXPLAIN =
   "\nExplain your reasoning in about 150 words, then end with one last line: Answer: <your answer>";
-const REASON =
-  "\nWork through it step by step in 300 words or more, then end with one last line: Answer: <your answer>";
+const WORK =
+  "\nWork through it step by step, then end with one last line: Answer: <your answer>";
 const LOG = Array.from(
   { length: 120 },
   (_, i) =>
     `2026-03-01T10:${String(i % 60).padStart(2, "0")}:00Z node-${(i * 7) % 11} ${i === 78 ? "ERROR disk full" : "INFO ok"} seq=${1000 + i}`
 ).join("\n");
 
-/** Fixed questions, one right answer each. Changing them starts a new, incomparable profile. */
+/**
+ * Fixed questions, one right answer each. Changing a tier's questions needs a new id in PACK_IDS: its old
+ * results do not compare. The complex set of 2026-12-28 replaces one that nearly every model answered in
+ * full, which left the public leaderboard to decide complex work alone.
+ */
 export const PACK = {
   simple: [
     ["What is the capital of Australia? One word.", word("canberra")],
@@ -146,43 +151,46 @@ export const PACK = {
   ].map(([question, check]) => [question + EXPLAIN, check]),
   complex: [
     [
-      "Five people A to E sit in a row of seats 1 to 5. D sits in seat 5. B sits in the seat directly before C. E sits in the seat directly before A. A does not sit next to D. Who sits in seat 1? Answer with the letter.",
-      word("e"),
+      "A cache holds at most 3 keys and evicts the least recently used one when it is full. An entry also expires once 5 or more seconds have passed since it was loaded; reading it does not extend that. One key is read each second, starting at second 1: A B C A D B A D B A B D. A read that does not find a live entry is a miss and loads the key. How many misses are there?",
+      number(8),
     ],
     [
-      "How many positive integers up to 1000 are divisible by 3 or by 5 but not by 15?",
-      number(401),
+      "Two identical machines each run one job at a time, and a started job cannot be paused. Hours needed: A 2, B 2, C 2, D 6, E 4, F 2, G 6. C needs A and B finished first. D needs C. E needs C. F needs C. G needs F. What is the smallest number of hours to finish all seven jobs?",
+      number(14),
     ],
     [
-      "Pipe A fills a tank in 6 hours, pipe B fills it in 4 hours, and pipe C drains it in 12 hours. With all three open and the tank empty, how many hours until it is full?",
+      "Ana, Ben, Cem, Dee and Eli each give one talk, one per day from Monday to Friday, on api, db, ui, auth and docs, one topic each. Ben speaks exactly two days after Ana. Cem and Dee do not speak on neighbouring days. Eli speaks neither on Monday nor on Friday. The db talk is the day right before the api talk. Cem's topic is neither ui nor docs. The auth talk is later in the week than the ui talk. Dee talks about docs. The ui talk is not on Monday. Ben's topic is not api. Cem speaks earlier in the week than Ana. Dee does not speak on Thursday. Who gives the auth talk? Answer with the name.",
+      word("ben", "ana", "cem", "dee", "eli"),
+    ],
+    [
+      "How many different arrangements of the letters of BALLOON have no two equal letters next to each other and have the A somewhere before the N?",
+      number(330),
+    ],
+    [
+      "Table orders(id, customer, amount, ref) has the rows (1,10,50,NULL), (2,10,70,1), (3,11,20,NULL), (4,12,90,3), (5,NULL,40,2), (6,11,60,NULL), (7,12,10,9). What number does this standard SQL query return?\nSELECT COUNT(*) FROM orders a LEFT JOIN orders b ON b.ref = a.id AND b.amount > 50\nWHERE a.customer <> 12 AND (b.id IS NULL OR b.customer IN (SELECT customer FROM orders WHERE amount < 30))",
       number(3),
     ],
     [
-      "def f(a):\n  best = cur = 1\n  for i in range(1, len(a)):\n    if a[i] == a[i-1]:\n      cur += 1\n    else:\n      best = max(best, cur)\n      cur = 1\n  return best\nThis should return the length of the longest run of equal items but has a bug. What does it return for [2, 2, 1, 1, 1]?",
-      number(2),
+      "A shared counter starts at 0. Thread 1 does three times: read the counter, then write the value it read plus 1. Thread 2 does three times: read the counter, then write the value it read plus 2. Each single read and each single write is atomic, but the threads can interleave in any way between them. What is the smallest value the counter can have after both threads finish?",
+      number(3),
     ],
     [
-      "In how many ways can 8 identical balls be put into 3 different boxes with at least one ball in each box?",
-      number(21),
+      "What does this Python code print?\ndef add(x, seen=[]):\n    seen.append(x)\n    return sum(seen)\nfs = [lambda y: add(i * y) for i in range(3)]\na = fs[0](1)\nb = fs[1](2)\nc = add(1, [5])\nd = fs[2](a)\nprint(a + b + c + d)",
+      number(24),
     ],
     [
-      "With coins worth 1, 7 and 10, what is the smallest number of coins that adds up to exactly 14?",
-      number(2),
+      "Four ordinary dice are rolled. Of the 1296 ordered outcomes, how many have two middle values (the second and third smallest of the four) that add up to exactly 7, and also a difference of at least 3 between the largest and the smallest die?",
+      number(180),
     ],
     [
-      "Task A takes 3 days. B (2 days) and C (4 days) can start once A is done. D (2 days) can start once B and C are both done. E takes 5 days and depends on nothing. Tasks may run side by side. What is the smallest number of days to finish everything?",
-      number(9),
+      "An account is rebuilt from events that arrived out of order. Apply them in order of time t. An event id that arrives again is ignored. A withdrawal larger than the balance is refused and costs a fee of 5 instead. Reversing an event undoes its effect on the balance at the moment of the reversal, and earlier refusals and fees stand; reversing a refused withdrawal changes nothing. Events as they arrived: e1 t=0 deposit 100; e3 t=3 withdraw 80; e2 t=2 deposit 50; e3 t=3 withdraw 80; e5 t=6 withdraw 90; e4 t=5 reverse e3; e6 t=7 deposit 30; e7 t=8 withdraw 120; e2 t=2 deposit 50; e8 t=9 reverse e5; e9 t=10 withdraw 60. What is the final balance?",
+      number(115),
     ],
     [
-      "Two ordinary dice are rolled. Of the 36 ordered outcomes, how many have a product that is divisible by 6?",
-      number(15),
+      "One-way roads with their minutes: S-A 4, S-B 2, B-A 1 (toll), A-C 3, B-C 6, A-D 2 (toll), C-D 1, C-T 7, D-T 3 (toll), B-D 9, D-E 2, E-T 2. What is the smallest number of minutes from S to T when at most one toll road may be used?",
+      number(10),
     ],
-    [
-      "Each of three people either always lies or always tells the truth. Ana says: Ben lies. Ben says: Cem lies. Cem says: Ana and Ben both lie. Who tells the truth? Answer with the name.",
-      word("ben", "ana", "cem"),
-    ],
-    ["f(0) = 0, f(1) = 1 and f(n) = f(n-1) + 2 * f(n-2) for larger n. What is f(7)?", number(43)],
-  ].map(([question, check]) => [question + REASON, check]),
+  ].map(([question, check]) => [question + WORK, check]),
 };
 const WARM_UP = "Reply with the word ready.";
 
@@ -308,10 +316,14 @@ function writeUp({ specs, cells, pack, previous, calls, now }) {
   const generated = now().toISOString();
   const tests = Object.fromEntries(TIERS.map((tier) => [tier, pack[tier].length]));
   const models = {};
-  if (previous?.pack === PACK_ID && JSON.stringify(previous.tests) === JSON.stringify(tests))
+  // Files from before 2026-12-28 name one set for all tiers.
+  const samePack = (tier) =>
+    (previous.packs?.[tier] ?? previous.pack) === PACK_IDS[tier] &&
+    previous.tests?.[tier] === tests[tier];
+  if (previous?.models)
     for (const [id, model] of Object.entries(previous.models)) {
       const kept = Object.entries(model.tiers).filter(
-        ([, cell]) => now().getTime() - Date.parse(cell.at) <= KEEP_MS
+        ([tier, cell]) => samePack(tier) && now().getTime() - Date.parse(cell.at) <= KEEP_MS
       );
       if (kept.length) models[id] = { ...model, tiers: Object.fromEntries(kept) };
     }
@@ -334,7 +346,7 @@ function writeUp({ specs, cells, pack, previous, calls, now }) {
     if (models[id] && aliases.length) models[id].aliases = aliases;
   return {
     version: 1,
-    pack: PACK_ID,
+    packs: PACK_IDS,
     generated,
     source: "scripts/bench-profile.mjs",
     calls,
