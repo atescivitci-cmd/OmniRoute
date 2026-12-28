@@ -55,6 +55,12 @@ import { applyFingerprint, isCliCompatEnabled } from "../config/cliFingerprints.
 import { supportsClaudeMaxEffort, supportsXHighEffort } from "../config/providerModels.ts";
 import { getThinkingBudgetConfig, ThinkingMode } from "../services/thinkingBudget.ts";
 import {
+  normalizeClaudeHaikuConstraints,
+  rejectsClaudeAdaptiveThinking,
+  rejectsClaudeEffort,
+} from "../services/claudeHaikuConstraints.ts";
+import { fitClaudeEffortLevel } from "../services/claudeModelLimits.ts";
+import {
   recordFreeWindowAttempt,
   correctFromRateLimitHeaders,
   resolveAccountKey,
@@ -1159,13 +1165,15 @@ export class BaseExecutor {
             // Generic OpenAI-compatible clients that route through native Claude OAuth
             // must opt in with x-omniroute-thinking; force-injecting adaptive thinking
             // leaks non-standard reasoning replay fields back into those clients.
+            // Haiku 5.5 has both controls: what the client chose stays, nothing is injected.
             const isHaiku = typeof tb.model === "string" && tb.model.includes("haiku");
+            const hasNoEffort = rejectsClaudeEffort(tb.model);
             // #5312 RC-B: honor the operator's proxy-level Thinking-Budget mode.
             // `auto` means "strip — let the provider decide", so suppress the default
             // adaptive injection. Passthrough/no-config keeps the native Claude Code
             // behavior (adaptive) so #4633 does not regress (request-side only).
             const tbMode = getThinkingBudgetConfig().mode;
-            if (isHaiku) {
+            if (isHaiku && hasNoEffort) {
               // Keep tb.thinking — real Claude Desktop keeps thinking enabled for Haiku
               // (issue #2454). Only strip output_config (effort) which Haiku rejects;
               // context_management is re-paired with the preserved thinking below.
@@ -1175,7 +1183,12 @@ export class BaseExecutor {
               delete tb.thinking;
               delete tb.context_management;
               delete tb.output_config;
-            } else if (tb.thinking === undefined && tb.output_config === undefined) {
+            } else if (
+              !isHaiku &&
+              !hasNoEffort &&
+              tb.thinking === undefined &&
+              tb.output_config === undefined
+            ) {
               tb.thinking = { type: "adaptive" };
               tb.context_management = {
                 edits: [{ type: "clear_thinking_20251015", keep: "all" }],
@@ -1184,15 +1197,33 @@ export class BaseExecutor {
             }
             // #5312: Opus 4.7/4.8 accept only thinking.type="adaptive" ("enabled" → 400).
             // When an operator budget (custom/adaptive mode) produced an enabled block
-            // upstream, remap it to adaptive + output_config.effort here.
+            // upstream, remap it to adaptive + output_config.effort here. Models that only
+            // take a manual budget keep it.
             const th = tb.thinking as Record<string, unknown> | undefined;
-            if (th?.type === "enabled" && tbMode !== ThinkingMode.PASSTHROUGH) {
+            if (
+              th?.type === "enabled" &&
+              tbMode !== ThinkingMode.PASSTHROUGH &&
+              !rejectsClaudeAdaptiveThinking(tb.model)
+            ) {
               const b = typeof th.budget_tokens === "number" ? th.budget_tokens : 0;
               tb.thinking = { type: "adaptive" };
               tb.output_config = {
                 effort: b <= 1024 ? "low" : b <= 10240 ? "medium" : b >= 131072 ? "max" : "high",
               };
               tb.context_management = { edits: [{ type: "clear_thinking_20251015", keep: "all" }] };
+            }
+          }
+
+          // The headers and the default above can put adaptive thinking or effort back on a
+          // model that rejects them, after chatCore already took them out.
+          const fitted = normalizeClaudeHaikuConstraints(
+            fitClaudeEffortLevel(tb, String(tb.model ?? model), this.provider),
+            tb.model as string
+          );
+          if (fitted !== tb) {
+            for (const field of ["thinking", "output_config", "context_management"]) {
+              if (fitted[field] === undefined) delete tb[field];
+              else tb[field] = fitted[field];
             }
           }
 

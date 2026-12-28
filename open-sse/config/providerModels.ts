@@ -1,4 +1,5 @@
 import { generateModels, generateAliasMap, type RegistryModel } from "./providerRegistry.ts";
+import { rejectsClaudeEffort } from "../services/claudeHaikuConstraints.ts";
 
 // Lazy PROVIDER_MODELS: deferred until first property access to speed up startup.
 // The Proxy defers `generateModels()` from module-evaluation time to the first read.
@@ -156,7 +157,7 @@ export function getModelTimeoutMs(aliasOrId: string, modelId: string): number | 
 }
 
 const CLAUDE_MODEL_PATTERN = /(?:^|[\/._-])claude(?:[._-]|$)/;
-const CLAUDE_MAX_EFFORT_UNSUPPORTED_FAMILY_PATTERNS = [/(?:^|[\/._-])haiku(?:[._-]|$)/] as const;
+const CLAUDE_HAIKU_PATTERN = /(?:^|[\/._-])haiku(?:[._-]|$)/;
 const ANTHROPIC_COMPATIBLE_PREFIX = "anthropic-compatible-";
 
 export function supportsClaudeMaxEffort(modelId: string | null | undefined): boolean {
@@ -165,9 +166,8 @@ export function supportsClaudeMaxEffort(modelId: string | null | undefined): boo
   const claudeMatch = normalized.match(CLAUDE_MODEL_PATTERN);
   if (!claudeMatch) return false;
   const claudeScopedId = normalized.slice(claudeMatch.index ?? 0);
-  return !CLAUDE_MAX_EFFORT_UNSUPPORTED_FAMILY_PATTERNS.some((pattern) =>
-    pattern.test(claudeScopedId)
-  );
+  // Haiku has effort, every level of it, since 5.5.
+  return !(CLAUDE_HAIKU_PATTERN.test(claudeScopedId) && rejectsClaudeEffort(claudeScopedId));
 }
 
 // Reasoning-effort suffixes the Claude/Claude-Code model picker appends to a base

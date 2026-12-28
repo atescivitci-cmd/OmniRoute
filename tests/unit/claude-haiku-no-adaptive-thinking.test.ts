@@ -52,9 +52,9 @@ describe("normalizeClaudeHaikuConstraints", () => {
     assert.equal((out as Record<string, unknown>).output_config, undefined);
   });
 
-  it("is a no-op for Sonnet (adaptive is valid there)", () => {
+  it("is a no-op for Sonnet 4.6 (adaptive is valid there)", () => {
     const input = {
-      model: "claude-sonnet-4-5",
+      model: "claude-sonnet-4-6",
       thinking: { type: "adaptive" },
       output_config: { effort: "high" },
     };
