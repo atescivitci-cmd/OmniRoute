@@ -932,12 +932,28 @@ function isNonGenerativeSpecialtyModel(candidate: FitFirstCandidate): boolean {
     /(?:^|[/_.-])(?:embed(?:ding|qa)?|rerank(?:er)?)(?:$|[/_.-])/.test(model) ||
     model.includes("retriever") ||
     /(?:^|[/_.-])(?:guard|nemoguard)(?:$|[/_.-])/.test(model) ||
-    /content[-_.]?safety|topic[-_.]?control|safety[-_.]?guard/.test(model) ||
-    // A provider's full list also holds models that speak, listen or draw. They cannot answer a chat.
-    /(?:^|[/_.-])(?:whisper|tts|stt|asr|speech|transcri(?:be|ption)|realtime|moderation|image|imagen|dall-?e|stable-diffusion|sdxl|flux|video|sora|veo)(?:$|[/_.-]|\d)/.test(
-      model
-    )
+    /content[-_.]?safety|topic[-_.]?control|safety[-_.]?guard/.test(model)
   );
+}
+
+/**
+ * ROUTING_BENCH_PROFILE only: a provider's full list also holds models that speak, listen, draw or
+ * only rate text. They cannot answer a chat, and the ranking job does not test them
+ * (scripts/lib/model-ranking-names.json, not_chat). Known by their name, or by a catalog row that
+ * says they give no text back.
+ */
+function isOtherKindOfModel(
+  candidate: FitFirstCandidate,
+  listedOf: (candidate: FitFirstCandidate) => { modalitiesOutput: string[] }
+): boolean {
+  if (
+    /(?:^|[/_.-])(?:whisper|tts|stt|asr|speech|transcri(?:be|ption)|realtime|voice|music|ocr|moderation|safeguard|embeddings|image|imagen|dall-?e|stable-diffusion|sdxl|flux|video|sora|veo|[ti]2[iv])(?:$|[/_.-]|\d)/.test(
+      candidateModelString(candidate).toLowerCase()
+    )
+  )
+    return true;
+  const output = listedOf(candidate).modalitiesOutput;
+  return output.length > 0 && !output.includes("text");
 }
 
 /**
@@ -1399,6 +1415,14 @@ export function rankFitFirstFreeCandidates(args: {
   const bench = benchWanted
     ? (args.benchProfile ?? loadBenchProfile() ?? EMPTY_BENCH_PROFILE)
     : null;
+  // With a profile the listed capabilities are read twice per candidate, and looked up once.
+  const listed = new Map<FitFirstCandidate, ReturnType<typeof getResolvedModelCapabilities>>();
+  const listedOf = (candidate: FitFirstCandidate) => {
+    const known =
+      listed.get(candidate) ?? getResolvedModelCapabilities(candidateModelString(candidate));
+    listed.set(candidate, known);
+    return known;
+  };
   // ROUTING_TOOLS_FROM_CATALOG: an UNKNOWN own-provider tool verdict (null) may be settled by the
   // models.dev catalog rows of the same model id; an explicit false anywhere still excludes.
   const toolsVerified = (candidate: FitFirstCandidate): boolean => {
@@ -1413,7 +1437,10 @@ export function rankFitFirstFreeCandidates(args: {
       reason = args.configuredAccounts
         ? "provider_outside_configured_scope"
         : "not_verified_zero_additional_cost";
-    } else if (isNonGenerativeSpecialtyModel(candidate)) {
+    } else if (
+      isNonGenerativeSpecialtyModel(candidate) ||
+      (bench && isOtherKindOfModel(candidate, listedOf))
+    ) {
       reason = "non_generative_specialty_model";
     } else if (
       requiredCapabilities.includes("reasoning_none") &&
@@ -1605,11 +1632,7 @@ export function rankFitFirstFreeCandidates(args: {
         candidate,
         standing
           ? {
-              score: benchQuality(
-                standing,
-                capabilityStrength(getResolvedModelCapabilities(candidateModelString(candidate))),
-                bench!.ranked
-              ),
+              score: benchQuality(standing, capabilityStrength(listedOf(candidate)), bench!.ranked),
               source:
                 standing.group === "untested"
                   ? standing.public

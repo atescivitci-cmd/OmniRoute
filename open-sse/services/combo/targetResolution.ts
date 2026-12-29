@@ -34,6 +34,7 @@ import { emitRuleDecision } from "../routingShadow.ts";
 import { parseAutoPrefix } from "../autoCombo/autoPrefix.ts";
 import { handlePipelineCombo, buildPipelineResponse } from "../autoCombo/pipelineRouter.ts";
 import type { resolveComboSetupConfig } from "../comboConfig.ts";
+import { benchProfileEnabled } from "../autoCombo/benchProfile.ts";
 import { orderTargetsByEvalScores } from "../evalRouting.ts";
 import { parseModel } from "../model.ts";
 import { isProviderInCooldown } from "../providerCooldownTracker.ts";
@@ -494,7 +495,9 @@ async function orderByStrategy(
  */
 async function applyContinuityFilters(
   deps: ResolveComboTargetPipelineDeps,
-  initialOrderedTargets: ResolvedComboTarget[]
+  initialOrderedTargets: ResolvedComboTarget[],
+  /** ROUTING_BENCH_PROFILE: past use, also that of this conversation, moves nothing. */
+  keepRanking = false
 ): Promise<
   | { orderedTargets: ResolvedComboTarget[]; sticky: ApplyStickinessResult }
   | { earlyResponse: Response }
@@ -511,6 +514,7 @@ async function applyContinuityFilters(
   // treat the result as a no-op so the recordStickyBinding write-back below is skipped.
   const disableSessionStickiness =
     cacheStrategyAffinityApplied ||
+    keepRanking ||
     resolveDisableSessionStickiness(
       config as Record<string, unknown> | null | undefined,
       settings as Record<string, unknown> | null | undefined
@@ -831,7 +835,11 @@ export async function resolveComboTargetPipeline(
     reviewFilteredFamily = (ordering.reviewFilteredFamily as ReviewFamily) ?? null;
   }
 
-  const continuity = await applyContinuityFilters(deps, ordering.orderedTargets);
+  const continuity = await applyContinuityFilters(
+    deps,
+    ordering.orderedTargets,
+    !!ordering.tieredRouting && benchProfileEnabled()
+  );
   if ("earlyResponse" in continuity) {
     shadow("continuity_early_response");
     return continuity;

@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getDbInstance, resetDbInstance } from "@/lib/db/core";
+import { invalidateDbCache } from "@/lib/db/readCache";
 import { replaceModelIntelligenceBySource } from "../../src/lib/db/modelIntelligence.ts";
 import {
   QUALITY_CATEGORY_PLAN,
@@ -551,4 +552,135 @@ test("models that speak, listen or draw are never candidates; chat models with n
   const chat = ["nvidia/nvidia/nemotron-3-nano-omni", "openai/gpt-4o", "nvidia/nvidia/vila-vl"];
   use(TABLE.profile);
   assert.deepEqual(names(await rank([...media, ...chat], "medium")).sort(), [...chat].sort());
+});
+
+test("the job and the ranker leave out the same kinds of models, also by what a catalog says they give back", async () => {
+  const { saveModelsDevCapabilities, clearModelsDevCapabilities } =
+    await import("../../src/lib/modelsDevSync.ts");
+  const row = (output: string[]) => ({
+    tool_call: false,
+    reasoning: false,
+    attachment: false,
+    structured_output: false,
+    temperature: true,
+    modalities_input: JSON.stringify(["text"]),
+    modalities_output: JSON.stringify(output),
+    knowledge_cutoff: null,
+    release_date: null,
+    last_updated: null,
+    status: null,
+    family: null,
+    open_weights: false,
+    limit_context: 8_000,
+    limit_input: 8_000,
+    limit_output: 4_096,
+    interleaved_field: null,
+  });
+  saveModelsDevCapabilities({
+    gemini: { "songbird-3": row(["audio"]), "painter-chat-3": row(["image", "text"]) },
+  } as never);
+  try {
+    use(TABLE.profile);
+    const never = [
+      "gemini/songbird-3",
+      "nvidia/jina/jina-embeddings-v4",
+      "openai/house-ocr-latest",
+      "gemini/house-music-2.0",
+      "nvidia/house/house-t2v-14b",
+      "groq/openai/gpt-oss-safeguard-20b",
+    ];
+    const chat = ["gemini/painter-chat-3", "nvidia/house/voiceover-coder", "openai/gpt-4o"];
+    assert.deepEqual(names(await rank([...never, ...chat], "medium")).sort(), [...chat].sort());
+  } finally {
+    clearModelsDevCapabilities();
+  }
+});
+
+test("flag off: the candidates are the ones the ranking always had, also those of a full list", () => {
+  const model = (id: string) => ({
+    provider: providerOf(id),
+    model: id.slice(id.indexOf("/") + 1),
+    modelStr: id,
+    quotaRemaining: 100,
+    circuitBreakerState: "CLOSED",
+  });
+  const kept = ["openai/gpt-realtime-2", "gemini/gemini-3-flash-image", "openai/gpt-4o"];
+  const decide = () =>
+    rankFitFirstFreeCandidates({
+      candidates: [...kept, "nvidia/nvidia/nv-embedqa-e5-v5"].map(model) as never,
+      body: ASKS.medium,
+      zeroAdditionalCostProviders: ["openai", "gemini", "nvidia"],
+      settings: { ...fairSelectionSettings(), qualityFirst: true },
+      tiered: { enabled: false, simpleQualityFloor: 0.83, explorationShare: 0 },
+    }).ranked.map(({ candidate }) => candidate.modelStr);
+  assert.deepEqual(decide().sort(), [...kept].sort());
+});
+
+test("through the real handler: the model that served last does not come first again", async () => {
+  const { handleComboChat } = await import("../../open-sse/services/combo.ts");
+  const sticky = await import("../../open-sse/services/combo/sessionStickiness.ts");
+  sticky.__setStickinessConnectionFetcherForTests(async () => null as never);
+  sticky.__setStickinessHeadroomFetcherForTests(async () => null as never);
+  const models = [GROQ, HAIKU, SONNET];
+  const insert = getDbInstance().prepare(
+    `INSERT OR IGNORE INTO provider_connections (id,provider,auth_type,name,is_active,test_status,created_at,updated_at) VALUES (?,?,'api_key','fixture',1,'active',datetime('now'),datetime('now'))`
+  );
+  for (const provider of new Set(models.map(providerOf))) insert.run(`six-${provider}`, provider);
+  invalidateDbCache();
+  const noop = () => {};
+  const send = async (sessionId: string, ...turns: string[]) => {
+    const calls: string[] = [];
+    const combo = {
+      name: "six-way-handler",
+      strategy: "auto",
+      models: models.map((model) => ({ model })),
+      config: {
+        maxRetries: 0,
+        retryDelayMs: 0,
+        selectionPolicy: "fit-first-free",
+        zeroAdditionalCostProviders: [...new Set(models.map(providerOf))],
+      },
+    };
+    const response = await handleComboChat({
+      body: {
+        stream: false,
+        messages: turns.flatMap((content, i) => [
+          ...(i ? [{ role: "assistant", content: "ok" }] : []),
+          { role: "user", content },
+        ]),
+      },
+      combo,
+      allCombos: [combo],
+      handleSingleModel: async (_body: unknown, model: string) => {
+        calls.push(model);
+        return Response.json({
+          choices: [{ message: { role: "assistant", content: "served" }, finish_reason: "stop" }],
+        });
+      },
+      isModelAvailable: async () => true,
+      log: { info: noop, warn: noop, debug: noop, error: noop },
+      settings: { modelLockout: { enabled: false } },
+      relayOptions: { sessionId },
+    } as never);
+    assert.equal(response.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 50)); // who served is noted after the answer
+    return calls[0];
+  };
+  const hard = "Refactor the billing module and explain why. ".repeat(100);
+  try {
+    use(TABLE.profile);
+    sticky.clearAllStickyBindings();
+    assert.equal(await send("one", "hi"), GROQ);
+    assert.equal(await send("one", "hi", hard), SONNET, "same conversation, harder question");
+    assert.equal(await send("two", "hi", hard), SONNET, "another one that also began with hi");
+    // Without the profile the 15-minute rule still holds.
+    clear();
+    sticky.clearAllStickyBindings();
+    const first = await send("three", "hi");
+    assert.equal(await send("three", "hi", hard), first);
+  } finally {
+    sticky.clearAllStickyBindings();
+    sticky.__setStickinessConnectionFetcherForTests(null);
+    sticky.__setStickinessHeadroomFetcherForTests(null);
+  }
 });
