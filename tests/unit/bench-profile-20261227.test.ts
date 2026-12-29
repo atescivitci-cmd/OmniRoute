@@ -1,7 +1,9 @@
 /**
- * ROUTING_BENCH_PROFILE (2026-12-27): speed comes from equal tests, never from past traffic.
+ * ROUTING_BENCH_PROFILE (2026-12-27): speed comes from equal tests, never from past traffic; since
+ * 2026-12-28 quality too, and the rules hold for every request, however few candidates were tested.
+ * The files here carry no public rankings (six-way-quality-20261229.test.ts has those).
  * Goes through the real candidate assembly and ranker on a throwaway database, with the recorded
- * 2026-11-22 LMArena snapshot as ratings.
+ * 2026-11-22 LMArena snapshot as ratings, which only the ranking without the profile may read.
  */
 import "../../scripts/tools/replayIsolation.ts";
 import test from "node:test";
@@ -281,35 +283,37 @@ test("the measured numbers decide, not the provider: swapping two models' tests 
   assert.equal(winner(await rank(ids, SIMPLE)), OPUS);
 });
 
-test("grading by task size: a faster, lower-rated model wins simple; the top-rated one wins complex", async () => {
+test("grading by task size: a faster model with more mistakes wins simple; the one without wins complex", async () => {
   clearRows();
-  useProfile(profileText({ [OPUS]: every(2500), [NEMOTRON]: every(1000) }));
+  useProfile(profileText({ [OPUS]: every(2500), [NEMOTRON]: every(1000, 8) }));
   assert.equal(winner(await rank([OPUS, NEMOTRON], SIMPLE)), NEMOTRON);
   assert.equal(winner(await rank([OPUS, NEMOTRON], COMPLEX)), OPUS);
 });
 
-test("unrated models (Grok, local) that pass the tests win simple when clearly faster, never complex", async () => {
+test("a model the leaderboard does not list (Grok, local) is judged by its tests like any other", async () => {
   clearRows();
   const ids = [OPUS, SONNET, GROK, LOCAL];
+  const [slow, fast] = [every(9000), every(700)];
   useProfile(
-    profileText({
-      [OPUS]: every(3000),
-      [SONNET]: every(2500),
-      [GROK]: every(700),
-      [LOCAL]: every(500),
-    })
+    profileText({ [OPUS]: every(3000), [SONNET]: slow, [GROK]: fast, [LOCAL]: every(3000, 9) })
   );
-  const simple = await rank(ids, SIMPLE);
-  assert.deepEqual(order(simple).slice(0, 2), [LOCAL, GROK]);
-  assert.equal(simple.ranked[0].factors.qualitySource, "equal_tests_passed");
-  assert.equal(winner(await rank(ids, COMPLEX)), OPUS);
+  for (const body of Object.values(TIERS)) {
+    const decision = await rank(ids, body);
+    assert.equal(winner(decision), GROK, "as many right answers as the best, and the fastest");
+    assert.equal(decision.ranked[0].factors.qualitySource, "equal_tests");
+    assert.ok(order(decision).indexOf(OPUS) < order(decision).indexOf(LOCAL), "one wrong answer");
+    assert.equal(tieredOf(decision, LOCAL).qualityNorm, 0.9);
+  }
 
-  // Failed or not tested: no invented quality, and the record says why.
+  // Failed or not tested: behind the others, never dropped, and the record says why.
   useProfile(profileText({ [OPUS]: every(3000), [SONNET]: every(2500), [GROK]: every(300, 7) }));
-  assert.deepEqual(excluded(await rank(ids, SIMPLE)), [
-    "grok-4.20-0309-non-reasoning: failed_equal_tests",
-    "qwen3.6:35b-a3b: not_benchmarked",
-  ]);
+  for (const body of Object.values(TIERS)) {
+    const decision = await rank(ids, body);
+    assert.deepEqual(order(decision), [SONNET, OPUS, LOCAL, GROK]);
+    assert.deepEqual(excluded(decision), []);
+    assert.equal(tieredOf(decision, LOCAL).benchGroup, "untested");
+    assert.equal(tieredOf(decision, GROK).benchGroup, "unfit");
+  }
 });
 
 test("order in every tier: tested and fit, then untested, then failed, whatever the rating", async () => {
@@ -333,33 +337,29 @@ test("order in every tier: tested and fit, then untested, then failed, whatever 
   assert.deepEqual(order(await rank(ids, SIMPLE)), [OPUS, SONNET, NEMOTRON]);
 });
 
-test("a profile that covers less than half of the candidates does not take over", async () => {
+test("one tested candidate is enough: the profile ranks however little it covers", async () => {
   clearRows();
-  used(OPUS, 3000, 100);
-  const ids = [OPUS, SONNET, NEMOTRON];
-  useProfile(null);
-  const off = await rank(ids, COMPLEX);
+  const pool = [OPUS, SONNET, LUNA, "claude/claude-fable-5", "claude/claude-opus-4-6", FLASH];
   useProfile(profileText({ [NEMOTRON]: every(30_000, 8) }));
-  const group = async (pool: string[]) =>
-    (await rank(pool, COMPLEX)).ranked[0].factors.tiered?.benchStatus;
-  assert.equal(await group([OPUS, NEMOTRON]), "active", "half is enough");
-  assert.equal(await group([OPUS, SONNET, NEMOTRON]), "unavailable");
-  // One of five and just under half (three of seven) are not.
-  useProfile(
-    profileText({
-      [NEMOTRON]: every(900),
-      [FLASH]: every(900),
-      "claude/claude-opus-4-6": every(900),
-    })
-  );
-  const seven = [OPUS, SONNET, LUNA, "claude/claude-fable-5", NEMOTRON, FLASH];
-  assert.equal(await group(seven.slice(0, 5)), "unavailable");
-  assert.equal(await group([...seven, "claude/claude-opus-4-6"]), "unavailable");
-  useProfile(profileText({ [NEMOTRON]: every(30_000, 8) }));
-  const decision = await rank(ids, COMPLEX);
-  assert.deepEqual(order(decision), order(off));
-  assert.deepEqual(scores(decision), scores(off));
-  assert.equal(decision.ranked[0].factors.tiered?.benchStatus, "unavailable");
+  for (const body of Object.values(TIERS)) {
+    clearRows();
+    const clean = await rank([...pool, NEMOTRON], body);
+    assert.equal(winner(clean), NEMOTRON);
+    assert.equal(clean.ranked[0].factors.tiered?.benchStatus, "active");
+    // Heavy use of one of the untested ones changes nothing.
+    used(OPUS, 300, 500);
+    const after = await rank([...pool, NEMOTRON], body);
+    assert.deepEqual(order(after), order(clean));
+    assert.deepEqual(scores(after), scores(clean));
+    // Nobody here was tested: listed abilities order them, still not the traffic.
+    const none = await rank(pool, body);
+    assert.equal(none.ranked[0].factors.tiered?.benchStatus, "no_results");
+    assert.deepEqual(
+      order(none),
+      order(clean).filter((id) => id !== NEMOTRON)
+    );
+    assert.ok(none.ranked.every((e) => e.factors.qualitySource === "listed_capabilities"));
+  }
 });
 
 test("of two effort variants the one that passed the tests is used", async () => {
@@ -378,17 +378,16 @@ test("of two effort variants the one that passed the tests is used", async () =>
 
 test("passing the simple tests is good enough for a simple ask: the rating floor is not asked again", async () => {
   clearRows();
-  // A high floor puts every rated model below it; the small one passed the tests and is fastest.
   process.env.ROUTING_TIERED_SIMPLE_FLOOR = "0.9";
   try {
     const SMALL = "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b";
-    useProfile(profileText({ [OPUS]: every(3000), [SMALL]: every(500), [GROK]: every(14_000) }));
+    useProfile(profileText({ [OPUS]: every(3000), [SMALL]: every(500, 8), [GROK]: every(14_000) }));
     const decision = await rank([OPUS, SMALL, GROK], SIMPLE);
     assert.equal(winner(decision), SMALL);
     const small = decision.ranked[0].factors;
     assert.ok(small.qualityScore! < 0.9 && small.tiered?.belowFloor === false);
-    // An unrated model has one fixed quality, wherever the floor is set.
-    assert.equal(decision.ranked[order(decision).indexOf(GROK)].factors.qualityScore, 0.83);
+    // No fixed entry quality for a model without a rating: its own answers count.
+    assert.equal(decision.ranked[order(decision).indexOf(GROK)].factors.qualityScore, 1);
   } finally {
     delete process.env.ROUTING_TIERED_SIMPLE_FLOOR;
   }
@@ -425,35 +424,32 @@ test("a pool with only unrated models is ranked by its tests, not by its history
   assert.deepEqual(order(await rank([GROK, LOCAL], SIMPLE)), [LOCAL, GROK]);
 });
 
-test("no rating and no passed test set anywhere in the pool: exactly the ranking without the profile", async () => {
+test("no rating and no passed test set anywhere in the pool: still these rules, not the history", async () => {
   clearRows();
   const [LOW, HIGH] = ["xai/unlisted-model-low", "xai/unlisted-model-high"];
   const ids = [LOW, HIGH, LOCAL];
   used(LOW, 900, 40);
   used(LOCAL, 4000, 40);
-  // History the profile would otherwise clear, and a variant it would otherwise prefer.
   const patch = (candidate: Record<string, unknown>) => {
     if (candidate.provider === "ollama-local")
       candidate.failureAvoidance = { tier: 1, reason: "class_unreliable" };
   };
-  const failing = profileText({ [LOW]: every(500, 2), [LOCAL]: every(500, 2) });
+  useProfile(profileText({ [LOW]: every(900, 2), [LOCAL]: every(500, 2) }));
   for (const body of Object.values(TIERS)) {
-    useProfile(null);
-    const off = await rank(ids, body, "k", { patch });
-    useProfile(failing);
-    const on = await rank(ids, body, "k", { patch });
-    assert.deepEqual(order(on), order(off));
-    assert.deepEqual(scores(on), scores(off));
-    assert.deepEqual(excluded(on), excluded(off));
-    assert.deepEqual(
-      on.ranked.map((entry) => entry.factors.failureAvoidance?.reason),
-      off.ranked.map((entry) => entry.factors.failureAvoidance?.reason)
-    );
+    const decision = await rank(ids, body, "k", { patch });
+    // The untested variant stands for the model whose other variant failed.
+    assert.deepEqual(order(decision), [HIGH, LOCAL]);
+    assert.deepEqual(excluded(decision), ["unlisted-model-low: effort_variant_collapsed"]);
+    assert.ok(decision.ranked.every((entry) => !entry.factors.failureAvoidance));
+    assert.ok(decision.ranked.every((entry) => !entry.factors.qualityFallback));
   }
-  // One rated candidate is enough: then the failing ones go behind it.
-  useProfile(profileText({ [LOW]: every(500, 2), [LOCAL]: every(500, 2), [OPUS]: every(9000, 3) }));
-  const rated = await rank([...ids, OPUS], SIMPLE);
-  assert.equal(rated.ranked[0].factors.tiered?.benchStatus, "active");
+  // All failed: the least bad first. Nobody is dropped.
+  useProfile(profileText({ [LOW]: every(500, 2), [HIGH]: every(500, 2), [LOCAL]: every(500, 3) }));
+  for (const body of Object.values(TIERS)) {
+    const decision = await rank(ids, body, "k", { patch });
+    assert.equal(winner(decision), LOCAL);
+    assert.equal(decision.ranked.length, 2);
+  }
 });
 
 test("another effort or thinking variant is untested until it is tested itself", () => {
@@ -526,46 +522,65 @@ test("no try-outs on user requests while a profile is active", async () => {
   assert.equal(await tried(), 0);
 });
 
-test("missing, invalid or irrelevant profile: ranks exactly like the flag off, and says so", async () => {
-  clearRows();
-  used(OPUS, 3000, 300);
-  used(NEMOTRON, 1500, 300);
+test("missing, invalid or irrelevant profile: every model is untested, and past use still does not count", async () => {
   const ids = [OPUS, NEMOTRON, FLASH, GROK];
   const warn = console.warn;
   const warnings: string[] = [];
   console.warn = (message: string) => void warnings.push(String(message));
   try {
     for (const body of Object.values(TIERS)) {
-      useProfile(null);
-      const off = await rank(ids, body);
-      assert.equal(off.ranked[0].factors.tiered?.benchStatus, undefined);
-      const same = (decision: Decision) => {
-        assert.deepEqual(order(decision), order(off));
-        assert.deepEqual(scores(decision), scores(off));
-        assert.deepEqual(excluded(decision), excluded(off));
-      };
+      let expected: Decision | null = null;
       for (const [text, warned] of [
+        [null, 1],
         ["{", 1],
         [profileText({}), 1],
         [profileText({ [OPUS]: { tiers: { huge: {} } } }), 1],
         [profileText({ [SONNET]: every(500) }), 0], // valid, but nobody here was tested
         [profileText({ [OPUS]: every(500, 5, 5, 5) }), 0], // half a set is no test
       ] as const) {
-        useProfile(text);
+        useProfile(text ?? "");
+        if (text === null) fs.rmSync(FILE);
         warnings.length = 0;
-        const decision = await rank(ids, body);
-        same(decision);
-        assert.equal(decision.ranked[0].factors.tiered?.benchStatus, "unavailable");
+        for (const [favoured, ms] of [
+          [GROK, 300],
+          [FLASH, 60_000],
+        ] as const) {
+          clearRows();
+          used(favoured, ms, 300);
+          const decision = await rank(ids, body);
+          expected ??= decision;
+          assert.deepEqual(order(decision), order(expected));
+          assert.deepEqual(scores(decision), scores(expected));
+          assert.deepEqual(excluded(decision), []);
+          assert.equal(decision.ranked[0].factors.tiered?.benchStatus, "no_results");
+        }
         assert.equal(warnings.filter((w) => w.includes("[bench-profile]")).length, warned);
       }
-      fs.rmSync(FILE);
-      resetBenchProfileForTests();
-      same(await rank(ids, body));
-      useProfile(profileText({ [NEMOTRON]: every(60_000), [OPUS]: every(500) }));
-      same(await rank(ids, body, "k", { benchProfile: null }));
     }
   } finally {
     console.warn = warn;
+  }
+});
+
+test("without the profile (flag off, or null passed in) nothing of it is left in the ranking", async () => {
+  clearRows();
+  used(OPUS, 3000, 300);
+  used(NEMOTRON, 1500, 300);
+  const ids = [OPUS, NEMOTRON, FLASH, GROK];
+  for (const body of Object.values(TIERS)) {
+    useProfile(null);
+    const off = await rank(ids, body);
+    useProfile(profileText({ [NEMOTRON]: every(60_000), [OPUS]: every(500) }));
+    const nulled = await rank(ids, body, "k", { benchProfile: null });
+    assert.deepEqual(order(nulled), order(off));
+    assert.deepEqual(scores(nulled), scores(off));
+    assert.deepEqual(excluded(nulled), excluded(off));
+    for (const decision of [off, nulled]) {
+      assert.deepEqual(excluded(decision), ["grok-4.20-0309-non-reasoning: no_quality_key"]);
+      for (const { factors } of decision.ranked)
+        for (const name of ["benchStatus", "benchGroup", "benchTests", "ownPassShare"])
+          assert.equal(name in factors.tiered!, false, name);
+    }
   }
 });
 
@@ -622,9 +637,13 @@ test("the file is re-read when it changes, and an old one stays in use with a wa
     assert.equal(loadBenchProfile(env, now + 61_000)?.models.size, 2);
     assert.deepEqual(warnings, []);
     resetBenchProfileForTests();
-    assert.equal(loadBenchProfile(env, now + 15 * 86_400_000)?.models.size, 2);
+    // Rounds are monthly: a month and a few days is not old.
+    assert.equal(loadBenchProfile(env, now + 34 * 86_400_000)?.models.size, 2);
+    assert.equal(warnings.length, 0);
+    resetBenchProfileForTests();
+    assert.equal(loadBenchProfile(env, now + 36 * 86_400_000)?.models.size, 2);
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /more than 14 days old/);
+    assert.match(warnings[0], /more than 35 days old/);
   } finally {
     console.warn = warn;
   }

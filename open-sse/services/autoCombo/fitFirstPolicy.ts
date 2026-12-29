@@ -31,6 +31,7 @@ import { noThinkingIntent, noThinkingHandling } from "../reasoningEffortCompatib
 
 import type { ComboLike, DurableEvidenceNote } from "../combo/types.ts";
 import { getResolvedModelCapabilities } from "../modelCapabilities.ts";
+import { capabilityStrength } from "../capabilityStrength.ts";
 import { resolveCanonicalProviderModel } from "../model.ts";
 import {
   classifyTask,
@@ -45,11 +46,7 @@ import {
   type LightEvidenceCoverage,
   type LightWeights,
 } from "./lightEvidenceProfile.ts";
-import {
-  getTaskFitnessWithSource,
-  getTaskQualityWithSource,
-  leaderboardRatingScale,
-} from "./taskFitness.ts";
+import { getTaskFitnessWithSource, getTaskQualityWithSource } from "./taskFitness.ts";
 import type { BrokenNow } from "./qualityFirst.ts";
 import {
   demoteAvoidedCandidates,
@@ -63,15 +60,15 @@ import type { ProviderCandidate } from "./scoring.ts";
 import { quotaRankingFactor } from "./scoring.ts";
 import { tieredTaskTier } from "../taskAwareRouting.ts";
 import {
-  BENCH_MIN_COVERAGE,
   BENCH_SPEED_ANCHORS,
+  benchMinRankings,
   benchOrder,
   benchProfileEnabled,
+  benchQuality,
   benchStanding,
-  DEFAULT_RATING_PER_SCORE_POINT,
+  benchVariantOrder,
+  EMPTY_BENCH_PROFILE,
   loadBenchProfile,
-  testedQuality,
-  UNRATED_QUALITY,
   type BenchProfile,
   type BenchStanding,
 } from "./benchProfile.ts";
@@ -935,7 +932,11 @@ function isNonGenerativeSpecialtyModel(candidate: FitFirstCandidate): boolean {
     /(?:^|[/_.-])(?:embed(?:ding|qa)?|rerank(?:er)?)(?:$|[/_.-])/.test(model) ||
     model.includes("retriever") ||
     /(?:^|[/_.-])(?:guard|nemoguard)(?:$|[/_.-])/.test(model) ||
-    /content[-_.]?safety|topic[-_.]?control|safety[-_.]?guard/.test(model)
+    /content[-_.]?safety|topic[-_.]?control|safety[-_.]?guard/.test(model) ||
+    // A provider's full list also holds models that speak, listen or draw. They cannot answer a chat.
+    /(?:^|[/_.-])(?:whisper|tts|stt|asr|speech|transcri(?:be|ption)|realtime|moderation|image|imagen|dall-?e|stable-diffusion|sdxl|flux|video|sora|veo)(?:$|[/_.-]|\d)/.test(
+      model
+    )
   );
 }
 
@@ -1114,7 +1115,7 @@ function collapseEffortVariants(
   candidates: FitFirstCandidate[],
   tier: TaskTier,
   excluded: FitFirstExclusion[],
-  /** ROUTING_BENCH_PROFILE: only the variants of the best group (fit, untested, not fit) compete. */
+  /** ROUTING_BENCH_PROFILE: only the variants of the best group (BENCH_GROUPS) compete. */
   groupOf: (candidate: FitFirstCandidate) => number = () => 0
 ): FitFirstCandidate[] {
   const groups = new Map<string, FitFirstCandidate[]>();
@@ -1247,7 +1248,7 @@ function applySimpleTierExplorationAndEscalation(
     localTier: (provider: string) => number;
     belowFloor: (entry: RankedFitFirstCandidate) => number;
     unproven: (entry: RankedFitFirstCandidate) => number;
-    /** ROUTING_BENCH_PROFILE: tested and fit, untested, not fit (all 0 without it). */
+    /** ROUTING_BENCH_PROFILE: fit, waiting, not fit (benchOrder; all 0 without it). */
     benchRank: (entry: RankedFitFirstCandidate) => number;
     /** Exploration only (simple and medium fresh asks); the escalation tail is simple only. */
     explore: boolean;
@@ -1389,11 +1390,15 @@ export function rankFitFirstFreeCandidates(args: {
   const tieredConfig = args.tiered ?? tieredSettings();
   const tieredWanted = qualityFirst && tieredConfig.enabled === true;
   const tierInfo = tieredWanted ? tieredTaskTier(args.body) : null;
-  // ROUTING_BENCH_PROFILE (only on top of tiered): speed comes from equal tests, never from usage.
+  // ROUTING_BENCH_PROFILE (only on top of tiered): quality and speed come from the profile (equal
+  // tests, and the public rankings it carries), never from usage or the live leaderboard table,
+  // however few of this request's candidates were tested.
   const benchWanted =
     tieredWanted &&
     (args.benchProfile !== undefined ? args.benchProfile !== null : benchProfileEnabled());
-  let bench = benchWanted ? (args.benchProfile ?? loadBenchProfile()) : null;
+  const bench = benchWanted
+    ? (args.benchProfile ?? loadBenchProfile() ?? EMPTY_BENCH_PROFILE)
+    : null;
   // ROUTING_TOOLS_FROM_CATALOG: an UNKNOWN own-provider tool verdict (null) may be settled by the
   // models.dev catalog rows of the same model id; an explicit false anywhere still excludes.
   const toolsVerified = (candidate: FitFirstCandidate): boolean => {
@@ -1483,35 +1488,25 @@ export function rankFitFirstFreeCandidates(args: {
   };
   const benchBy = new Map<FitFirstCandidate, BenchStanding>();
   if (bench && tierInfo) {
-    const profile = bench;
+    const minRankings = benchMinRankings();
     const standings = new Map(
-      eligible.map((candidate) => [candidate, benchStanding(profile, candidate, tierInfo.tier)])
+      eligible.map((candidate) => [
+        candidate,
+        benchStanding(bench, candidate, tierInfo.tier, minRankings),
+      ])
     );
-    const collapsed: FitFirstExclusion[] = [];
-    const pool = collapseEffortVariants(eligible, tierInfo.tier, collapsed, (candidate) =>
-      benchOrder(standings.get(candidate))
+    eligible = collapseEffortVariants(eligible, tierInfo.tier, excluded, (candidate) =>
+      benchVariantOrder(standings.get(candidate)!)
     );
-    const tested = pool.filter((candidate) => standings.get(candidate)!.group !== "untested");
-    // Speed and fitness only rank candidates that have a quality to weigh: a leaderboard rating or a
-    // passed test set. With neither anywhere in the pool the request goes to the blended ranking, so
-    // the profile must not have changed the variants or the demotions on the way there.
-    const scorable = pool.some(
-      (candidate) =>
-        standings.get(candidate)!.group === "fit" ||
-        !ratedQuality(candidate).source.startsWith("neutral")
-    );
-    if (scorable && tested.length > 0 && tested.length >= pool.length * BENCH_MIN_COVERAGE) {
-      eligible = pool;
-      excluded.push(...collapsed);
-      for (const candidate of pool) benchBy.set(candidate, standings.get(candidate)!);
+    for (const candidate of eligible) {
+      benchBy.set(candidate, standings.get(candidate)!);
       // Verdicts over a day of traffic are history, and more past successes would lift them. What is
       // wrong right now (broken now, a recent stall or empty answer) stays.
-      for (const candidate of pool)
-        if (candidate.failureAvoidance?.reason.startsWith("class_"))
-          candidate.failureAvoidance = null;
-    } else bench = null;
-  }
-  if (tierInfo && !bench) eligible = collapseEffortVariants(eligible, tierInfo.tier, excluded);
+      if (candidate.failureAvoidance?.reason.startsWith("class_"))
+        candidate.failureAvoidance = null;
+    }
+  } else if (tierInfo) eligible = collapseEffortVariants(eligible, tierInfo.tier, excluded);
+  const benchAny = [...benchBy.values()].some((standing) => standing.group !== "untested");
   const benchRank = (entry: { candidate: FitFirstCandidate }) =>
     benchOrder(benchBy.get(entry.candidate));
   const requestClass = fair.classEvidence && !qualityFirst ? deriveRequestClass(args.body) : null;
@@ -1605,16 +1600,29 @@ export function rankFitFirstFreeCandidates(args: {
   let qualityFallback: "no_measured_candidates" | undefined;
   if (qualityFirst) {
     for (const candidate of eligible) {
-      let quality = ratedQuality(candidate);
-      // Not on the leaderboard, but it passed the same tests as everyone: it competes at one
-      // fixed quality.
-      if (quality.source.startsWith("neutral") && benchBy.get(candidate)?.group === "fit")
-        quality = {
-          ...quality,
-          score: UNRATED_QUALITY,
-          source: "equal_tests_passed",
-        };
-      qualityByCandidate.set(candidate, quality);
+      const standing = benchBy.get(candidate);
+      qualityByCandidate.set(
+        candidate,
+        standing
+          ? {
+              score: benchQuality(
+                standing,
+                capabilityStrength(getResolvedModelCapabilities(candidateModelString(candidate))),
+                bench!.ranked
+              ),
+              source:
+                standing.group === "untested"
+                  ? standing.public
+                    ? "public_rankings"
+                    : "listed_capabilities"
+                  : standing.public
+                    ? "public_rankings_and_equal_tests"
+                    : "equal_tests",
+              category: tierInfo!.tier,
+              key: null,
+            }
+          : ratedQuality(candidate)
+      );
     }
     const measured = [...qualityByCandidate.values()]
       .filter((quality) => !quality.source.startsWith("neutral"))
@@ -1654,11 +1662,7 @@ export function rankFitFirstFreeCandidates(args: {
       excluded.push({
         provider: candidate.provider,
         model: candidate.model,
-        reason: !bench
-          ? "no_quality_key"
-          : benchBy.get(candidate)?.group === "unfit"
-            ? "failed_equal_tests"
-            : "not_benchmarked",
+        reason: "no_quality_key",
         provenance: candidate.provenance,
       });
       return false;
@@ -1703,15 +1707,10 @@ export function rankFitFirstFreeCandidates(args: {
     const poolEstimate = bench
       ? poolMedian(testedPool)
       : poolMedian(measuredPool.map((c) => c.speedEvidence!.expectedMs));
-    const ratingPerPoint = bench
-      ? (leaderboardRatingScale(qualityTask) ?? DEFAULT_RATING_PER_SCORE_POINT)
-      : 0;
     eligible.forEach((candidate) => {
       const quality = qualityByCandidate.get(candidate)!;
       const standing = benchBy.get(candidate);
-      const qualityNorm = standing
-        ? testedQuality(standing, quality.score, measuredBest, ratingPerPoint)
-        : normalizeQuality(quality.score, measuredBest);
+      const qualityNorm = standing ? quality.score : normalizeQuality(quality.score, measuredBest);
       // With a profile the usage record is not read at all: not as a value, a cap or a tie.
       const speed = bench ? null : (candidate.speedEvidence ?? null);
       const testedMs = benchBy.get(candidate)?.expectedMs ?? undefined;
@@ -1766,23 +1765,30 @@ export function rankFitFirstFreeCandidates(args: {
         ...(standing && {
           benchGroup: standing.group,
           benchTests: { n: standing.n, passed: standing.passed },
+          ...(standing.n > 0 && { ownPassShare: round(standing.passed / standing.n) }),
+          ...(standing.public && {
+            publicScore: standing.public.score,
+            publicRankings: standing.public.rankings,
+          }),
         }),
         speedScope: speed ? speed.scope : null,
         priorMs: bench ? null : finiteOrNull(candidate.speedPriorMs),
         speedSource,
-        ...(benchWanted && { benchStatus: bench ? ("active" as const) : ("unavailable" as const) }),
+        ...(benchWanted && {
+          benchStatus: benchAny ? ("active" as const) : ("no_results" as const),
+        }),
         estimateMs: estimateMs === null ? null : Math.round(estimateMs),
         ...(candidate.effortSiblings?.length && {
           effortVariantsCollapsed: candidate.effortSiblings.length,
         }),
         ...(tier === "simple" && {
           qualityFloor: tieredConfig.simpleQualityFloor,
-          // No quality data never clears the floor: unknown is not proven good enough. Passing the
-          // equal simple tests IS that proof.
-          belowFloor:
-            benchBy.get(candidate)?.group !== "fit" &&
-            (quality.source.startsWith("neutral") ||
-              quality.score < tieredConfig.simpleQualityFloor - 1e-9),
+          // No quality data never clears the floor: unknown is not proven good enough. With equal
+          // tests, passing the simple ones IS that proof.
+          belowFloor: standing
+            ? standing.group !== "fit"
+            : quality.source.startsWith("neutral") ||
+              quality.score < tieredConfig.simpleQualityFloor - 1e-9,
           escalationScore: round(tieredScore("medium", qualityNorm, speedNorm)),
         }),
       };

@@ -1,0 +1,86 @@
+{
+  "_about": "How a model's name is brought to one key, so that the rankings and the gateway mean the same model. Data only. 'replace' runs in order on the lower-case name with dashes; 'whole' joins (with =) a word that belongs to the model's own name, so that it is not taken for a setting; a trailing word of 'settings' names a way to run the model, not another model; 'aliases' are exact keys, and 'gateway_aliases' are used for the gateway's own ids only. Add one there when a new model stays 'waiting for rankings' although a ranking lists it.",
+  "whole": [
+    ["^(qwen[\\d-]*)-(max)(?=-|$)", "$1=$2"],
+    ["^(qwen3-\\d+b-a\\d+b|qwen3-next-80b-a3b|kimi-k2)-(thinking)(?=-|$)", "$1=$2"],
+    ["^(mistral|magistral|devstral)-(medium)(?=-|$)", "$1=$2"],
+    ["^(gpt-5-1-codex)-(max)(?=-|$)", "$1=$2"],
+    ["^(phi-4|phi-4-mini)-(reasoning)(?=-|$)", "$1=$2"],
+    ["^(o1)-(preview)(?=-|$)", "$1=$2"]
+  ],
+  "settings": [
+    "thinking",
+    "adaptive",
+    "auto",
+    "max",
+    "xhigh",
+    "high",
+    "medium",
+    "low",
+    "minimal",
+    "none",
+    "effort",
+    "standard",
+    "non-reasoning",
+    "reasoning",
+    "web-x?-?search",
+    "code-execution",
+    "cost-optimized",
+    "preview",
+    "nvfp4",
+    "fp8",
+    "tput",
+    "it",
+    "instruct",
+    "\\d{1,3}k",
+    "1024",
+    "12000",
+    "16000",
+    "24000",
+    "128000"
+  ],
+  "replace": [
+    ["^(fable|opus|sonnet|haiku)-", "claude-$1-"],
+    ["^nemotron-super-vl-3-5", "nemotron-3-5-super-vl"],
+    [
+      "^(nemotron-3-5-lightning|nemotron-3-5-super-vl|nemotron-3-ultra|nemotron-3-nano-omni)-\\d+b-a\\d+b$",
+      "$1"
+    ],
+    ["^(qwen3-235b-a22b-thinking)-2507$", "$1"],
+    ["^gpt-4o-(05-13|08-06|11-20)$", "gpt-4o"],
+    ["-(0813|0731|0902|1017|1214|0309|07-18|09-2025|beta)(?=-|$)", ""],
+    ["^qwen-3", "qwen3"],
+    ["^(gpt-\\d.*-(?:sol|terra|luna|astra))-ultra$", "$1"]
+  ],
+  "aliases": {
+    "inkling-small-2": "inkling-2-small"
+  },
+  "gateway_aliases": {
+    "mistral-large-4-1t-a52b": "mistral-large-4",
+    "llama-3-3-70b-versatile": "llama-3-3-70b",
+    "llama-4-scout-17b-16e": "llama-4-scout",
+    "llama-4-maverick-17b-128e": "llama-4-maverick"
+  },
+  "not_a_model": { "terminal_bench": ["fusion"] },
+  "not_chat": [
+    "embed",
+    "rerank",
+    "whisper",
+    "tts",
+    "asr",
+    "ocr",
+    "speech",
+    "transcribe",
+    "voice",
+    "image",
+    "video",
+    "music",
+    "moderation",
+    "guard",
+    "safeguard",
+    "nemoguard",
+    "content-safety",
+    "topic-control",
+    "realtime"
+  ]
+}

@@ -1,7 +1,7 @@
 /**
- * 2026-12-28: while the equal tests rank, quality is what a model answered right in them, with the
- * public leaderboard as a second opinion; and a model that answers nothing waits its turn.
- * Real candidate assembly and ranker on a throwaway database, recorded 2026-11-22 ratings.
+ * 2026-12-28: while the equal tests rank, quality is what a model answered right in them and the
+ * leaderboard table of the ranking without them is not read; and a model that answers nothing waits
+ * its turn. Real candidate assembly and ranker on a throwaway database, recorded 2026-11-22 ratings.
  */
 import "../../scripts/tools/replayIsolation.ts";
 import test from "node:test";
@@ -10,10 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getDbInstance, resetDbInstance } from "@/lib/db/core";
-import {
-  getRatingPerScorePoint,
-  replaceModelIntelligenceBySource,
-} from "../../src/lib/db/modelIntelligence.ts";
+import { replaceModelIntelligenceBySource } from "../../src/lib/db/modelIntelligence.ts";
 import {
   QUALITY_CATEGORY_PLAN,
   QUALITY_SOURCE,
@@ -25,8 +22,9 @@ import { rankFitFirstFreeCandidates } from "../../open-sse/services/autoCombo/fi
 import { fairSelectionSettings } from "../../open-sse/services/autoCombo/fairSelectionSettings.ts";
 import { deriveRequestClass } from "../../open-sse/services/autoCombo/requestClass.ts";
 import {
+  benchQuality,
   resetBenchProfileForTests,
-  testedQuality,
+  type BenchStanding,
 } from "../../open-sse/services/autoCombo/benchProfile.ts";
 import {
   computeNotAnswering,
@@ -181,52 +179,45 @@ function used(id: string, minutesAgo: number, code: string | null, status = code
     );
 }
 
-test("quality is the tests passed plus the leaderboard's opinion, which counts as ten tests", () => {
-  assert.equal(testedQuality({ n: 10, passed: 10 }, 0.9, 0.9, 1000), 1);
-  assert.equal(testedQuality({ n: 10, passed: 0 }, 0.9, 0.9, 1000), 0.5);
-  // 400 rating points behind: people prefer it once in eleven times, so 2/11 of the credit.
-  const far = testedQuality({ n: 10, passed: 10 }, 0.5, 0.9, 1000);
-  assert.ok(Math.abs(far - (10 + 10 * (2 / 11)) / 20) < 1e-12);
-  // Untested: the leaderboard alone. More tests: they count for more.
-  assert.ok(Math.abs(testedQuality({ n: 0, passed: 0 }, 0.5, 0.9, 1000) - 2 / 11) < 1e-12);
-  assert.ok(testedQuality({ n: 40, passed: 40 }, 0.5, 0.9, 1000) > 0.83);
-  // Always between 0 and 1, never better for a lower rating or for fewer right answers.
-  for (const n of [0, 5, 10, 40])
+test("quality without public rankings is the share answered right; untested stays below every fit model", () => {
+  const tested = (n: number, passed: number): BenchStanding => ({
+    group: passed / n >= 0.8 ? "fit" : "unfit",
+    expectedMs: 1000,
+    n,
+    passed,
+  });
+  const untested: BenchStanding = { group: "untested", expectedMs: null, n: 0, passed: 0 };
+  for (const n of [5, 10, 40])
     for (let passed = 0; passed <= n; passed++)
-      for (const score of [0.4, 0.6, 0.83, 0.98]) {
-        const value = testedQuality({ n, passed }, score, 0.98, 1216);
-        assert.ok(value >= 0 && value <= 1);
-        assert.ok(value <= testedQuality({ n, passed }, score + 0.01, 0.98, 1216));
-        if (passed < n)
-          assert.ok(value < testedQuality({ n, passed: passed + 1 }, score, 0.98, 1216));
-      }
-});
-
-test("the rating scale is read back exactly from the stored leaderboard", () => {
-  for (const { category, tasks } of QUALITY_CATEGORY_PLAN) {
-    const ratings = SNAPSHOT.categories[category].map((row) => Number(row.rating));
-    const expected = (Math.max(...ratings) - Math.min(...ratings)) / 0.58;
-    for (const task of tasks) {
-      const scale = getRatingPerScorePoint(task, QUALITY_SOURCE)!;
-      assert.ok(Math.abs(scale - expected) < 0.01 * expected, `${task}: ${scale} vs ${expected}`);
-    }
+      for (const strength of [0, 0.5, 1])
+        assert.equal(benchQuality(tested(n, passed), strength, false), passed / n);
+  assert.equal(benchQuality(untested, 0.5, false), 0.4);
+  for (const strength of [-1, 0, 0.5, 1, 7, NaN]) {
+    const value = benchQuality(untested, strength, false);
+    assert.ok(value >= 0 && value <= 0.8, `${strength}: ${value}`);
   }
-  assert.equal(getRatingPerScorePoint("coding", "nobody"), null);
 });
 
-test("a model that passed every medium test and is much faster wins medium; complex stays with the top-rated one", async () => {
+test("with every test passed the fastest wins at every size, whatever the leaderboard says", async () => {
   clearRows();
   useProfile(MEASURED);
   const ids = [SONNET, OPUS, FAST];
+  for (const body of [SIMPLE, MEDIUM, COMPLEX]) {
+    const ranked = await rank(ids, body);
+    assert.deepEqual(
+      ranked.map(({ id }) => id),
+      [FAST, SONNET, OPUS]
+    );
+    assert.deepEqual(ranked[0].tests, { n: 10, passed: 10 });
+  }
+  // Two wrong answers: still first where speed counts most, no longer where quality does.
+  useProfile({ ...MEASURED, [FAST]: { ...MEASURED[FAST], passed: 8 } });
   assert.equal((await rank(ids, SIMPLE))[0].id, FAST);
-  const medium = await rank(ids, MEDIUM);
-  assert.equal(medium[0].id, FAST);
-  assert.deepEqual(medium[0].tests, { n: 10, passed: 10 });
-  assert.notEqual((await rank(ids, COMPLEX))[0].id, FAST, "ten short questions do not settle this");
+  assert.equal((await rank(ids, COMPLEX))[0].id, SONNET);
   useProfile(null);
 });
 
-test("wrong answers cost quality: 8 of 10 scores below 10 of 10 at the same speed and rating", async () => {
+test("wrong answers cost quality: 8 of 10 scores below 10 of 10 at the same speed", async () => {
   clearRows();
   const twin = "github/claude-sonnet-5-5";
   const same: [number, number, number] = [3000, 6000, 9000];
@@ -238,7 +229,7 @@ test("wrong answers cost quality: 8 of 10 scores below 10 of 10 at the same spee
     for (const body of [SIMPLE, MEDIUM, COMPLEX]) {
       const [first, second] = await rank([SONNET, twin], body);
       assert.equal(first.id, better);
-      assert.ok(Math.abs(first.quality - second.quality - 0.1) < 1e-9, "2 of 20 votes");
+      assert.ok(Math.abs(first.quality - second.quality - 0.2) < 1e-9, "2 of 10");
     }
   }
   useProfile(null);
@@ -261,12 +252,13 @@ test("no provider is named: the same results under other provider names rank the
   useProfile(null);
 });
 
-test("a model without a rating is judged by its tests and the same neutral entry everywhere", async () => {
+test("a model without a rating is judged by its tests alone, like every other", async () => {
   clearRows();
-  useProfile({ ...MEASURED, [GROK]: { ms: [694, 1807, 5000] } });
+  useProfile({ ...MEASURED, [GROK]: { ms: [694, 1807, 5000], passed: 9 } });
   const medium = await rank([SONNET, GROK], MEDIUM);
   assert.equal(medium[0].id, GROK);
-  assert.ok(medium[0].quality < 1 && medium[0].quality > 0.5);
+  assert.equal(medium[0].quality, 0.9);
+  assert.equal((await rank([SONNET, GROK], COMPLEX))[0].id, SONNET);
   useProfile(null);
 });
 

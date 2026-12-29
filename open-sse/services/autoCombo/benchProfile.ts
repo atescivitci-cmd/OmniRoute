@@ -14,30 +14,32 @@
  * decides is AVAILABILITY right now (broken now, recent stall or empty answer, quota). Verdicts over
  * a day of traffic (slow lately, unreliable lately) are history and are not read.
  *
- * Rules per tier, identical for every model, rated or not:
+ * Rules per tier, identical for every model (owner, 2026-12-28 and 29):
  *   - tested: took exactly the number of tests the file declares. Same count for everyone, so there
  *     is no sample size to shrink by. Speed = median time / share answered.
- *   - fit: answered at least BENCH_MIN_PASS_SHARE of them correctly.
- *   - order: tested and fit, then untested, then tested and not fit. A rated model is never dropped
- *     for it, so a request is still served when the first group is empty, but an untested or failing
- *     model never passes a proven one ("variety only when proven").
- *   - good enough for a simple ask: passing the simple tests answers that directly, so the rating
- *     floor of the simple tier is not asked again of a model that passed.
- *   - quality (testedQuality): the share of the tier's tests answered correctly, with the public
- *     leaderboard as a second opinion that counts like LEADERBOARD_WEIGHT_TESTS more tests. The
- *     leaderboard is people voting for the answer they like better, so it enters as what a rating gap
- *     means: how often people still prefer this model to the pool's best. The ranking without the
- *     profile gives no credit at all from 0.2 score points down, about 240 to 300 rating points,
- *     where people still prefer the lower model one time in five: that ruler, not our tests, kept
- *     medium work on the leaderboard's favourites (2026-12-28).
- *   - a model the leaderboard does not list is entered there at UNRATED_QUALITY once it is fit.
- *     Unrated and not fit: excluded, as without the profile.
+ *   - quality (benchQuality): plain average of five public rankings and our own tests, one sixth
+ *     each: (5 x public score + share answered correctly) / 6. The file brings the public score
+ *     ready made (scripts/model-ranking.mjs): the plain mean over the rankings that list the model.
+ *     A file without `rankings` (our tests alone): the share answered correctly, nothing else.
+ *   - three groups, in this order, and nobody is dropped, so a request is still served when the
+ *     first is empty:
+ *       fit       answered at least BENCH_MIN_PASS_SHARE correctly and is on enough rankings
+ *                 (benchMinRankings; not asked of a file without `rankings`)
+ *       waiting   not tested yet ("untested"), or passed but on too few rankings ("unranked")
+ *       unfit     tested and failed
+ *   - inside waiting the same formula and weights hold, and what is not known gets a cautious
+ *     stand-in: an untested model counts as if it had just passed (BENCH_MIN_PASS_SHARE) and has the
+ *     median speed of the tested candidates. A model that no ranking lists goes after those that
+ *     are listed; its listed capabilities (capabilityStrength: thinking, tools, context and answer
+ *     size), times BENCH_MIN_PASS_SHARE, take the place of the public score.
  *   - an id is matched exactly (after provider aliases) or by an explicit alias. Another effort or
  *     thinking variant is another way to run the model with another speed, so it is untested until
- *     it is tested itself.
+ *     it is tested itself, and never goes before a variant of the same model that passed.
  *
- * No usable file, or fewer than half of the request's candidates tested for its tier: the ranking is
- * exactly the one without the flag, and the decision record says so (benchStatus "unavailable").
+ * These rules hold for every request while the flag is on. Few tested candidates, none, or no usable
+ * file only means more waiting ones: the request never goes back to a ranking that reads past
+ * traffic or the live leaderboard table. A file that becomes unreadable leaves the last good one in
+ * use.
  *
  * Nothing here reads a provider, vendor or client name.
  */
@@ -65,21 +67,16 @@ export const BENCH_SPEED_ANCHORS: Record<TaskTier, { fastMs: number; slowMs: num
 export const BENCH_MIN_TESTS = 5;
 /** Share of the tier's tests a model must answer correctly to be fit for it. */
 export const BENCH_MIN_PASS_SHARE = 0.8;
-/** Share of a request's candidates that must be tested; below it the profile would rank by coverage. */
-export const BENCH_MIN_COVERAGE = 0.5;
-/** Quality of a fit model without a leaderboard rating: what the simple floor asks by default. */
-export const UNRATED_QUALITY = 0.83;
+/** A model needs a place in this many of the five public rankings (owner, 2026-12-29). */
+export const BENCH_MIN_RANKINGS = 2;
+export const ENV_BENCH_MIN_RANKINGS = "ROUTING_BENCH_MIN_RANKINGS";
+/** Each public ranking weighs as much as our own tests. */
+const PUBLIC_RANKINGS = 5;
 /**
- * How many tests the leaderboard's opinion counts as. Same n / (n + 10) as the speed evidence
- * (tieredSelection SPEED_MIN_SAMPLES): with 10 tests both count half, with 40 tests ours count 80 %.
- * Ten right out of ten still leaves a true rate of 74 % possible (95 % confidence), so ten tests
- * alone must not decide what is good enough for complex work.
+ * An older profile stays in use (it is still equal for everyone) and logs a warning. Rounds are
+ * monthly: 31 days and a few to finish one.
  */
-export const LEADERBOARD_WEIGHT_TESTS = 10;
-/** Rating points per whole score point when the leaderboard table cannot say (its scale is 1,216+). */
-export const DEFAULT_RATING_PER_SCORE_POINT = 1_216;
-/** An older profile stays in use (it is still equal for everyone) and logs a warning. */
-export const BENCH_STALE_MS = 14 * 24 * 3_600_000;
+export const BENCH_STALE_MS = 35 * 24 * 3_600_000;
 export const BENCH_RECHECK_MS = 60_000;
 export const MAX_BENCH_FILE_BYTES = 1024 * 1024;
 const MAX_MODELS = 5_000;
@@ -94,19 +91,33 @@ export interface BenchCell {
   ok: number;
   passed: number;
 }
-export type BenchModel = Partial<Record<TaskTier, BenchCell>>;
+/** Plain mean (0 to 100) over the public rankings that list the model, and how many do. */
+export interface BenchPublic {
+  score: number;
+  rankings: number;
+}
+export type BenchModel = Partial<Record<TaskTier, BenchCell>> & { public?: BenchPublic };
 export interface BenchProfile {
   generatedAt: number;
   tests: Record<TaskTier, number>;
+  /** The file carries the public rankings, so they count. */
+  ranked: boolean;
   models: Map<string, BenchModel>;
   /** The model's tests under this exact id or an explicit alias. Null: not in the file. */
   resolve(provider: string, model: string): BenchModel | null;
 }
 export type BenchParse = { ok: true; profile: BenchProfile } | { ok: false; reason: string };
 
-/** One candidate's standing in one tier. `expectedMs` only when tested; untested: 0 of 0 tests. */
-export type BenchStanding = { n: number; passed: number } & (
-  { group: "fit" | "unfit"; expectedMs: number } | { group: "untested"; expectedMs: null }
+/** Best first. "unranked": passed our tests, but is on too few public rankings. */
+export const BENCH_GROUPS = ["fit", "unranked", "untested", "unfit"] as const;
+export type BenchGroup = (typeof BENCH_GROUPS)[number];
+/**
+ * One candidate's standing in one tier. `expectedMs` only when tested; untested: 0 of 0 tests.
+ * `public` only when the file carries the rankings and at least one lists the model.
+ */
+export type BenchStanding = { n: number; passed: number; public?: BenchPublic } & (
+  | { group: Exclude<BenchGroup, "untested">; expectedMs: number }
+  | { group: "untested"; expectedMs: null }
 );
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -158,6 +169,14 @@ function parseCells(raw: unknown): BenchModel | string {
   return cells;
 }
 
+function parsePublic(raw: unknown): BenchPublic | null {
+  if (!isObject(raw)) return null;
+  const { score, rankings } = raw;
+  if (typeof score !== "number" || !(score >= 0 && score <= 100)) return null;
+  if (!isCount(rankings) || rankings < 1 || rankings > PUBLIC_RANKINGS) return null;
+  return { score, rankings };
+}
+
 /** Strict validation of the profile text. One bad entry rejects the file. Never throws. */
 export function parseBenchProfile(text: string): BenchParse {
   const bad = (reason: string): BenchParse => ({ ok: false, reason });
@@ -178,6 +197,8 @@ export function parseBenchProfile(text: string): BenchParse {
       return bad(`tests.${tier} must be at least ${BENCH_MIN_TESTS}`);
     tests[tier] = count;
   }
+  if (data.rankings !== undefined && !isObject(data.rankings))
+    return bad("rankings is not an object");
   if (!isObject(data.models)) return bad("models is not an object");
   const entries = Object.entries(data.models);
   if (entries.length === 0) return bad("no models");
@@ -192,6 +213,11 @@ export function parseBenchProfile(text: string): BenchParse {
     if (!isObject(value)) return bad(`model "${label}" is not an object`);
     const cells = parseCells(value.tiers);
     if (typeof cells === "string") return bad(`model "${label}": ${cells}`);
+    if (value.public !== undefined) {
+      const rating = parsePublic(value.public);
+      if (!rating) return bad(`model "${label}": public score invalid`);
+      cells.public = rating;
+    }
     const list = value.aliases ?? [];
     if (!Array.isArray(list) || list.length > MAX_ALIASES)
       return bad(`model "${label}": aliases invalid`);
@@ -212,46 +238,66 @@ export function parseBenchProfile(text: string): BenchParse {
     const key = benchKey(provider, model);
     return key ? (models.get(key) ?? models.get(aliases.get(key) ?? "") ?? null) : null;
   };
-  return { ok: true, profile: { generatedAt, tests, models, resolve } };
+  const ranked = data.rankings !== undefined;
+  return { ok: true, profile: { generatedAt, tests, ranked, models, resolve } };
+}
+
+/** Whole number from 0 to 5; anything else, or nothing: BENCH_MIN_RANKINGS. */
+export function benchMinRankings(env: NodeJS.ProcessEnv = process.env): number {
+  const text = String(env[ENV_BENCH_MIN_RANKINGS] ?? "").trim();
+  return /^[0-5]$/.test(text) ? Number(text) : BENCH_MIN_RANKINGS;
 }
 
 export function benchStanding(
   profile: BenchProfile,
   candidate: { provider: string; model: string },
-  tier: TaskTier
+  tier: TaskTier,
+  minRankings = benchMinRankings()
 ): BenchStanding {
-  const cell = profile.resolve(candidate.provider, candidate.model)?.[tier];
+  const model = profile.resolve(candidate.provider, candidate.model);
+  const cell = model?.[tier];
+  const rating = (profile.ranked && model?.public) || undefined;
+  const listed = rating ? { public: rating } : {};
   if (!cell || cell.n !== profile.tests[tier])
-    return { group: "untested", expectedMs: null, n: 0, passed: 0 };
+    return { group: "untested", expectedMs: null, n: 0, passed: 0, ...listed };
+  const passed = cell.passed / cell.n >= BENCH_MIN_PASS_SHARE - 1e-9;
+  const onEnough = !profile.ranked || (rating?.rankings ?? 0) >= minRankings;
   return {
     n: cell.n,
     passed: cell.passed,
-    group: cell.passed / cell.n >= BENCH_MIN_PASS_SHARE - 1e-9 ? "fit" : "unfit",
+    group: !passed ? "unfit" : onEnough ? "fit" : "unranked",
     expectedMs: cell.ok === 0 ? Number.POSITIVE_INFINITY : cell.p50Ms / (cell.ok / cell.n),
+    ...listed,
   };
 }
 
 /**
- * Quality credit in [0, 1] while a profile ranks: tests passed, plus the leaderboard's opinion.
- * `score` and `bestScore` are leaderboard scores; `ratingPerPoint` turns their gap into rating points.
+ * Quality credit in [0, 1], see the rules above. `ranked`: the profile carries the public rankings.
+ * `listedStrength`: listed capabilities (0 to 1), used only where a public score or, in a file
+ * without rankings, any result is missing.
  */
-export function testedQuality(
-  standing: { n: number; passed: number },
-  score: number,
-  bestScore: number,
-  ratingPerPoint: number
+export function benchQuality(
+  standing: BenchStanding,
+  listedStrength: number,
+  ranked: boolean
 ): number {
-  const gap = Math.max(0, bestScore - score) * ratingPerPoint;
-  // Twice the share of votes it gets against the best: 1 for the best itself.
-  const preferred = 2 / (1 + 10 ** (gap / 400));
-  return (
-    (standing.passed + LEADERBOARD_WEIGHT_TESTS * preferred) /
-    (standing.n + LEADERBOARD_WEIGHT_TESTS)
-  );
+  const tested = standing.group !== "untested";
+  const own = tested ? standing.passed / standing.n : BENCH_MIN_PASS_SHARE;
+  const listed = BENCH_MIN_PASS_SHARE * Math.max(0, Math.min(1, listedStrength || 0));
+  if (!ranked) return tested ? own : listed;
+  const rating = standing.public ? standing.public.score / 100 : listed;
+  return (PUBLIC_RANKINGS * rating + own) / (PUBLIC_RANKINGS + 1);
 }
 
-export const benchOrder = (standing: BenchStanding | undefined): number =>
-  !standing || standing.group === "fit" ? 0 : standing.group === "untested" ? 1 : 2;
+/** Place of a candidate's group: fit, waiting on a public ranking, waiting on none, unfit. */
+export const benchOrder = (standing: BenchStanding | undefined): number => {
+  if (!standing || standing.group === "fit") return 0;
+  return standing.group === "unfit" ? 3 : standing.public ? 1 : 2;
+};
+
+/** Which effort variants of one model may stand for it: one that passed before an untested one. */
+export const benchVariantOrder = (standing: BenchStanding): number =>
+  BENCH_GROUPS.indexOf(standing.group);
 
 export function benchProfileEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return ["1", "true", "yes", "on"].includes(
@@ -261,46 +307,62 @@ export function benchProfileEnabled(env: NodeJS.ProcessEnv = process.env): boole
   );
 }
 
+/** Stands in while there is no usable file: every model is untested. */
+export const EMPTY_BENCH_PROFILE: BenchProfile = {
+  generatedAt: 0,
+  tests: { simple: BENCH_MIN_TESTS, medium: BENCH_MIN_TESTS, complex: BENCH_MIN_TESTS },
+  ranked: false,
+  models: new Map(),
+  resolve: () => null,
+};
+
 let cache: { file: string; at: number; state: string; profile: BenchProfile | null } | null = null;
 
-/** The loaded profile, or null when there is no usable file. Re-checked at most once a minute. */
+/**
+ * The loaded profile, or null when no usable file was ever read. Re-checked at most once a minute.
+ * A file that turns missing or invalid while the gateway runs leaves its last good content in use.
+ */
 export function loadBenchProfile(
   env: NodeJS.ProcessEnv = process.env,
   now = Date.now()
 ): BenchProfile | null {
   const file = String(env[ENV_BENCH_PROFILE_FILE] ?? "").trim();
-  if (cache?.file === file && now >= cache.at && now - cache.at < BENCH_RECHECK_MS)
-    return cache.profile;
+  const last = cache?.file === file ? cache : null;
+  if (last && now >= last.at && now - last.at < BENCH_RECHECK_MS) return last.profile;
   let state = "unset";
-  let profile: BenchProfile | null = null;
+  let fresh: BenchProfile | null = null;
   let problem = `${ENV_BENCH_PROFILE_FILE} is not set`;
   if (file) {
     try {
       const stat = fs.statSync(file);
       state = `${stat.mtimeMs}:${stat.size}`;
-      if (cache?.file === file && cache.state === state) {
-        cache.at = now;
-        return cache.profile;
-      }
-      if (!stat.isFile() || stat.size > MAX_BENCH_FILE_BYTES) problem = "not a readable small file";
-      else {
-        const parsed = parseBenchProfile(fs.readFileSync(file, "utf8"));
-        if (parsed.ok === true) profile = parsed.profile;
-        else problem = parsed.reason;
+      if (state !== last?.state) {
+        if (!stat.isFile() || stat.size > MAX_BENCH_FILE_BYTES)
+          problem = "not a readable small file";
+        else {
+          const parsed = parseBenchProfile(fs.readFileSync(file, "utf8"));
+          if (parsed.ok === true) fresh = parsed.profile;
+          else problem = parsed.reason;
+        }
       }
     } catch {
       state = "missing";
       problem = "file missing or unreadable";
     }
   }
-  if (!(cache?.file === file && cache.state === state)) {
-    if (!profile)
-      console.warn(
-        `[bench-profile] ${problem}; the ranking without ${FLAG_BENCH_PROFILE} stays in use`
-      );
-    else if (now - profile.generatedAt > BENCH_STALE_MS)
-      console.warn("[bench-profile] the tests are more than 14 days old; run them again");
+  if (last && last.state === state) {
+    last.at = now;
+    return last.profile;
   }
+  const profile = fresh ?? last?.profile ?? null;
+  if (!fresh)
+    console.warn(
+      `[bench-profile] ${problem}; ${profile ? "the last good results stay in use" : "every model counts as untested"}`
+    );
+  else if (now - fresh.generatedAt > BENCH_STALE_MS)
+    console.warn(
+      `[bench-profile] the results are more than ${BENCH_STALE_MS / 86_400_000} days old; run them again`
+    );
   cache = { file, at: now, state, profile };
   return profile;
 }

@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { getCachedProviderConnectionById } from "@/lib/localDb";
-import { getSyncedAvailableModelsForConnection } from "@/lib/db/models";
+import {
+  getModelIsHidden,
+  getSyncedAvailableModelsForConnection,
+  replaceSyncedAvailableModelsForConnection,
+} from "@/lib/db/models";
 import { selectModelsForImport } from "@/shared/utils/freeModels";
 import {
   importManagedModels,
@@ -19,6 +23,7 @@ import { autoSyncClaudeProfilesFromLiveCatalog } from "@/lib/cli-helper/claudePr
 import { providerUsesCuratedModelsOnly } from "@/lib/providers/modelListingCapability";
 import { GET as getProviderModels } from "../models/route";
 import { isDegradedLocalCatalog } from "./degradedLocalCatalog";
+import { findStaleModelsReason } from "./protectStoredModels";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 
 type JsonRecord = Record<string, unknown>;
@@ -118,14 +123,14 @@ function summarizeModelChanges(previousModels: unknown, nextModels: unknown) {
       .map((model) => [model.id, JSON.stringify(model)])
   );
 
-  let added = 0;
-  let removed = 0;
+  const addedIds: string[] = [];
+  const removedIds: string[] = [];
   let updated = 0;
 
   for (const [id, nextValue] of nextMap.entries()) {
     const previousValue = previousMap.get(id);
     if (!previousValue) {
-      added += 1;
+      addedIds.push(id);
       continue;
     }
     if (previousValue !== nextValue) {
@@ -135,15 +140,18 @@ function summarizeModelChanges(previousModels: unknown, nextModels: unknown) {
 
   for (const id of previousMap.keys()) {
     if (!nextMap.has(id)) {
-      removed += 1;
+      removedIds.push(id);
     }
   }
 
   return {
-    added,
-    removed,
-    updated,
-    total: added + removed + updated,
+    changes: {
+      added: addedIds.length,
+      removed: removedIds.length,
+      updated,
+      total: addedIds.length + removedIds.length + updated,
+    },
+    changedModelIds: { added: addedIds, removed: removedIds },
   };
 }
 
@@ -375,6 +383,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   ) as ManagedModelImportMode;
   // quiet=1: boot revalidation path — skip chatty ModelSync console lines
   const quiet = requestUrl.searchParams.get("quiet") === "1";
+  // protect=1: daily scheduled sync — a stale or empty answer never replaces the stored list
+  const protect = requestUrl.searchParams.get("protect") === "1";
+  const acceptShrink = requestUrl.searchParams.get("acceptShrink") === "1";
   let logProvider = "unknown";
   let channelLabel: string | null = null;
 
@@ -452,9 +463,42 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
     const modelSource = toNonEmptyString(modelsData.source)?.toLowerCase() || "unknown";
     const modelWarning = toNonEmptyString(modelsData.warning);
-    if (isDegradedLocalCatalog(modelsData)) {
+    if (protect && modelSource === "local_catalog" && modelsData.intentional === true) {
+      // This list ships with the gateway. Storing it would freeze today's copy and hide
+      // the models that a later gateway version adds.
+      return NextResponse.json({ provider: logProvider, skipped: "no-remote-list" });
+    }
+
+    const allFetchedModels = modelsData.models || [];
+    const importFreeOnly = Boolean(
+      (connection.providerSpecificData as Record<string, unknown> | undefined)?.importFreeModelsOnly
+    );
+    const { models: fetchedModels, freeFilterEmpty } = selectModelsForImport(
+      logProvider,
+      allFetchedModels,
+      importFreeOnly
+    );
+    const stale = protect
+      ? findStaleModelsReason(
+          { ...modelsData, models: fetchedModels },
+          previousSyncedAvailableModelsForConnection,
+          acceptShrink
+        )
+      : null;
+    if (stale || isDegradedLocalCatalog(modelsData)) {
+      if (protect && modelSource !== "cache") {
+        // The /models route has already stored its answer (empty, shrunken, or paid models
+        // on a free-only connection): put the previous list back, even when there was none.
+        await replaceSyncedAvailableModelsForConnection(
+          logProvider,
+          id,
+          previousSyncedAvailableModelsForConnection
+        );
+      }
       const responseError =
-        modelWarning || "Remote model discovery failed; local catalog fallback not synced";
+        stale?.reason ||
+        modelWarning ||
+        "Remote model discovery failed; local catalog fallback not synced";
       await saveCallLog({
         method: "GET",
         path: `/api/providers/${id}/models`,
@@ -479,20 +523,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           error: responseError,
           source: modelSource,
           ...(modelWarning ? { warning: modelWarning } : {}),
+          ...(stale?.held ? { held: true } : {}),
         },
         { status: 502 }
       );
     }
 
-    const allFetchedModels = modelsData.models || [];
-    const importFreeOnly = Boolean(
-      (connection.providerSpecificData as Record<string, unknown> | undefined)?.importFreeModelsOnly
-    );
-    const { models: fetchedModels, freeFilterEmpty } = selectModelsForImport(
-      logProvider,
-      allFetchedModels,
-      importFreeOnly
-    );
     const {
       previousModels,
       previousSyncedAvailableModels,
@@ -512,11 +548,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
     const effectiveAvailableModels =
       discoveredModels.length > 0 ? discoveredModels : syncedAvailableModels;
-    const modelChanges = summarizeModelChanges(
+    const { changes: modelChanges, changedModelIds } = summarizeModelChanges(
       previousSyncedAvailableModels,
       effectiveAvailableModels
     );
-    const customModelChanges = summarizeModelChanges(previousModels, persistedModels);
+    const isVisible = (modelId: string) => !getModelIsHidden(logProvider, modelId);
+    const { changes: customModelChanges } = summarizeModelChanges(previousModels, persistedModels);
     const syncedModelsCount =
       effectiveAvailableModels.length > 0
         ? effectiveAvailableModels.length
@@ -614,6 +651,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       availableModelsCount,
       syncedAliases,
       modelChanges,
+      ...(protect
+        ? {
+            source: modelSource,
+            ...(modelWarning ? { warning: modelWarning } : {}),
+            // Hidden and deleted models are not news: nobody can see them.
+            changedModelIds: {
+              added: changedModelIds.added.filter(isVisible),
+              removed: changedModelIds.removed.filter(isVisible),
+            },
+          }
+        : {}),
       customModelChanges,
       importedCount,
       updatedCount,
