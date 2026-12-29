@@ -8,6 +8,7 @@ import { isCredentialRejectionText } from "./credentialRejection.ts";
 import { isCreditExhaustionError } from "./creditExhaustion.ts";
 import { isModelSupportRejectionText } from "./clientVersionCompatibility.ts";
 import { isPayloadFieldRejectionText } from "./payloadFieldRejection.ts";
+import { forgetSizeRefusalIfServed, recordSizeRefusal } from "./learnedRequestSizeLimit.ts";
 import { CONTENT_SHAPE_QUALITY_CODES, type QualityRejection } from "./qualityCodes.ts";
 import {
   createRoutingTransportAttempt,
@@ -308,6 +309,8 @@ async function boundedErrorCode(
   creditExhaustion: boolean;
   modelSupportRejection: boolean;
   payloadFieldRejection: boolean;
+  /** A 413's own words, for the size it names (combo/learnedRequestSizeLimit.ts). */
+  sizeRefusalText?: string;
 } | null> {
   if (!response.headers.get("content-type")?.includes("application/json")) return null;
   const reader = response.clone().body?.getReader();
@@ -345,6 +348,8 @@ async function boundedErrorCode(
             status === 400 && isModelSupportRejectionText(value?.error?.message),
           payloadFieldRejection:
             status === 400 && isPayloadFieldRejectionText(value?.error?.message),
+          ...(status === 413 &&
+            typeof value?.error?.message === "string" && { sizeRefusalText: value.error.message }),
         };
       })(),
       new Promise<{
@@ -995,6 +1000,12 @@ export function createRoutingAttemptGuard(options: {
                 ? "uncertain"
                 : "response_observed",
           });
+          // LEARNED_REQUEST_SIZE_LIMIT_V1: before every stop below, so a request that may not move
+          // on (a signed history) still teaches the next one.
+          const sizeTarget = { modelStr: model, connectionId: typed?.connectionId };
+          if (result.ok) forgetSizeRefusalIfServed(sizeTarget, body);
+          else if (result.status === 413 && !nonDispatch.has(result))
+            recordSizeRefusal(sizeTarget, body, error?.sizeRefusalText, { client: options.body });
           if (isRoutingTerminal(result)) return stop(result, "terminal_outcome");
           if (result.ok) {
             committedModel = model;

@@ -1378,7 +1378,10 @@ async function handleComboChatRemote({
     orderedTargets.length > 1 &&
     !(body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
   ) {
-    const laneProvider = parseModel(orderedTargets[0].modelStr).provider;
+    // The lane is the lead's own, as ranked: a size demotion must not move the request to a lane
+    // that has no other target to fall back on.
+    const lead = targetResolution.leadBeforeSizeDemotion ?? orderedTargets[0];
+    const laneProvider = parseModel(lead.modelStr).provider;
     const sameLane = orderedTargets.filter(
       (target) => parseModel(target.modelStr).provider === laneProvider
     );
