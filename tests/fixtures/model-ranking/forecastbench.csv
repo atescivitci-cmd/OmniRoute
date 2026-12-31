@@ -1,0 +1,225 @@
+Rank,Team,Model Organization,Model,Overall,N
+3,ForecastBench,ForecastBench,Superforecaster median forecast,67.3,578
+11,ForecastBench,Anthropic,claude-opus-5-5-max-web-search-128k,65.9,645
+13,ForecastBench,OpenAI,gpt-6.1-terra-standard-max-web-search,65.8,599
+16,ForecastBench,OpenAI,gpt-5.5-2026-04-23-high-web-search,65.5,2371
+16,ForecastBench,Google DeepMind,gemini-4-argon-high-web-search-32k,65.5,645
+23,ForecastBench,Anthropic,claude-opus-5-adaptive-thinking-max-web-search-code-execution-128k,65.3,1758
+26,ForecastBench,OpenAI,gpt-6-astra-standard-high-web-search,65.2,1467
+26,ForecastBench,OpenAI,gpt-6-astra-standard-max-web-search,65.2,645
+29,ForecastBench,xAI,grok-4.5-high-web-x-search,65.1,1521
+29,ForecastBench,Anthropic,claude-opus-5-5-xhigh-web-search-128k,65.1,645
+29,ForecastBench,Anthropic,claude-sonnet-5-xhigh-web-search-128k,65.1,645
+29,ForecastBench,OpenAI,gpt-6-astra-pro-max-web-search,65.1,645
+29,ForecastBench,OpenAI,gpt-6.1-sol-pro-max-web-search,65.1,645
+29,ForecastBench,OpenAI,gpt-6.1-terra-standard-xhigh-web-search,65.1,599
+39,ForecastBench,Anthropic,claude-opus-5-5-high-web-search-128k,65.0,2687
+39,ForecastBench,Anthropic,claude-opus-4-8-adaptive-thinking-max-web-search-128000,65.0,1726
+39,ForecastBench,Google DeepMind,gemini-3.8-flash-medium-web-search,65.0,645
+47,ForecastBench,OpenAI,gpt-5.6-sol-pro-max-web-search-code-execution-128k-cost-optimized,64.9,1758
+47,ForecastBench,Google DeepMind,gemini-4-argon-low-web-search-32k,64.9,645
+47,ForecastBench,xAI,grok-4.7-high-web-x-search,64.9,645
+54,ForecastBench,Meta,muse-spark-1.3-max-web-search,64.8,3509
+54,ForecastBench,Google DeepMind,gemini-3.7-flash-high-web-search-code-execution,64.8,3358
+54,ForecastBench,OpenAI,gpt-5.6-sol-standard-max-web-search,64.8,645
+54,ForecastBench,OpenAI,gpt-5.6-sol-standard-xhigh-web-search,64.8,645
+54,ForecastBench,OpenAI,gpt-6-astra-pro-xhigh-web-search,64.8,645
+54,ForecastBench,OpenAI,gpt-6.1-sol-standard-max-web-search,64.8,645
+64,ForecastBench,OpenAI,gpt-5.6-sol-standard-max-web-search-code-execution-128k,64.7,1758
+64,ForecastBench,OpenAI,gpt-6-sol-standard-xhigh-web-search,64.7,1244
+64,ForecastBench,Google DeepMind,gemini-3.6-flash-medium-web-search-code-execution,64.7,876
+64,ForecastBench,Anthropic,claude-haiku-5-5-max-web-search-128k,64.7,645
+64,ForecastBench,Google DeepMind,gemini-4-argon-medium-web-search-32k,64.7,645
+64,ForecastBench,OpenAI,gpt-6.1-sol-pro-xhigh-web-search,64.7,645
+73,ForecastBench,OpenAI,gpt-6.1-sol-standard-high-web-search,64.6,1893
+73,ForecastBench,Anthropic,claude-fable-5-high-web-search-code-execution-128k,64.6,1758
+73,ForecastBench,Anthropic,claude-fable-5-max-web-search-code-execution-128k,64.6,1758
+73,ForecastBench,Meta,muse-wonder-1.0-max-web-search-128k,64.6,645
+73,ForecastBench,OpenAI,gpt-6-astra-pro-high-web-search,64.6,645
+73,ForecastBench,OpenAI,gpt-6-sol-standard-max-web-search,64.6,645
+73,ForecastBench,xAI,grok-4.7-medium-web-x-search,64.6,645
+84,ForecastBench,OpenAI,gpt-5.6-sol-standard-medium-web-search-code-execution,64.5,6127
+84,ForecastBench,xAI,grok-4.6-xhigh-web-x-search,64.5,5251
+84,ForecastBench,Anthropic,claude-fable-5-1-medium-web-search-64k,64.5,2910
+84,ForecastBench,OpenAI,gpt-5.6-luna-standard-max-web-search,64.5,1244
+84,ForecastBench,OpenAI,gpt-6-luna-pro-max-web-search,64.5,1244
+84,ForecastBench,OpenAI,gpt-6.1-sol-standard-xhigh-web-search,64.5,1244
+84,ForecastBench,OpenAI,gpt-6-astra-standard-xhigh-web-search,64.5,645
+84,ForecastBench,OpenAI,gpt-6.1-sol-pro-high-web-search,64.5,645
+94,ForecastBench,OpenAI,gpt-6-sol-standard-high-web-search,64.4,2687
+94,ForecastBench,Google DeepMind,gemini-3.8-flash-high-web-search,64.4,1294
+94,ForecastBench,OpenAI,gpt-6-luna-standard-max-web-search,64.4,1244
+94,ForecastBench,Anthropic,claude-sonnet-5-high-web-search-128k,64.4,645
+100,ForecastBench,xAI,grok-4.7-low-web-x-search,64.3,1244
+100,ForecastBench,Meta,muse-wonder-1.0-high-web-search-128k,64.3,645
+107,ForecastBench,OpenAI,gpt-5-2025-08-07,64.1,4153
+107,ForecastBench,Google DeepMind,gemini-3.1-pro-preview-high-web-search,64.1,2371
+107,ForecastBench,OpenAI,gpt-5.6-terra-standard-max-web-search,64.1,1244
+118,ForecastBench,Google DeepMind,gemini-3-pro-preview,64.0,9113
+118,ForecastBench,Meta,muse-wonder-1.0-medium-web-search-128k,64.0,645
+118,ForecastBench,OpenAI,gpt-5.6-sol-standard-high-web-search,64.0,645
+124,ForecastBench,Anthropic,claude-haiku-5-5-xhigh-web-search-128k,63.9,645
+124,ForecastBench,OpenAI,gpt-6-astra-pro-medium-web-search,63.9,645
+132,ForecastBench,Anthropic,claude-fable-5-1-low-web-search-64k,63.8,645
+132,ForecastBench,Anthropic,claude-opus-4-8-adaptive-thinking-max-web-search-128k,63.8,645
+132,ForecastBench,OpenAI,gpt-6-astra-pro-low-web-search,63.8,645
+139,ForecastBench,xAI,grok-4-fast-reasoning,63.7,12901
+139,ForecastBench,xAI,grok-4-0709,63.7,8600
+139,ForecastBench,OpenAI,gpt-4.5-preview-2025-02-27,63.7,3083
+146,ForecastBench,xAI,grok-4-1-fast-reasoning,63.6,13565
+146,ForecastBench,Google DeepMind,gemini-3-flash-preview,63.6,9782
+146,ForecastBench,Anthropic,claude-opus-4-5-20251101,63.6,4617
+146,ForecastBench,Anthropic,claude-opus-5-5-medium-web-search-128k,63.6,645
+151,ForecastBench,Anthropic,claude-opus-4-1-20250805,63.5,15574
+151,ForecastBench,xAI,grok-4.7-xhigh-web-x-search,63.5,1893
+151,ForecastBench,OpenAI,gpt-5.6-terra-pro-high-web-search,63.5,1244
+151,ForecastBench,OpenAI,gpt-6-luna-pro-high-web-search,63.5,1244
+151,ForecastBench,OpenAI,gpt-6-luna-pro-xhigh-web-search,63.5,1244
+151,ForecastBench,OpenAI,gpt-6-sol-standard-medium-web-search,63.5,1244
+162,ForecastBench,OpenAI,o3-2025-04-16,63.4,9126
+162,ForecastBench,OpenAI,gpt-6-luna-standard-high-web-search,63.4,2687
+162,ForecastBench,Google DeepMind,gemini-3.8-flash-low-web-search,63.4,1244
+162,ForecastBench,Anthropic,claude-sonnet-5-5-xhigh-web-search-128k,63.4,645
+162,ForecastBench,OpenAI,gpt-6.1-terra-standard-medium-web-search,63.4,599
+170,ForecastBench,Google DeepMind,gemini-2.5-pro-preview-03-25,63.3,1562
+170,ForecastBench,Meta,muse-wonder-1.0-low-web-search-128k,63.3,1244
+170,ForecastBench,OpenAI,gpt-6.1-sol-pro-medium-web-search,63.3,1244
+179,ForecastBench,Google DeepMind,gemini-2.5-pro,63.1,17718
+179,ForecastBench,OpenAI,gpt-5.5-2026-04-23,63.1,11127
+179,ForecastBench,OpenAI,o4-mini-2025-04-16,63.1,6029
+179,ForecastBench,Meta,muse-spark-1.3-medium-web-search,63.1,1244
+179,ForecastBench,OpenAI,gpt-6-astra-standard-medium-web-search,63.1,645
+185,ForecastBench,Qwen,qwen3-235b-a22b-fp8-tput,63.0,10093
+185,ForecastBench,Google DeepMind,gemini-3.5-flash,63.0,9234
+185,ForecastBench,Anthropic,claude-sonnet-4-20250514,63.0,7540
+185,ForecastBench,xAI,grok-4.20-0309-reasoning,63.0,6410
+185,ForecastBench,MiniMax,minimax-m3-adaptive-thinking-12000,63.0,3484
+185,ForecastBench,Anthropic,claude-sonnet-5-5-high-web-search-128k,63.0,1893
+194,ForecastBench,Anthropic,claude-sonnet-4-5-20250929-1024,62.9,26793
+194,ForecastBench,Anthropic,claude-3-7-sonnet-20250219,62.9,19339
+194,ForecastBench,Anthropic,claude-sonnet-4-6-1024,62.9,17160
+194,ForecastBench,OpenAI,gpt-5.2-2025-12-11,62.9,9782
+194,ForecastBench,Moonshot AI,kimi-k3-max-128k,62.9,6127
+194,ForecastBench,xAI,grok-beta,62.9,3072
+194,ForecastBench,OpenAI,gpt-5.6-luna-standard-xhigh-web-search,62.9,1244
+202,ForecastBench,Google DeepMind,gemini-3.1-pro-preview,62.8,17809
+202,ForecastBench,Anthropic,claude-sonnet-4-6-adaptive-thinking-16000,62.8,7853
+202,ForecastBench,xAI,grok-4.3-high-web-x-search,62.8,1294
+202,ForecastBench,OpenAI,gpt-6.1-sol-pro-low-web-search,62.8,1244
+202,ForecastBench,Anthropic,claude-opus-5-5-low-web-search-128k,62.8,645
+210,ForecastBench,OpenAI,gpt-6-luna-standard-xhigh-web-search,62.7,1244
+210,ForecastBench,OpenAI,gpt-6.1-sol-standard-medium-web-search,62.7,1244
+215,ForecastBench,OpenAI,o3-mini-2025-01-31,62.6,6173
+215,ForecastBench,Z.ai,glm-5,62.6,2206
+215,ForecastBench,Meta,muse-spark-1.3-high-web-search,62.6,1244
+215,ForecastBench,Meta,muse-spark-1.3-low-web-search,62.6,1244
+215,ForecastBench,OpenAI,gpt-6-luna-pro-low-web-search,62.6,1244
+215,ForecastBench,OpenAI,gpt-6-luna-standard-medium-web-search,62.6,1244
+215,ForecastBench,OpenAI,gpt-6-sol-standard-low-web-search,62.6,1244
+215,ForecastBench,Anthropic,claude-sonnet-5-medium-web-search-128k,62.6,645
+224,ForecastBench,OpenAI,gpt-6-luna-pro-medium-web-search,62.5,1244
+229,ForecastBench,OpenAI,gpt-5.6-terra-standard-medium-web-search,62.4,1244
+229,ForecastBench,OpenAI,gpt-6-astra-standard-low-web-search,62.4,1244
+229,ForecastBench,OpenAI,gpt-6.1-sol-standard-low-web-search,62.4,1244
+232,ForecastBench,xAI,grok-4.20-beta-0309-reasoning,62.3,1133
+239,ForecastBench,Anthropic,claude-opus-4-6-1024,62.2,6594
+239,ForecastBench,Anthropic,claude-haiku-5-5-high-web-search-128k,62.2,1893
+239,ForecastBench,OpenAI,gpt-5.6-terra-pro-medium-web-search,62.2,1244
+239,ForecastBench,ForecastBench,Public median forecast,62.2,578
+244,ForecastBench,Anthropic,claude-haiku-4-5-20251001-1024,62.1,27824
+244,ForecastBench,Anthropic,claude-3-5-sonnet-20240620,62.1,19772
+244,ForecastBench,OpenAI,gpt-5.4-2026-03-05,62.1,15572
+244,ForecastBench,Anthropic,claude-3-5-sonnet-20241022,62.1,10739
+244,ForecastBench,Anthropic,claude-sonnet-5-adaptive-thinking-16000,62.1,7853
+244,ForecastBench,OpenAI,gpt-4-turbo-2024-04-09,62.1,7555
+244,ForecastBench,Moonshot AI,kimi-k3.1-pro-high-128k,62.1,1244
+244,ForecastBench,Moonshot AI,kimi-k3.1-pro-low-128k,62.1,1244
+244,ForecastBench,OpenAI,gpt-5.6-terra-standard-xhigh-web-search,62.1,1244
+244,ForecastBench,OpenAI,gpt-6-sol-non-reasoning-web-search,62.1,1244
+257,ForecastBench,Anthropic,claude-haiku-5-5-medium-web-search-128k,62.0,1244
+257,ForecastBench,Moonshot AI,kimi-k3.1-pro-max-128k,62.0,1244
+257,ForecastBench,OpenAI,gpt-5.6-terra-pro-low-web-search,62.0,1244
+257,ForecastBench,OpenAI,gpt-5.6-terra-standard-high-web-search,62.0,1244
+261,ForecastBench,OpenAI,gpt-5-mini-2025-08-07,61.9,29317
+261,ForecastBench,OpenAI,gpt-5.6-sol-standard-low-web-search,61.9,1244
+264,ForecastBench,Google DeepMind,gemini-2.5-flash,61.8,9057
+264,ForecastBench,Google DeepMind,gemini-3.1-pro-preview-high,61.8,7853
+264,ForecastBench,xAI,grok-4.3,61.8,7365
+264,ForecastBench,OpenAI,gpt-6.1-terra-non-reasoning-web-search,61.8,599
+268,ForecastBench,Google DeepMind,gemini-3.1-flash-lite-preview,61.7,4445
+269,ForecastBench,Google DeepMind,gemini-3.1-flash-lite,61.6,11127
+269,ForecastBench,Moonshot AI,kimi-k2-instruct-0905,61.6,10664
+269,ForecastBench,DeepSeek,deepseek-v3,61.6,7717
+269,ForecastBench,Google DeepMind,gemini-2.5-flash-preview-04-17,61.6,1562
+269,ForecastBench,OpenAI,gpt-5.6-sol-non-reasoning-web-search,61.6,1244
+269,ForecastBench,OpenAI,gpt-5.6-terra-standard-low-web-search,61.6,1244
+276,ForecastBench,Anthropic,claude-opus-4-7-1024,61.5,11127
+276,ForecastBench,Meta,meta-llama-3.1-405b-instruct-turbo,61.5,3022
+276,ForecastBench,OpenAI,gpt-6.1-terra-standard-low-web-search,61.5,599
+280,ForecastBench,Anthropic,claude-3-opus-20240229,61.4,7555
+280,ForecastBench,Anthropic,claude-opus-4-8-adaptive-thinking-high-24000,61.4,6410
+280,ForecastBench,OpenAI,gpt-5.6-luna-standard-high-web-search,61.4,1244
+283,ForecastBench,OpenAI,gpt-4.1-2025-04-14,61.3,25309
+283,ForecastBench,OpenAI,gpt-5.1-2025-11-13,61.3,12253
+283,ForecastBench,OpenAI,gpt-5.6-luna-standard-medium-web-search,61.3,1244
+289,ForecastBench,Qwen,qwen3-235b-a22b-thinking-2507,61.2,7564
+289,ForecastBench,Moonshot AI,kimi-k2-instruct,61.2,7160
+289,ForecastBench,OpenAI,gpt-6.1-terra-standard-high-web-search,61.2,599
+294,ForecastBench,Anthropic,claude-haiku-5-5-low-web-search-128k,61.1,1244
+296,ForecastBench,OpenAI,gpt-6-luna-standard-low-web-search,60.9,1244
+298,ForecastBench,Z.ai,glm-4.5-air-fp8,60.8,4153
+298,ForecastBench,OpenAI,gpt-5.6-luna-standard-low-web-search,60.8,1244
+302,ForecastBench,Mistral AI,mistral-large-2407,60.7,10679
+308,ForecastBench,Qwen,qwen2.5-72b-instruct-turbo,60.6,3022
+310,ForecastBench,Mistral AI,mistral-large-2411,60.5,4500
+310,ForecastBench,OpenAI,gpt-4-0613,60.5,1510
+310,ForecastBench,Anthropic,claude-sonnet-5-5-medium-web-search-128k,60.5,1244
+315,ForecastBench,OpenAI,gpt-4o-2024-05-13,60.2,12189
+315,ForecastBench,Meta,llama-3.3-70b-instruct-turbo,60.2,10739
+315,ForecastBench,Anthropic,claude-opus-4-8-1024,60.2,8552
+320,ForecastBench,OpenAI,gpt-5.4-mini-2026-03-17,60.1,7719
+320,ForecastBench,OpenAI,gpt-5.6-terra-non-reasoning-web-search,60.1,1244
+323,ForecastBench,DeepSeek,deepseek-v3.1,59.9,17346
+323,ForecastBench,Google DeepMind,gemma-4-31b-it,59.9,1132
+328,ForecastBench,OpenAI,gpt-4o-2024-11-20-web-search,59.8,1544
+328,ForecastBench,Anthropic,claude-sonnet-5-5-low-web-search-128k,59.8,1244
+331,ForecastBench,DeepSeek,deepseek-v4-pro,59.7,2142
+331,ForecastBench,Anthropic,claude-sonnet-5-low-web-search-128k,59.7,1244
+331,ForecastBench,Z.ai,glm-5.3-flash-high-web-search,59.7,599
+335,ForecastBench,Z.ai,glm-5.3-max-web-search,59.6,599
+337,ForecastBench,Z.ai,glm-5.3-flash-max-web-search,59.5,599
+339,ForecastBench,Z.ai,glm-5.3-high-web-search,59.3,599
+339,ForecastBench,Z.ai,glm-5.3-low-web-search,59.3,599
+344,ForecastBench,Meta,llama-3-70b-chat-hf,59.2,4533
+346,ForecastBench,Z.ai,glm-5.3-flash-low-web-search,58.8,599
+349,ForecastBench,Meta,llama-3-8b-chat-hf,58.5,3014
+349,ForecastBench,Qwen,qwen1.5-110b-chat,58.5,1510
+352,ForecastBench,ForecastBench,Imputed Forecaster,58.4,48245
+352,ForecastBench,OpenAI,gpt-5.6-luna-non-reasoning-web-search,58.4,1244
+352,ForecastBench,OpenAI,gpt-6-luna-non-reasoning-web-search,58.4,1244
+356,ForecastBench,Meta,llama-4-scout-17b-16e-instruct,58.2,7631
+361,ForecastBench,OpenAI,gpt-5-nano-2025-08-07,57.9,29317
+361,ForecastBench,Mistral AI,mixtral-8x22b-instruct-v0.1,57.9,1510
+363,ForecastBench,Anthropic,claude-2.1,57.8,1510
+363,ForecastBench,Google DeepMind,gemini-1.5-pro,57.8,1510
+363,ForecastBench,Mistral AI,mistral-large-latest,57.8,1510
+368,ForecastBench,OpenAI,gpt-5.4-nano-2026-03-17,57.7,7719
+368,ForecastBench,Google DeepMind,gemini-1.5-flash,57.7,1510
+370,ForecastBench,Mistral AI,mixtral-8x7b-instruct-v0.1,57.4,1510
+372,ForecastBench,ForecastBench,Naive Forecaster,57.1,48245
+383,ForecastBench,xAI,grok-4.20-0309-non-reasoning,56.1,11918
+383,ForecastBench,Google DeepMind,gemini-2.0-flash-lite-001,56.1,3072
+402,ForecastBench,xAI,grok-4.20-beta-0309-non-reasoning,54.4,2211
+407,ForecastBench,Anthropic,claude-3-haiku-20240307,54.0,7555
+420,ForecastBench,ForecastBench,Always 0.5,50.0,48245
+424,ForecastBench,Meta,llama-2-70b-chat-hf,49.5,1510
+428,ForecastBench,OpenAI,gpt-3.5-turbo-0125,45.6,1510
+430,ForecastBench,ForecastBench,Random Uniform,41.9,48245
+431,ForecastBench,ForecastBench,Always 0,41.6,48245
+432,ForecastBench,ForecastBench,Always 1,18.8,48245
+1,NeuroFusion,NeuroFusion,adaptive ensemble 1,68.0,645
+2,NeuroFusion,NeuroFusion,hybrid ensemble 1,67.7,794
+,Anonymous 22,Anonymous 22,ant-batch-hades,67.7,645
+132,ForecastBench,Anthropic,claude-3-7-sonnet-20250219-scratchpad-with-freeze-values,63.8,10739
+139,ForecastBench,OpenAI,gpt-4.5-preview-2025-02-27-scratchpad-with-freeze-values,63.7,3083
+176,ForecastBench,Anthropic,claude-opus-4-20250514-scratchpad-with-freeze-values,63.2,1514

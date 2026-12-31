@@ -524,12 +524,18 @@ export interface TieredFactors {
    */
   speedSource?:
     "measured" | "pool_class_median" | "own_any_class" | "neutral" | "bench" | "bench_pool_median";
-  /** ROUTING_BENCH_PROFILE only: whether a usable profile ranked this request. */
-  benchStatus?: "active" | "unavailable";
-  /** ROUTING_BENCH_PROFILE only: tested and fit for the tier, untested, or tested and not fit. */
-  benchGroup?: "fit" | "untested" | "unfit";
-  /** ROUTING_BENCH_PROFILE only: this tier's tests taken and passed (part of qualityNorm). */
+  /** ROUTING_BENCH_PROFILE only: whether any candidate of this request has test results. */
+  benchStatus?: "active" | "no_results";
+  /** ROUTING_BENCH_PROFILE only: fit for the tier, on too few rankings, untested, or not fit. */
+  benchGroup?: "fit" | "unranked" | "untested" | "unfit";
+  /** ROUTING_BENCH_PROFILE only: this tier's tests taken and passed. */
   benchTests?: { n: number; passed: number };
+  /** ROUTING_BENCH_PROFILE only: share of those tests passed; absent when untested. */
+  ownPassShare?: number;
+  /** ROUTING_BENCH_PROFILE only: mean place (0 to 100) on the public rankings that list the model. */
+  publicScore?: number;
+  /** ROUTING_BENCH_PROFILE only: how many of the five public rankings list it. */
+  publicRankings?: number;
   /** For an unmeasured model: the estimate the source above gives (raw ms to a successful answer). */
   estimateMs?: number | null;
   /** Effort variants of this base model that were folded into this candidate. */
